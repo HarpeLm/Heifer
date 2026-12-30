@@ -2,6 +2,7 @@
 //! (§8.6), and adding the residual. In-loop filters (deblocking, SAO) are applied afterwards.
 
 use std::ops::{Add, Mul, Shr, Sub};
+use std::panic::AssertUnwindSafe;
 
 use crate::decoder::picture_threads;
 use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
@@ -367,6 +368,7 @@ impl CropWindow {
 #[allow(clippy::too_many_arguments)]
 fn reset_plane_storage<T: PlaneSample>(
     sps: &Sps,
+    whole: bool,
     widths: &mut [u32; 3],
     heights: &mut [u32; 3],
     planes: &mut [Vec<T>; 3],
@@ -390,7 +392,7 @@ fn reset_plane_storage<T: PlaneSample>(
     *heights = [h, ch, ch];
     let lens = [w * h, cw * ch, cw * ch].map(|len| len as usize);
     for (plane, len) in planes.iter_mut().zip(lens) {
-        if plane.capacity() < len {
+        if whole && plane.capacity() < len {
             // These systems give zeroed memory for less than it costs to write it. Elsewhere, what a
             // program freed is written again: `grow` does it in the cache.
             *plane = if cfg!(any(target_vendor = "apple", windows)) {
@@ -428,9 +430,10 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn reset(&mut self, sps: &Sps) {
+    pub(crate) fn reset(&mut self, sps: &Sps, whole: bool) {
         reset_plane_storage(
             sps,
+            whole,
             &mut self.widths,
             &mut self.heights,
             &mut self.planes,
@@ -504,9 +507,10 @@ pub struct Frame8 {
 }
 
 impl Frame8 {
-    pub(crate) fn reset(&mut self, sps: &Sps) {
+    pub(crate) fn reset(&mut self, sps: &Sps, whole: bool) {
         reset_plane_storage(
             sps,
+            whole,
             &mut self.widths,
             &mut self.heights,
             &mut self.planes,
@@ -623,7 +627,9 @@ pub(crate) trait ReconFrame {
     fn plane(&self, c: usize) -> &[Self::Sample];
     fn plane_mut(&mut self, c: usize) -> &mut [Self::Sample];
     fn planes_mut(&mut self) -> &mut [Vec<Self::Sample>; 3];
-    fn reset(&mut self, sps: &Sps);
+    /// Starts a picture, with room for the `whole` of it or for some rows, that follow each other.
+    fn reset(&mut self, sps: &Sps, whole: bool);
+    fn view(&self, crop: CropWindow) -> DecodedFrameView<'_>;
 }
 
 impl ReconFrame for Frame {
@@ -646,8 +652,11 @@ impl ReconFrame for Frame {
     fn planes_mut(&mut self) -> &mut [Vec<u16>; 3] {
         &mut self.planes
     }
-    fn reset(&mut self, sps: &Sps) {
-        Frame::reset(self, sps);
+    fn reset(&mut self, sps: &Sps, whole: bool) {
+        Frame::reset(self, sps, whole);
+    }
+    fn view(&self, crop: CropWindow) -> DecodedFrameView<'_> {
+        DecodedFrameView::U16(self, crop)
     }
 }
 
@@ -671,8 +680,11 @@ impl ReconFrame for Frame8 {
     fn planes_mut(&mut self) -> &mut [Vec<u8>; 3] {
         &mut self.planes
     }
-    fn reset(&mut self, sps: &Sps) {
-        Frame8::reset(self, sps);
+    fn reset(&mut self, sps: &Sps, whole: bool) {
+        Frame8::reset(self, sps, whole);
+    }
+    fn view(&self, crop: CropWindow) -> DecodedFrameView<'_> {
+        DecodedFrameView::U8(self, crop)
     }
 }
 
@@ -1932,6 +1944,26 @@ enum RowFilters {
     U16(filters::FilteredRows<u16>),
 }
 
+/// Takes rows of a picture, from the top down: a view of what it was not given yet, and how many
+/// rows of that are ready. `false` stops the decoder.
+pub type TakeRows<'t> = dyn FnMut(&DecodedFrameView<'_>, u32) -> bool + Send + Sync + 't;
+
+/// See [`Reconstructor::give_rows`]. The wrapper keeps a [`Reconstructor`] unwind safe: after a
+/// panic, nobody calls this again.
+pub(crate) struct RowTaker<'t>(AssertUnwindSafe<Box<TakeRows<'t>>>);
+
+impl<'t> RowTaker<'t> {
+    pub(crate) fn new(take: &'t mut TakeRows<'_>) -> Self {
+        Self(AssertUnwindSafe(Box::new(|view, rows| take(view, rows))))
+    }
+}
+
+impl std::fmt::Debug for RowTaker<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowTaker")
+    }
+}
+
 /// Reconstructs a picture from the blocks emitted by the parser.
 #[derive(Debug)]
 pub struct Reconstructor<'a, F = Frame> {
@@ -1982,6 +2014,11 @@ pub struct Reconstructor<'a, F = Frame> {
     inter_scratch: Vec<i32>,
     /// How far the in-loop filters are, and their buffers.
     row_filters: RowFilters,
+    /// The first line that each plane still holds, once [`give_rows`](Self::give_rows) dropped some.
+    first: [usize; 3],
+    /// Who takes the rows of the picture as soon as they are decoded, and those it has.
+    rows: Option<RowTaker<'a>>,
+    given: u32,
     /// Number of threads of the in-loop filters.
     pub(crate) threads: usize,
     /// Whether the in-loop filters were applied while decoding.
@@ -2051,10 +2088,11 @@ fn init_reconstructor<'a, F: ReconFrame>(
     mut frame: F,
     row_filters: RowFilters,
     mut buf: ReconstructorBuffers,
+    rows: Option<RowTaker<'a>>,
 ) -> Reconstructor<'a, F> {
     let w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
     let layout = CtbLayout::new(sps, pps);
-    frame.reset(sps);
+    frame.reset(sps, rows.is_none());
     buf.filter_info.start(sps);
     buf.luma_residual.clear();
     buf.luma_residual.resize(32 * 32, 0);
@@ -2095,6 +2133,9 @@ fn init_reconstructor<'a, F: ReconFrame>(
         weights: [None, None],
         inter_scratch: buf.inter_scratch,
         row_filters,
+        first: [0; 3],
+        rows,
+        given: 0,
         threads: 1,
         filtered: false,
         follow: false,
@@ -2112,7 +2153,7 @@ impl<'a> Reconstructor<'a, Frame> {
 
     /// Creates a reconstructor for a picture, reusing heap allocations from `buf`.
     pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, buf: ReconstructorBuffers) -> Self {
-        let mut recon = Self::from_unset(sps, pps, buf);
+        let mut recon = Self::from_unset(sps, pps, buf, None);
         // An encoder codes areas several times.
         recon.in_order = false;
         recon.set_grids();
@@ -2121,12 +2162,17 @@ impl<'a> Reconstructor<'a, Frame> {
     }
 
     /// Like [`from_buffers`](Self::from_buffers), before [`set_grids`](Self::set_grids).
-    pub(crate) fn from_unset(sps: &'a Sps, pps: &'a Pps, mut buf: ReconstructorBuffers) -> Self {
+    pub(crate) fn from_unset(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        mut buf: ReconstructorBuffers,
+        rows: Option<RowTaker<'a>>,
+    ) -> Self {
         let frame = std::mem::take(&mut buf.frame);
         let mut sao_scratch = std::mem::take(&mut buf.sao_scratch);
         sao_scratch.clear();
         let filters = RowFilters::U16(filters::FilteredRows::with(sao_scratch));
-        let mut recon = init_reconstructor(sps, pps, frame, filters, buf);
+        let mut recon = init_reconstructor(sps, pps, frame, filters, buf, rows);
         recon.set_in_order();
         recon
     }
@@ -2165,6 +2211,7 @@ impl<'a> Reconstructor<'a, Frame> {
             if self.follow {
                 rows.advance(
                     &mut planes,
+                    self.first,
                     widths,
                     heights,
                     self.filter_context(),
@@ -2280,10 +2327,11 @@ impl<'a> Reconstructor<'a, Frame8> {
         frame8: Frame8,
         mut sao_scratch8: Vec<u8>,
         buf: ReconstructorBuffers,
+        rows: Option<RowTaker<'a>>,
     ) -> Self {
         sao_scratch8.clear();
         let filters = RowFilters::U8(filters::FilteredRows::with(sao_scratch8));
-        let mut recon = init_reconstructor(sps, pps, frame8, filters, buf);
+        let mut recon = init_reconstructor(sps, pps, frame8, filters, buf, rows);
         recon.set_in_order();
         recon
     }
@@ -2305,6 +2353,7 @@ impl<'a> Reconstructor<'a, Frame8> {
             if self.follow {
                 rows.advance(
                     &mut planes,
+                    self.first,
                     widths,
                     heights,
                     self.filter_context(),
@@ -2348,8 +2397,14 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         frame: F,
         buf: ReconstructorBuffers,
     ) -> Self {
-        let mut recon =
-            init_reconstructor(sps, pps, frame, RowFilters::U8(Default::default()), buf);
+        let mut recon = init_reconstructor(
+            sps,
+            pps,
+            frame,
+            RowFilters::U8(Default::default()),
+            buf,
+            None,
+        );
         recon.set_grids();
         recon.grow(u32::MAX);
         recon
@@ -2380,7 +2435,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (bit_depth, sh) = (*self.frame.bit_depth(), self.sps.chroma_subsampling().1);
         for (c, plane) in self.frame.planes_mut().iter_mut().enumerate() {
             let lines = if c == 0 { lines } else { lines.div_ceil(sh) };
-            let len = widths[c] as usize * lines.min(heights[c]) as usize;
+            let len = widths[c] as usize * (lines.min(heights[c]) as usize - self.first[c]);
             if plane.len() < len {
                 plane.resize(len, F::Sample::mid(bit_depth[usize::from(c > 0)]));
             }
@@ -2401,8 +2456,73 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (widths, heights) = (*self.frame.widths(), *self.frame.heights());
         let mut planes = std::mem::take(self.frame.planes_mut());
         let decoded = (ctb_y + 1) * self.sps.ctb_size();
-        rows.advance(&mut planes, widths, heights, self.filter_context(), decoded);
+        let first = self.first;
+        rows.advance(
+            &mut planes,
+            first,
+            widths,
+            heights,
+            self.filter_context(),
+            decoded,
+        );
         *self.frame.planes_mut() = planes;
+        self.give_rows(rows.lines(heights, self.sps), decoded);
+    }
+
+    /// What is left to show of the picture, in its planes: all of it, but for the rows given.
+    pub(crate) fn window(&self) -> CropWindow {
+        let mut window =
+            CropWindow::from_sps(*self.frame.widths(), *self.frame.heights(), self.sps);
+        for c in 0..3 {
+            let given = if c == 0 {
+                self.given
+            } else {
+                self.given / self.sps.chroma_subsampling().1
+            };
+            window.heights[c] = window.heights[c].saturating_sub(given);
+            window.y[c] = (window.y[c] + given).saturating_sub(self.first[c] as u32);
+        }
+        window
+    }
+
+    /// Gives the rows that no filter changes any more, the first `lines` of each plane, and makes
+    /// room for others in their place, once `decoded` luma lines are.
+    fn give_rows(&mut self, lines: [u32; 3], decoded: u32) {
+        // Moving the lines that stay costs time, and those that wait take memory.
+        const ROWS: u32 = if cfg!(any(test, fuzzing)) { 8 } else { 128 };
+        if self.rows.is_none() || self.error.is_some() || self.cancel.is_raised() {
+            return;
+        }
+        let (widths, heights) = (*self.frame.widths(), *self.frame.heights());
+        let whole = CropWindow::from_sps(widths, heights, self.sps);
+        let sh = self.sps.chroma_subsampling().1;
+        let mut end = lines[0].saturating_sub(whole.y[0]);
+        if whole.heights[1] > 0 {
+            // Colours in between two lines of chroma come from both.
+            let chroma = lines[1].min(lines[2]).saturating_sub(whole.y[1] + 1);
+            end = end.min(chroma * sh);
+        }
+        let end = end.min(whole.heights[0]) / sh * sh;
+        if end < self.given + ROWS {
+            return;
+        }
+        let window = self.window();
+        if let Some(RowTaker(take)) = &mut self.rows
+            && !(take.0)(&self.frame.view(window), end - self.given)
+        {
+            self.error = Some(Error::Cancelled);
+        }
+        self.given = end;
+        for (c, plane) in self.frame.planes_mut().iter_mut().enumerate() {
+            if widths[c] > 0 {
+                let sh = if c == 0 { 1 } else { sh };
+                let first = (whole.y[c] + end / sh) as usize;
+                let last = (decoded / sh).min(heights[c]) as usize;
+                let [start, end] = [first, last].map(|y| (y - self.first[c]) * widths[c] as usize);
+                plane.copy_within(start..end, 0);
+                self.first[c] = first;
+            }
+        }
     }
 
     /// Applies the deblocking filter to `edges` of the picture.
@@ -2730,6 +2850,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (at, sub) = ((x0u, y0u), (sw as usize, sh as usize));
             let size = (stride, ph_c);
             if let Some(sides) = self.near_sides(n, size, at, sub, needs) {
+                let at = (x0u, y0u - self.first[c]);
                 return match n {
                     4 => near_references::<4, _, V>(plane, stride, at, sides, needs, out),
                     8 => near_references::<8, _, V>(plane, stride, at, sides, needs, out),
@@ -2760,6 +2881,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let plane = self.frame.plane(c);
         let stride = self.frame.widths()[c] as usize;
         let ph_c = self.frame.heights()[c] as usize;
+        let first = self.first[c];
 
         // Reference samples: index 0 = p[-1][2n-1] (bottom of the left column) ... index 2n =
         // p[-1][-1] ... index 4n = p[2n-1][-1] (right end of the top row), as in the
@@ -2784,7 +2906,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 if self.decoded[((y * sh as usize) >> 2) * self.w4 + x4_left] == self.slice_mark {
                     for j in 0..len {
                         refs[2 * n - 1 - k - j] =
-                            V::new(plane[(y + j) * stride + x0u - 1].to_i32());
+                            V::new(plane[(y - first + j) * stride + x0u - 1].to_i32());
                     }
                     avail_lo |= ((1u128 << len) - 1) << (2 * n - k - len);
                 } else {
@@ -2793,7 +2915,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 k += len;
             }
             if self.decoded[y4_above * self.w4 + x4_left] == self.slice_mark {
-                refs[2 * n] = V::new(plane[(y0u - 1) * stride + x0u - 1].to_i32());
+                refs[2 * n] = V::new(plane[(y0u - first - 1) * stride + x0u - 1].to_i32());
                 avail_lo |= 1u128 << (2 * n);
             } else {
                 all_avail = false;
@@ -2803,7 +2925,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let x = x0u + k;
                 let len = (unit_x - x % unit_x).min(2 * n - k);
                 if self.decoded[y4_above * self.w4 + ((x * sw as usize) >> 2)] == self.slice_mark {
-                    let row = (y0u - 1) * stride + x;
+                    let row = (y0u - first - 1) * stride + x;
                     let start = 2 * n + 1 + k;
                     for (r, &v) in refs[start..start + len]
                         .iter_mut()
@@ -2839,7 +2961,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 if available(i64::from(x0) - 1, y as i64) {
                     for j in 0..len {
                         refs[2 * n - 1 - k - j] =
-                            V::new(plane[(y + j) * stride + x0u - 1].to_i32());
+                            V::new(plane[(y - first + j) * stride + x0u - 1].to_i32());
                     }
                     avail_lo |= ((1u128 << len) - 1) << (2 * n - k - len);
                 }
@@ -2847,7 +2969,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
             // Corner.
             if available(i64::from(x0) - 1, i64::from(y0) - 1) {
-                refs[2 * n] = V::new(plane[(y0u - 1) * stride + x0u - 1].to_i32());
+                refs[2 * n] = V::new(plane[(y0u - first - 1) * stride + x0u - 1].to_i32());
                 avail_lo |= 1u128 << (2 * n);
             }
             // Top row, columns x0..x0+2n, contiguous in the plane.
@@ -2856,7 +2978,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let x = x0u + k;
                 let len = (unit_x - x % unit_x).min(2 * n - k);
                 if available(x as i64, i64::from(y0) - 1) {
-                    let row = (y0u - 1) * stride + x;
+                    let row = (y0u - first - 1) * stride + x;
                     let start = 2 * n + 1 + k;
                     for (r, &v) in refs[start..start + len]
                         .iter_mut()
@@ -3448,7 +3570,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         Some(predict_square(
             plane,
             stride,
-            at,
+            (at.0, at.1 - self.first[c]),
             sides,
             tb.intra_mode,
             edges,
@@ -3469,7 +3591,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let pred = std::array::from_fn(|i| (rows[i / 4] >> (16 * (i % 4))) as u16);
         let samples = add_square::<F::Sample>(&pred, &residual, max);
         let stride = self.frame.widths()[c] as usize;
-        let block = &mut self.frame.plane_mut(c)[y * stride + x..];
+        let start = (y - self.first[c]) * stride + x;
+        let block = &mut self.frame.plane_mut(c)[start..];
         for (y, row) in samples.as_chunks::<4>().0.iter().enumerate() {
             block[y * stride..][..4].copy_from_slice(row);
         }
@@ -3488,7 +3611,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     fn predict_in_picture<V: Sum>(&mut self, tb: &TransformBlock<'_>, out: &mut [V], max: i32) {
         let (n, c) = (1usize << tb.log2_size, usize::from(tb.c_idx));
         let stride = self.frame.widths()[c] as usize;
-        let start = tb.y as usize * stride + tb.x as usize;
+        let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
         let mode = tb.intra_mode;
         if !matches!(mode, 1 | 10 | 26) {
             self.predict_samples(tb, out);
@@ -3541,7 +3664,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             _ => inverse_2d::<32, true, _>(&DCT32, d, &mut [], rows, cols, shift, out),
         }
         let stride = self.frame.widths()[c] as usize;
-        let block = &mut self.frame.plane_mut(c)[tb.y as usize * stride + tb.x as usize..];
+        let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
+        let block = &mut self.frame.plane_mut(c)[start..];
         store_block_of::<N, _, _, _>(
             block,
             stride,
@@ -3567,7 +3691,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
             if !(tb.inter && prediction.is_none()) {
                 let stride = self.frame.widths()[c] as usize;
-                let start = tb.y as usize * stride + tb.x as usize;
+                let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
                 if let Some(p) = prediction {
                     let block = &mut self.frame.plane_mut(c)[start..];
                     store_block(n, block, stride, &p[..n * n], None::<&[i32]>, max);
@@ -3641,8 +3765,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         self.whole_residual(tb, residual, d, g_buf);
 
         let stride = self.frame.widths()[c] as usize;
-        let plane = self.frame.plane_mut(c);
-        let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
+        let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
+        let block = &mut self.frame.plane_mut(c)[start..];
         match prediction {
             Prediction::Wide(p) => store_block(n, block, stride, p, Some(residual), max),
             Prediction::Narrow(p) => store_block(n, block, stride, p, Some(residual), max),
@@ -3751,7 +3875,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             for c in 0..3 {
                 let max = (1i32 << depths[usize::from(c > 0)]) - 1;
                 let stride = self.frame.widths()[c] as usize;
-                let block = &mut self.frame.plane_mut(c)[tb.y as usize * stride + tb.x as usize..];
+                let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
+                let block = &mut self.frame.plane_mut(c)[start..];
                 let rows = residuals[c * len..][..len].chunks_exact(n);
                 for (line, row) in block.chunks_mut(stride).zip(rows) {
                     for (o, &r) in line.iter_mut().zip(row) {
@@ -3770,7 +3895,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let scale = self.level_scale(tb);
         let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
         let stride = self.frame.widths()[c] as usize;
-        let block = &mut self.frame.plane_mut(c)[tb.y as usize * stride + tb.x as usize..];
+        let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
+        let block = &mut self.frame.plane_mut(c)[start..];
         let rows = (samples.values.chunks_exact(samples.width))
             .zip(samples.coded.chunks_exact(samples.width));
         for (line, (values, coded)) in block.chunks_mut(stride).zip(rows) {
@@ -3993,6 +4119,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     self.frame.widths()[c],
                 )
             };
+            let y0 = y0 - self.first[c] as u32;
             let plane = self.frame.plane_mut(c);
             for y in 0..h {
                 for x in 0..w {
