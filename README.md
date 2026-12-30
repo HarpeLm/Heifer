@@ -10,15 +10,15 @@ For Rust, JavaScript, the browser and the command line. No C, no `libheif`, no `
 [![crates.io](https://img.shields.io/crates/v/heifer?label=crates.io)](https://crates.io/crates/heifer)
 [![npm](https://img.shields.io/npm/v/heifer-js?label=npm)](https://www.npmjs.com/package/heifer-js)
 [![docs.rs](https://img.shields.io/docsrs/heifer?label=docs.rs)](https://docs.rs/heifer)
-[![CI](https://img.shields.io/github/actions/workflow/status/HarpeLm/Heifer/ci.yml?branch=main&label=CI)](https://github.com/HarpeLm/Heifer/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/memsafe-codecs/Heifer/ci.yml?branch=main&label=CI)](https://github.com/memsafe-codecs/Heifer/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue)](#license)
 
-[Try it in your browser](https://harpelm.github.io/Heifer/) · [Documentation](https://docs.rs/heifer) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md)
+[Try it in your browser](https://memsafe-codecs.github.io/Heifer/) · [Documentation](https://docs.rs/heifer) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md)
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/chart-read-heic-dark.svg"><img src="docs/images/chart-read-heic-light.svg" width="380" alt="Reading a 12 MP iPhone photo, all cores: heifer 13 ms, heic-rs 30 ms, libheif 62 ms"></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/chart-size-heic-dark.svg"><img src="docs/images/chart-size-heic-light.svg" width="380" alt="Size of HEIC files at the same quality: heifer 100, x265 medium 110, heic-rs 170"></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/chart-read-js-dark.svg"><img src="docs/images/chart-read-js-light.svg" width="380" alt="Reading a 12 MP HEIC photo in Node.js: heifer-js 117 ms, heic-decode 192 ms, libheif-js 353 ms"></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/chart-read-avif-dark.svg"><img src="docs/images/chart-read-avif-light.svg" width="380" alt="Time to read 3,412 AVIF pictures, all cores: heifer 100, dav1d 125"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/memsafe-codecs/Heifer/main/docs/images/chart-read-heic-dark.svg"><img src="docs/images/chart-read-heic-light.svg" width="380" alt="Reading a 12 MP iPhone photo, all cores: heifer 13 ms, heic-rs 30 ms, libheif 62 ms"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/memsafe-codecs/Heifer/main/docs/images/chart-size-heic-dark.svg"><img src="docs/images/chart-size-heic-light.svg" width="380" alt="Size of HEIC files at the same quality: heifer 100, x265 medium 110, heic-rs 170"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/memsafe-codecs/Heifer/main/docs/images/chart-read-js-dark.svg"><img src="docs/images/chart-read-js-light.svg" width="380" alt="Reading a 12 MP HEIC photo in Node.js: heifer-js 117 ms, heic-decode 192 ms, libheif-js 353 ms"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/memsafe-codecs/Heifer/main/docs/images/chart-read-avif-dark.svg"><img src="docs/images/chart-read-avif-light.svg" width="380" alt="Time to read 3,412 AVIF pictures, all cores: heifer 100, dav1d 125"></picture>
 
 </div>
 
@@ -32,7 +32,7 @@ For Rust, JavaScript, the browser and the command line. No C, no `libheif`, no `
 | Replace `heic2any`, `heic-to` or `heic-decode` | `heifer-js`, same functions | [change one import](npm/README.md) |
 | Replace `libheif-rs` | `heifer` | [migration guide](docs/MIGRATION.md) |
 | Convert files in a terminal | `heifer-cli` | `cargo install heifer-cli` |
-| Convert a photo now, with nothing to install | the demo, which keeps files on your device | [open it](https://harpelm.github.io/Heifer/) |
+| Convert a photo now, with nothing to install | the demo, which keeps files on your device | [open it](https://memsafe-codecs.github.io/Heifer/) |
 
 ## Why heifer
 
@@ -191,7 +191,7 @@ heifer photo.png photo.avif              # to AVIF
 heifer info IMG_1234.heic                # size, camera, metadata (--json for scripts)
 ```
 
-Without Rust, take a binary from the [latest release](https://github.com/HarpeLm/Heifer/releases/latest).
+Without Rust, take a binary from the [latest release](https://github.com/memsafe-codecs/Heifer/releases/latest).
 All the options: [heifer-cli](crates/heifer-cli/README.md).
 
 ## Conformance and robustness
