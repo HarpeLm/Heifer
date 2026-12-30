@@ -111,6 +111,17 @@ impl DecodeControl {
         self
     }
 
+    /// A control for one part of a decode that this one follows as a whole: it is cancelled with
+    /// it, but has no progress callback and counts its own damaged tiles.
+    #[must_use]
+    pub fn for_part(&self) -> Self {
+        Self {
+            progress: None,
+            damaged_tiles: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Calls the progress callback, if any, with `progress`. Decoders call it as tiles or frames
     /// finish.
     pub fn report_progress(&self, progress: DecodeProgress) {
