@@ -1,6 +1,7 @@
 //! Moving and zooming in a large photo without decoding the same tiles again.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use heifer_isobmff::{HeifFile, ItemId};
@@ -151,6 +152,15 @@ impl Viewer {
         let total = kept.len() + missing.len();
         let threads = self.options.threads();
         let canvas = Canvas::new((x, y), (w, h), size);
+        let whole = across == 1 && self.rows.len() == 2;
+        // The headers of an overlay do not tell whether its images hide a transparent background.
+        let alpha_of = |image: &Image<u8>| {
+            if whole {
+                image.has_alpha
+            } else {
+                self.info.has_alpha
+            }
+        };
         if !kept.is_empty() {
             let place = |(index, part): &(usize, Region)| {
                 let (_, image) = self.cache.parts.get(index)?;
@@ -162,14 +172,16 @@ impl Viewer {
             control.report(kept.len(), total);
         }
         if missing.is_empty() {
-            return Ok(canvas.finish(self.info.has_alpha, threads));
+            let part = self.cache.parts.values().next();
+            let has_alpha = part.map_or(self.info.has_alpha, |(_, image)| alpha_of(image));
+            return Ok(canvas.finish(has_alpha, threads));
         }
 
         let file = format::heif(&self.bytes)?;
-        let whole = across == 1 && self.rows.len() == 2;
         let workers = threads.min(missing.len());
         let options = self.options.with_max_threads(threads / workers);
         let damage = Damage::new(Some(control));
+        let has_alpha = AtomicBool::new(self.info.has_alpha);
         // Decodes and draws a part, and gives it back if it is to be kept.
         let show = |part: Region| -> Result<Option<Image<u8>>, Error> {
             let region = (!whole).then_some(part);
@@ -177,7 +189,10 @@ impl Viewer {
             let image =
                 decode_srgb_item_controlled(&file, file.primary_id, region, &options, Some(&own));
             let (image, complete) = match image {
-                Ok(image) => (image, own.damaged_tiles() == 0),
+                Ok(image) => {
+                    has_alpha.store(alpha_of(&image), Ordering::Relaxed);
+                    (image, own.damaged_tiles() == 0)
+                }
                 Err(error) => {
                     damage.accept(error)?;
                     let black = [0, 0, 0, 255];
@@ -217,7 +232,7 @@ impl Viewer {
             .2?;
         control.check()?;
         damage.report(total)?;
-        Ok(canvas.finish(self.info.has_alpha, threads))
+        Ok(canvas.finish(has_alpha.into_inner(), threads))
     }
 }
 
@@ -335,6 +350,12 @@ fn grid_edges(file: &HeifFile<'_>, id: ItemId) -> Result<Option<Edges>, Error> {
         return Ok(None);
     }
     let grid = grid_tiles_cached(file, id, 0, None, None)?;
+    // Tiles made of other images may be overlays, which only tell once decoded if they are opaque.
+    for &tile in grid.items {
+        if !file.referenced_items(tile, b"dimg").is_empty() {
+            return Ok(None);
+        }
+    }
     let (crop, turn) = grid_transforms(file, id)?;
     let (x, y, w, h) = crop.unwrap_or((0, 0, grid.output.0, grid.output.1));
     let edges = |tile: u32, count: u32, start: u32, length: u32, flip: bool| {
