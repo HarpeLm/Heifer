@@ -130,7 +130,7 @@ accepts trusted publishing only for a crate that exists.
    - `Publish heifer-js` (`.github/workflows/publish-npm.yml`) builds the wasm package, refuses a
      tag that does not match the workspace version, skips when `heifer-js@X.Y.Z` is already on
      npm, and publishes with npm trusted publishing (OIDC, environment `npm`, no stored token).
-     The npm package settings must trust this workflow: repository `HarpeLm/Heifer`, workflow
+     The npm package settings must trust this workflow: repository `memsafe-codecs/Heifer`, workflow
      `publish-npm.yml`, environment `npm`, permission `npm publish`. Only the package owner can
      change that.
 4. **Verify.**
