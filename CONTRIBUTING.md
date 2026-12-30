@@ -11,7 +11,7 @@ sequences, and WebP animations. It is deliberately narrow:
 - **Pure Rust.** No C or C++ dependency, no system library, no build script that needs one.
   `#![forbid(unsafe_code)]` is a workspace lint, and the workspace must build for
   `wasm32-unknown-unknown`.
-- **HEVC, AV1 and WebP only.** VVC, AVC, JPEG-in-HEIF and JPEG 2000 are other codecs and out of scope.
+- **HEVC, AV1 and WebP only.** VVC, AVC, JPEG-in-HEIF (but thumbnails) and JPEG 2000 are other codecs and out of scope.
   Uncompressed (`unci`) items are the one deliberate exception.
 - **Additive API.** Existing public signatures do not change in a patch release. New behaviour
   goes behind a new function, an option field with a default, or a new type.
