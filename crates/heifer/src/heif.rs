@@ -1645,9 +1645,10 @@ pub fn decode_rgba8_with_control(
 /// This is what a viewer without colour management expects. ICC profiles are read whether they
 /// are matrix/TRC or LUT-based (`A2B0`/`A2B1`, of type `lut8`, `lut16` or `lutAtoB`), as long as
 /// they describe an RGB input, and grey profiles by their tone curve. PQ and HLG (HDR) images are tone-mapped for an SDR display: the
-/// highlights are compressed so that the brightest one reaches white, while values up to half
-/// the reference white keep their level; use [`decode_hdr`] for the full range. Files in a colour space heifer cannot
-/// convert (another ICC input space) are refused with [`Error::Unsupported`].
+/// highlights are compressed so that the peak luminance the file gives, or else 1,000 cd/m²,
+/// reaches white, while values up to half the reference white keep their level; use
+/// [`decode_hdr`] for the full range. Files in a colour space heifer cannot convert (another ICC
+/// input space) are refused with [`Error::Unsupported`].
 pub fn decode_srgb(bytes: &[u8]) -> Result<Image, Error> {
     decode_srgb_with_options(bytes, &Options::default())
 }
