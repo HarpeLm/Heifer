@@ -3,10 +3,10 @@
 
 # heifer 0.1: a pure-Rust HEIF/HEIC decoder (no C, no unsafe, runs in the browser)
 
-**Try it:** https://harpelm.github.io/Heifer/. Drop a `.heic` photo from your phone and heifer,
+**Try it:** https://memsafe-codecs.github.io/Heifer/. Drop a `.heic` photo from your phone and heifer,
 compiled to WebAssembly, decodes it locally in your browser (nothing is uploaded).
 
-**Repo:** https://github.com/HarpeLm/Heifer · **crates.io:** https://crates.io/crates/heifer
+**Repo:** https://github.com/memsafe-codecs/Heifer · **crates.io:** https://crates.io/crates/heifer
 
 ## Why
 
