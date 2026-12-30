@@ -358,11 +358,24 @@ impl<T: PlaneSample> FilteredRows<T> {
         }
     }
 
+    /// The lines of each plane that are done, of a picture of `heights`.
+    pub(crate) fn lines(&self, heights: [u32; 3], sps: &Sps) -> [u32; 3] {
+        std::array::from_fn(|c| {
+            let sh = if c == 0 {
+                1
+            } else {
+                sps.chroma_subsampling().1
+            };
+            (self.planes[c].rows as u32 * (sps.ctb_size() / sh)).min(heights[c])
+        })
+    }
+
     /// Filters what can be once `decoded` luma lines are, the last one of which intra prediction
-    /// still reads if there are more.
+    /// still reads if there are more. The planes start with the lines `held`.
     pub(crate) fn advance(
         &mut self,
         planes: &mut [Vec<T>; 3],
+        held: [usize; 3],
         widths: [u32; 3],
         heights: [u32; 3],
         ctx: FilterContext<'_>,
@@ -382,7 +395,7 @@ impl<T: PlaneSample> FilteredRows<T> {
         let ctbs = ctx.layout.width as usize;
         let units = ctx.info.w4 * (ctx.sps.ctb_size() / 4) as usize;
         for (c, (plane, state)) in planes.iter_mut().zip(&mut self.planes).enumerate() {
-            let (stride, height) = (widths[c] as usize, heights[c] as usize);
+            let (stride, height, held) = (widths[c] as usize, heights[c] as usize, held[c]);
             if stride == 0 || (c > 0 && ctx.sps.chroma_array_type() == 0) {
                 continue;
             }
@@ -405,7 +418,7 @@ impl<T: PlaneSample> FilteredRows<T> {
                 }
                 let end = end.min(height);
                 if !disabled {
-                    let rows = &mut plane[first * stride..end * stride];
+                    let rows = &mut plane[(first - held) * stride..(end - held) * stride];
                     let first = first as u32;
                     filter(
                         c,
@@ -425,8 +438,8 @@ impl<T: PlaneSample> FilteredRows<T> {
                     if top >= height || (end < height && bottom >= end) {
                         break;
                     }
-                    let (before, below) = plane.split_at_mut(bottom * stride);
-                    let row = &mut before[top * stride..];
+                    let (before, below) = plane.split_at_mut((bottom - held) * stride);
+                    let row = &mut before[(top - held) * stride..];
                     let last = row[row.len() - stride..].to_vec();
                     let of = SaoRow {
                         cy: cy as u32,
