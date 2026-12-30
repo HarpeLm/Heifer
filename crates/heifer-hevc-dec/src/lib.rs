@@ -25,6 +25,7 @@ pub mod contexts;
 mod filters;
 #[doc(hidden)]
 pub mod inter;
+mod inter16;
 #[doc(hidden)]
 pub mod nal;
 #[cfg(test)]
