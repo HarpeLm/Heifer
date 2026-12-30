@@ -126,6 +126,17 @@ contexts! {
     RES_SCALE_SIGN_FLAG: [154, 154] / [154, 154] / [154, 154];
     CU_CHROMA_QP_OFFSET_FLAG: [154] / [154] / [154];
     CU_CHROMA_QP_OFFSET_IDX: [154] / [154] / [154];
+    PALETTE_MODE_FLAG: [154] / [154] / [154];
+    TU_RESIDUAL_ACT_FLAG: [154] / [154] / [154];
+    PALETTE_RUN_PREFIX: [
+        154, 154, 154, 154, 154, 154, 154, 154,
+    ] / [
+        154, 154, 154, 154, 154, 154, 154, 154,
+    ] / [
+        154, 154, 154, 154, 154, 154, 154, 154,
+    ];
+    COPY_ABOVE_PALETTE_INDICES_FLAG: [154] / [154] / [154];
+    PALETTE_TRANSPOSE_FLAG: [154] / [154] / [154];
 }
 
 /// All CABAC contexts of a slice, plus the Rice parameter statistics, which are saved and
@@ -198,7 +209,7 @@ mod tests {
         assert_eq!(ctx::COUNT, INIT_I.len());
         assert_eq!(ctx::COUNT, INIT_P.len());
         assert_eq!(ctx::COUNT, INIT_B.len());
-        assert_eq!(ctx::COUNT, ctx::CU_CHROMA_QP_OFFSET_IDX + 1);
+        assert_eq!(ctx::COUNT, ctx::PALETTE_TRANSPOSE_FLAG + 1);
     }
 
     #[test]
