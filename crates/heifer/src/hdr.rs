@@ -26,11 +26,11 @@ mod iso21496;
 pub(crate) use iso21496::payload as tmap_payload;
 
 use crate::control::ControlExt as _;
-use heifer_isobmff::HeifFile;
 use heifer_isobmff::boxes::Property;
+use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
-    DecodeControl, Error, Exif, Options, Region, decode_item_controlled, decode_item_with,
+    DecodeControl, Error, Exif, Options, Region, Sample, decode_item_controlled, decode_item_with,
     decode_region_item, format, item_info, metadata::apple_headroom,
 };
 
@@ -539,7 +539,7 @@ pub fn decode_hdr_region_with_control(
     decode_hdr_from_file(&file, options, max_headroom, Some(region), Some(control))
 }
 
-pub(crate) fn tmap_item_ids(file: &HeifFile<'_>) -> Vec<heifer_isobmff::ItemId> {
+pub(crate) fn tmap_item_ids(file: &HeifFile<'_>) -> Vec<ItemId> {
     iso21496::item_ids(file)
 }
 
@@ -553,14 +553,45 @@ pub(crate) fn decode_hdr_from_file(
     if let Some(c) = control {
         c.check()?;
     }
-    // The linear pixels, 12 bytes each, are held next to the 16-bit image, 8 bytes each.
-    let options = &options.with_memory_share(2, 5);
     let mut failed = false;
     let iso =
         iso21496::decode_controlled(file, options, max_headroom, region, control, &mut failed);
     if let Some(hdr) = iso? {
         return Ok(hdr);
     }
+    let decode = if has_8_bits(file, file.primary_id) {
+        decode_without_iso::<u8>
+    } else {
+        decode_without_iso::<u16>
+    };
+    decode(file, options, max_headroom, region, control, failed)
+}
+
+/// Whether the samples of an item are of 8 bits: they then take half the memory, and most photos
+/// have no others.
+fn has_8_bits(file: &HeifFile<'_>, id: ItemId) -> bool {
+    item_info(file, id).is_ok_and(|info| info.bit_depth == 8)
+}
+
+/// The part of the memory budget that is left to an image while the linear pixels, 12 bytes each,
+/// are held next to it.
+fn beside_linear<S: Sample>(options: &Options) -> Options {
+    let coded = 4 * size_of::<S>() as u64;
+    options.with_memory_share(coded, coded + 12)
+}
+
+/// Decodes the primary image, with its Apple gain map or its HDR transfer if any. `failed` tells
+/// that it has a damaged gain map of the other kind.
+fn decode_without_iso<S: Sample>(
+    file: &HeifFile<'_>,
+    options: &Options,
+    max_headroom: f32,
+    region: Option<Region>,
+    control: Option<&DecodeControl>,
+    mut failed: bool,
+) -> Result<HdrImage, Error> {
+    let map_options = &beside_linear::<u16>(options);
+    let options = &beside_linear::<S>(options);
     let transfer = Transfer::from_nclx(crate::nclx(file, file.primary_id)?.map(|(_, t)| t));
     let full_size = if region.is_some() {
         let info = item_info(file, file.primary_id)?;
@@ -569,8 +600,8 @@ pub(crate) fn decode_hdr_from_file(
         None
     };
     let sdr = match region {
-        Some(r) => decode_region_item::<u16>(file, file.primary_id, r, options, control)?,
-        None => decode_item_controlled::<u16>(file, file.primary_id, 0, options, control)?,
+        Some(r) => decode_region_item::<S>(file, file.primary_id, r, options, control)?,
+        None => decode_item_controlled::<S>(file, file.primary_id, 0, options, control)?,
     };
     if sdr.width == 0 || sdr.height == 0 {
         return Err(Error::Invalid("image size is zero"));
@@ -582,7 +613,7 @@ pub(crate) fn decode_hdr_from_file(
     if let Some(c) = control {
         c.check()?;
     }
-    let gain = optional(gain_map(file, options), &mut failed)?.flatten();
+    let gain = optional(gain_map(file, map_options), &mut failed)?.flatten();
     let gain = gain.map(|(mut g, apple_limit)| {
         let limit = if max_headroom == APPLE_MAX_HEADROOM {
             apple_limit
@@ -601,7 +632,7 @@ pub(crate) fn decode_hdr_from_file(
             let (x, y) = (i as u32 % w, i as u32 / w);
             1.0 + (g.headroom - 1.0) * g.sample(x0 + x, y0 + y, full_w, full_h)
         });
-        let linear = linearizer.apply([px[0], px[1], px[2]]);
+        let linear = linearizer.apply([px[0], px[1], px[2]].map(S::to_u16));
         data.extend(linear.map(|value| value * factor));
     }
     let base_headroom = transfer.headroom();
