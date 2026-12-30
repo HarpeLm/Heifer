@@ -64,6 +64,41 @@ pub(crate) fn start_segment() {
     });
 }
 
+/// Where the coder is, to come back to it.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    coder: (u32, u32, u32, bool),
+    forced: Option<bool>,
+    len: usize,
+    last: u8,
+    bits: u32,
+}
+
+pub(crate) fn place() -> Place {
+    with(|w| Place {
+        coder: (w.low, w.range, w.outstanding, w.first),
+        forced: w.forced,
+        len: w.segment().bytes.len(),
+        last: w.segment().bytes.last().copied().unwrap_or(0),
+        bits: w.segment().bits,
+    })
+}
+
+/// Forgets what was coded since `place`, for another draw.
+pub(crate) fn back_to(place: Place) {
+    with(|w| {
+        (w.low, w.range, w.outstanding, w.first) = place.coder;
+        w.forced = place.forced;
+        let segment = w.segment();
+        segment.bytes.truncate(place.len);
+        if let Some(last) = segment.bytes.last_mut() {
+            *last = place.last;
+        }
+        segment.bits = place.bits;
+        w.change_chances();
+    });
+}
+
 /// The parser goes on with the next substream.
 pub(crate) fn start_substream() {
     with(|w| {
