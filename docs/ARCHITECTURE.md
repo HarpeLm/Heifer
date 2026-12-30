@@ -27,7 +27,7 @@ heifer-cli
     ├── heifer-webp-enc     WebP encoder (depends on heifer-webp-dec)
     ├── heifer-tiff         TIFF decoder and encoder (depends on heifer-webp-dec, heifer-deflate, heifer-jpeg)
     ├── heifer-png          PNG and APNG decoder and encoder (depends on heifer-deflate)
-    ├── heifer-jpeg         JPEG decoder and encoder, for heifer-tiff so far (depends on heifer-core)
+    ├── heifer-jpeg         JPEG decoder and encoder, for thumbnails and heifer-tiff (depends on heifer-core)
     └── heifer-deflate      Deflate and zlib, both ways — no dependencies
 
 npm/                        wasm-bindgen wrapper around heifer, published as heifer-js
