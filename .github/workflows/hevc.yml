@@ -38,7 +38,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: tools/random-hevc/hm
-          key: hm-${{ runner.os }}-${{ hashFiles('scripts/random-hevc.sh') }}
+          key: hm-${{ runner.os }}-${{ hashFiles('scripts/random-hevc.sh', 'tools/random-hevc/hm.patch') }}
       - run: ./scripts/random-hevc.sh 5000
         if: env.ON_CHANGE == 'true'
       - run: ./scripts/random-hevc.sh ${{ inputs.streams || 100000 }} ${{ github.run_number }}000000
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: tools/random-hevc/hm
-          key: hm-${{ runner.os }}-${{ hashFiles('scripts/random-hevc.sh') }}
+          key: hm-${{ runner.os }}-${{ hashFiles('scripts/random-hevc.sh', 'tools/random-hevc/hm.patch') }}
       # Builds HM.
       - run: ./scripts/random-hevc.sh 1
       - run: cargo test --release -p heifer-hevc-enc --test corpus -- --nocapture
