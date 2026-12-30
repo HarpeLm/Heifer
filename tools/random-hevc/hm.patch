@@ -1,0 +1,95 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5bc0118..7774a2e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -70,6 +70,6 @@ endif()
+ # for gcc 8.2:
+-bb_enable_warnings( gcc warnings-as-errors -Wno-sign-compare -Wno-class-memaccess)
++bb_enable_warnings( gcc -Wno-sign-compare -Wno-class-memaccess)
+ 
+ if( XCODE )
+-  bb_enable_warnings( clang warnings-as-errors
++  bb_enable_warnings( clang
+                             -Wno-deprecated-declarations
+@@ -81,3 +81,3 @@ if( XCODE )
+ else()
+-  bb_enable_warnings( clang warnings-as-errors
++  bb_enable_warnings( clang
+                             -Wno-unknown-attributes
+@@ -91,3 +91,3 @@ endif()
+ # enable warnings
+-bb_enable_warnings( msvc warnings-as-errors "/wd4996" )
++bb_enable_warnings( msvc "/wd4996" )
+ 
+@@ -95,3 +95,3 @@ bb_enable_warnings( msvc warnings-as-errors "/wd4996" )
+ if( UNIX OR MINGW )
+-  add_compile_options( "-msse4.1" )
++  add_compile_options( "-w" )
+ endif()
+diff --git a/source/Lib/TLibCommon/CMakeLists.txt b/source/Lib/TLibCommon/CMakeLists.txt
+index f3d60d2..6e065ab 100644
+--- a/source/Lib/TLibCommon/CMakeLists.txt
++++ b/source/Lib/TLibCommon/CMakeLists.txt
+@@ -78,3 +78,3 @@ if( MSVC )
+ elseif( UNIX OR MINGW )
+-  set_property( SOURCE ${SSE41_SRC_FILES} APPEND PROPERTY COMPILE_FLAGS "-msse4.1" )
++  set_property( SOURCE ${SSE41_SRC_FILES} APPEND PROPERTY COMPILE_FLAGS "" )
+   set_property( SOURCE ${SSE42_SRC_FILES} APPEND PROPERTY COMPILE_FLAGS "-msse4.2" )
+diff --git a/source/Lib/TLibCommon/TComSlice.cpp b/source/Lib/TLibCommon/TComSlice.cpp
+index a8ea65a..4757a00 100644
+--- a/source/Lib/TLibCommon/TComSlice.cpp
++++ b/source/Lib/TLibCommon/TComSlice.cpp
+@@ -920,2 +920,3 @@ Void TComSlice::copySliceInfo(TComSlice *pSrc)
+     m_iSliceChromaQpDelta[component] = pSrc->m_iSliceChromaQpDelta[component];
++    m_iSliceACTQpDelta[component] = pSrc->m_iSliceACTQpDelta[component];
+   }
+@@ -989,2 +990,3 @@ Void TComSlice::copySliceInfo(TComSlice *pSrc)
+   m_bLMvdL1Zero                   = pSrc->m_bLMvdL1Zero;
++  m_useIntegerMv                  = pSrc->m_useIntegerMv;
+   m_LFCrossSliceBoundaryFlag      = pSrc->m_LFCrossSliceBoundaryFlag;
+diff --git a/source/Lib/TLibDecoder/TDecCu.cpp b/source/Lib/TLibDecoder/TDecCu.cpp
+index 4b78457..e931b5b 100644
+--- a/source/Lib/TLibDecoder/TDecCu.cpp
++++ b/source/Lib/TLibDecoder/TDecCu.cpp
+@@ -1111,4 +1111,4 @@ Void TDecCu::xDecodePaletteTexture( TComDataCU* pcCU, const UInt partIdx, Pel* p
+             Int iAdd = 1 << (InvquantiserRightShift - 1);
+-            iValue = ((((pPixelValue[idxComp]*g_invQuantScales[iQPrem])<<iQPper) + iAdd)>>InvquantiserRightShift);
+-            iValue = ClipBD<Int>(iValue, pcCU->getSlice()->getSPS()->getBitDepths().recon[compID?1:0]);
++            Int64 wide = ((((Int64(pPixelValue[idxComp])*g_invQuantScales[iQPrem])<<iQPper) + iAdd)>>InvquantiserRightShift);
++            iValue = ClipBD<Int>(Int(std::min<Int64>(wide, 1 << 20)), pcCU->getSlice()->getSPS()->getBitDepths().recon[compID?1:0]);
+           }
+@@ -1147,4 +1147,4 @@ Void TDecCu::xDecodePaletteTexture( TComDataCU* pcCU, const UInt partIdx, Pel* p
+             Int iAdd = 1 << (InvquantiserRightShift - 1);
+-            iValue = ((((pPixelValue[idxComp]*g_invQuantScales[iQPrem])<<iQPper) + iAdd)>>InvquantiserRightShift);
+-            iValue = ClipBD<Int>(iValue, pcCU->getSlice()->getSPS()->getBitDepths().recon[compID?1:0]);
++            Int64 wide = ((((Int64(pPixelValue[idxComp])*g_invQuantScales[iQPrem])<<iQPper) + iAdd)>>InvquantiserRightShift);
++            iValue = ClipBD<Int>(Int(std::min<Int64>(wide, 1 << 20)), pcCU->getSlice()->getSPS()->getBitDepths().recon[compID?1:0]);
+           }
+diff --git a/source/Lib/TLibDecoder/TDecSlice.cpp b/source/Lib/TLibDecoder/TDecSlice.cpp
+index d4865e4..88181c5 100644
+--- a/source/Lib/TLibDecoder/TDecSlice.cpp
++++ b/source/Lib/TLibDecoder/TDecSlice.cpp
+@@ -199,2 +199,14 @@ Void TDecSlice::decompressSlice(TComInputBitstream** ppcSubstreams, TComPic* pcP
+         m_pcEntropyDecoder->resetEntropy(pcSlice);
++        if (pcSlice->getPPS()->getPpsScreenExtension().getUsePalettePredictor())
++        {
++          xSetPredFromPPS(lastPalette, lastPaletteSize, pcSlice->getPPS(), pcSlice->getSPS());
++        }
++        else if (pcSlice->getSPS()->getSpsScreenExtension().getUsePalettePredictor())
++        {
++          xSetPredFromSPS(lastPalette, lastPaletteSize, pcSlice->getSPS());
++        }
++        else
++        {
++          xSetPredDefault(lastPalette, lastPaletteSize, pcSlice->getSPS());
++        }
+       }
+diff --git a/source/Lib/TLibDecoder/TDecTop.cpp b/source/Lib/TLibDecoder/TDecTop.cpp
+index 17beb04..705a1b6 100644
+--- a/source/Lib/TLibDecoder/TDecTop.cpp
++++ b/source/Lib/TLibDecoder/TDecTop.cpp
+@@ -482,3 +482,3 @@ Void TDecTop::xActivateParameterSets()
+     m_pcPicAfterILF->setUsedByCurr(false);
+-    m_pcPicAfterILF->setCurrentPicFlag(true);
++    m_pcPicAfterILF->setCurrentPicFlag(m_bIBC);
+     if (m_pcTwoVersionsOfCurrDecPicFlag)
