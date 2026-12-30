@@ -101,6 +101,10 @@ pub struct VpsExtension {
     pub layer_rep_format_idx: Vec<usize>,
     /// `sub_layers_vps_max_minus1` for each layer index.
     pub sub_layers_max_minus1: Vec<u8>,
+    /// `AuxId` for each layer index: 0 for a picture, 1 for its alpha plane, 2 for its depth map.
+    pub aux_ids: Vec<u8>,
+    /// `DepthLayerFlag` for each layer index: the depth maps of 3D-HEVC.
+    pub depth_layers: Vec<bool>,
 }
 
 impl VpsExtension {
@@ -134,6 +138,29 @@ impl VpsExtension {
             .get(order)
             .copied()
             .unwrap_or(u16::from(layer_id))
+    }
+
+    /// The layer that holds the alpha plane of the base one.
+    pub fn alpha_layer(&self) -> Option<u8> {
+        let view = self.view_order_of(0);
+        (self.layer_ids.iter().zip(&self.aux_ids))
+            .find(|&(&id, &aux)| aux == 1 && self.view_order_of(id) == view)
+            .map(|(&id, _)| id)
+    }
+
+    /// The first layer of each view, without the alpha planes and depth maps: the base layer comes
+    /// first.
+    pub fn view_layers(&self) -> Vec<u8> {
+        let mut views = Vec::new();
+        let mut layers = Vec::new();
+        for (i, &id) in self.layer_ids.iter().enumerate() {
+            let view = self.view_order_idx[i];
+            if self.aux_ids[i] == 0 && !self.depth_layers[i] && !views.contains(&view) {
+                views.push(view);
+                layers.push(id);
+            }
+        }
+        layers
     }
 
     /// Whether the picture of `reference`, a direct reference layer of `layer_id`, belongs to
@@ -283,13 +310,13 @@ fn parse_vps_extension(
     }
 
     // Derive ViewOrderIdx (scalability mask index 1 per Table F-1).
-    let view_dim_idx = sm_indices.iter().position(|&sm| sm == 1);
-    let mut view_order_idx = vec![0u16; num_layers];
-    if let Some(dj) = view_dim_idx {
-        for i in 0..num_layers {
-            view_order_idx[i] = u16::from(dim_ids[i][dj]);
-        }
-    }
+    let dimension = |mask_idx: usize| -> Vec<u8> {
+        let j = sm_indices.iter().position(|&sm| sm == mask_idx);
+        dim_ids.iter().map(|ids| j.map_or(0, |j| ids[j])).collect()
+    };
+    let view_order_idx: Vec<u16> = dimension(1).into_iter().map(u16::from).collect();
+    let depth_layers = dimension(0).into_iter().map(|flag| flag != 0).collect();
+    let aux_ids = dimension(3);
     let mut distinct_views: Vec<u16> = Vec::new();
     for &vo in &view_order_idx {
         if !distinct_views.contains(&vo) {
@@ -539,6 +566,8 @@ fn parse_vps_extension(
         rep_formats,
         layer_rep_format_idx,
         sub_layers_max_minus1,
+        aux_ids,
+        depth_layers,
     })
 }
 
@@ -2676,6 +2705,14 @@ pub(crate) mod tests {
         ext.layer_ids = vec![0, 1, 2];
         ext.view_order_idx = vec![0, 1, 2];
         ext.view_ids = vec![0, 2, 1];
+        ext.aux_ids = vec![0; 3];
+        ext.depth_layers = vec![false; 3];
+        assert_eq!(
+            (ext.alpha_layer(), ext.view_layers()),
+            (None, vec![0, 1, 2])
+        );
+        ext.depth_layers[1] = true;
+        assert_eq!(ext.view_layers(), [0, 2]);
         assert!(ext.in_inter_layer0(1, 0));
         assert!(ext.in_inter_layer0(2, 0));
         assert!(!ext.in_inter_layer0(2, 1));
@@ -2690,7 +2727,13 @@ pub(crate) mod tests {
         ];
         let nal = crate::nal::NalUnit::parse(&nal).unwrap();
         let vps = Vps::parse(&nal.rbsp).unwrap();
-        assert_eq!(vps.extension.unwrap().layer_ids, [0, 1]);
+        let ext = vps.extension.unwrap();
+        assert_eq!(
+            (&ext.layer_ids[..], &ext.aux_ids[..]),
+            (&[0, 1][..], &[0, 1][..])
+        );
+        assert_eq!(ext.alpha_layer(), Some(1));
+        assert_eq!(ext.view_layers(), [0]);
     }
 
     #[test]
