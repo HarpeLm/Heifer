@@ -543,80 +543,142 @@ const CHROMA_FILTER: [[i32; 4]; 8] = [
     [-2, 10, 58, -2],
 ];
 
-/// Core interpolation over a buffer already valid for all `sw × sh` source positions.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn interpolate_block<const TAPS: usize, T: PlaneSample>(
-    src: &[T],
-    src_stride: usize,
-    sw: usize,
-    sh: usize,
-    b: usize,
-    fx: usize,
-    fy: usize,
-    w: usize,
-    h: usize,
-    shift1: i32,
-    shift3: i32,
-    filters: &[[i32; TAPS]],
-    out: &mut [i32],
-) {
-    let row = |r: usize| &src[r * src_stride..r * src_stride + sw];
-    let (cx, cy) = (&filters[fx], &filters[fy]);
-    let horizontal = |row: &[T], out: &mut [i32]| {
-        for (o, taps) in out.iter_mut().zip(row.windows(TAPS)) {
-            let mut s = 0i32;
-            for i in 0..TAPS {
-                s += cx[i] * taps[i].to_i32();
+/// Where the samples of a block are in a reference plane, and what is asked of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Fraction {
+    /// Position between the samples, across and down.
+    pub fx: usize,
+    pub fy: usize,
+    pub w: usize,
+    pub h: usize,
+    pub bit_depth: u8,
+}
+
+/// Predictions before they are weighted: 14-bit values, or more for samples of over 12 bits.
+pub(crate) trait Prediction: Copy + Default {
+    /// Interpolates a block (§8.5.3.3.3). `src` starts `TAPS / 2 - 1` samples left of the block
+    /// and as many above, and has room for as much as the filters read. `rows` is of any content
+    /// and holds the block and `TAPS` more rows.
+    fn interpolate<const TAPS: usize, T: PlaneSample>(
+        src: &[T],
+        stride: usize,
+        fraction: Fraction,
+        filters: &[[i32; TAPS]],
+        rows: &mut [Self],
+        out: &mut [Self],
+    );
+
+    /// Weights a row of one prediction or of two into samples (§8.5.3.3.4).
+    fn weight<T: PlaneSample>(
+        dst: &mut [T],
+        predictions: [Option<&[Self]>; 2],
+        weights: [Option<Weight>; 2],
+        bit_depth: u8,
+    );
+}
+
+/// The explicit weight of a prediction: weight, offset, and denominator as a power of two.
+#[derive(Clone, Copy)]
+pub(crate) struct Weight {
+    pub weight: i32,
+    pub offset: i32,
+    pub log2_denom: u8,
+}
+
+impl Prediction for i32 {
+    #[inline]
+    fn interpolate<const TAPS: usize, T: PlaneSample>(
+        src: &[T],
+        stride: usize,
+        Fraction {
+            fx,
+            fy,
+            w,
+            h,
+            bit_depth,
+        }: Fraction,
+        filters: &[[i32; TAPS]],
+        rows: &mut [i32],
+        out: &mut [i32],
+    ) {
+        let shift1 = (i32::from(bit_depth) - 8).min(4);
+        let shift3 = (14 - i32::from(bit_depth)).max(2);
+        let b = TAPS / 2 - 1;
+        let (cx, cy) = (&filters[fx], &filters[fy]);
+        let row = |r: usize| &src[r * stride..][..w + TAPS - 1];
+        let across = |r: usize, out: &mut [i32]| {
+            let taps = std::array::from_fn(|t| &row(r)[t..t + w]);
+            filter::<TAPS, _>(taps, T::to_i32, cx, shift1, out);
+        };
+        let out = out.chunks_exact_mut(w).take(h).enumerate();
+        match (fx, fy) {
+            (0, 0) => {
+                for (y, out) in out {
+                    for (o, &v) in out.iter_mut().zip(&row(y + b)[b..b + w]) {
+                        *o = v.to_i32() << shift3;
+                    }
+                }
             }
-            *o = s >> shift1;
-        }
-    };
-    match (fx, fy) {
-        (0, 0) => {
-            for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
-                for (o, &v) in out.iter_mut().zip(&row(yy + b)[b..b + w]) {
-                    *o = v.to_i32() << shift3;
+            (_, 0) => out.for_each(|(y, out)| across(y + b, out)),
+            (0, _) => {
+                for (y, out) in out {
+                    let taps = std::array::from_fn(|t| &row(y + t)[b..b + w]);
+                    filter::<TAPS, _>(taps, T::to_i32, cy, shift1, out);
+                }
+            }
+            _ => {
+                // Across the rows that the vertical filter needs, then down.
+                let rows = &mut rows[..(h + TAPS - 1) * w];
+                for (r, row) in rows.chunks_exact_mut(w).enumerate() {
+                    across(r, row);
+                }
+                for (y, out) in out {
+                    let taps = std::array::from_fn(|t| &rows[(y + t) * w..][..w]);
+                    filter::<TAPS, _>(taps, |v| v, cy, 6, out);
                 }
             }
         }
-        (_, 0) => {
-            for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
-                horizontal(row(yy + b), out);
+    }
+
+    fn weight<T: PlaneSample>(
+        dst: &mut [T],
+        predictions: [Option<&[i32]>; 2],
+        weights: [Option<Weight>; 2],
+        bit_depth: u8,
+    ) {
+        match (predictions, weights) {
+            ([Some(p0), Some(p1)], [Some(w0), Some(w1)]) => {
+                for ((o, &p0), &p1) in dst.iter_mut().zip(p0).zip(p1) {
+                    *o = T::from_u16_sample(weight_explicit_bi(
+                        [p0, p1],
+                        bit_depth,
+                        [w0.weight, w1.weight],
+                        [w0.offset, w1.offset],
+                        w0.log2_denom,
+                    ));
+                }
             }
-        }
-        (0, _) => {
-            for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
-                let rows: [&[T]; TAPS] = std::array::from_fn(|t| &row(yy + t)[b..b + w]);
-                vertical(rows, T::to_i32, cy, shift1, out);
+            ([Some(p0), Some(p1)], _) => {
+                for ((o, &p0), &p1) in dst.iter_mut().zip(p0).zip(p1) {
+                    *o = T::from_u16_sample(weight_bi(p0, p1, bit_depth));
+                }
             }
-        }
-        _ => {
-            // Horizontal pass over the rows the vertical filter needs, then vertical pass.
-            // Clearing the largest buffer costs more than the filters of a small block.
-            let (mut small, mut large);
-            let tmp: &mut [i32] = if sh * w <= 16 * (16 + 7) {
-                small = [0i32; 16 * (16 + 7)];
-                &mut small[..sh * w]
-            } else {
-                large = [0i32; 64 * (64 + 7)];
-                &mut large[..sh * w]
-            };
-            for (r, t) in tmp.chunks_exact_mut(w).enumerate() {
-                horizontal(row(r), t);
+            ([Some(p), None], [w, _]) | ([None, Some(p)], [_, w]) => {
+                for (o, &p) in dst.iter_mut().zip(p) {
+                    *o = T::from_u16_sample(match w {
+                        Some(w) => weight_explicit(p, bit_depth, w.weight, w.offset, w.log2_denom),
+                        None => weight_uni(p, bit_depth),
+                    });
+                }
             }
-            for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
-                let rows: [&[i32]; TAPS] =
-                    std::array::from_fn(|t| &tmp[(yy + t) * w..(yy + t + 1) * w]);
-                vertical(rows, |v| v, cy, 6, out);
-            }
+            ([None, None], _) => {}
         }
     }
 }
 
 /// Filters `TAPS` rows into one, all the taps of a sample at once.
 #[inline]
-fn vertical<const TAPS: usize, T: Copy>(
+fn filter<const TAPS: usize, T: Copy>(
     rows: [&[T]; TAPS],
     to_i32: impl Fn(T) -> i32,
     taps: &[i32; TAPS],
@@ -633,118 +695,62 @@ fn vertical<const TAPS: usize, T: Copy>(
     }
 }
 
-/// Boundary fallback for [`interpolate`]: copies and clamps edge samples into a stack buffer
-/// (falling back to heap only if larger than a 64×64 CTU).
-#[allow(clippy::too_many_arguments)]
+/// Copies an area of a plane, whose samples outside it are those of its edges, as the spec does.
 #[cold]
-fn interpolate_clamped<const TAPS: usize, T: PlaneSample>(
+fn clamped_area<T: PlaneSample>(
     plane: &[T],
-    stride: usize,
-    plane_h: usize,
-    x0: i64,
-    y0: i64,
-    sw: usize,
-    sh: usize,
-    b: usize,
-    fx: usize,
-    fy: usize,
-    w: usize,
-    h: usize,
-    shift1: i32,
-    shift3: i32,
-    filters: &[[i32; TAPS]],
-    out: &mut [i32],
+    (stride, plane_h): (usize, usize),
+    (x0, y0): (i64, i64),
+    width: usize,
+    area: &mut [T],
 ) {
     let (max_x, max_y) = (stride as i64 - 1, plane_h as i64 - 1);
-    let inside_x = x0 >= 0 && x0 as usize + sw <= stride;
-    let mut stack_buf = [T::default(); (64 + 7) * (64 + 7)];
-    let mut heap_buf;
-    let buf: &mut [T] = if sw * sh <= stack_buf.len() {
-        &mut stack_buf[..sw * sh]
-    } else {
-        heap_buf = vec![T::default(); sw * sh];
-        &mut heap_buf
-    };
-    for (r, dst) in buf.chunks_exact_mut(sw).enumerate() {
+    let inside_x = x0 >= 0 && x0 as usize + width <= stride;
+    for (r, dst) in area.chunks_exact_mut(width).enumerate() {
         let line = &plane[(y0 + r as i64).clamp(0, max_y) as usize * stride..][..stride];
         if inside_x {
-            dst.copy_from_slice(&line[x0 as usize..x0 as usize + sw]);
+            dst.copy_from_slice(&line[x0 as usize..x0 as usize + width]);
         } else {
             for (c, o) in dst.iter_mut().enumerate() {
                 *o = line[(x0 + c as i64).clamp(0, max_x) as usize];
             }
         }
     }
-    interpolate_block::<TAPS, _>(
-        buf, sw, sw, sh, b, fx, fy, w, h, shift1, shift3, filters, out,
-    );
 }
 
-/// Fractional sample interpolation of one block (§8.5.3.3.3) at 14-bit intermediate
-/// precision, into `out` (`w * h` values, row-major).
+/// Fractional sample interpolation of one block (§8.5.3.3.3) into `out` (`w * h` values,
+/// row-major).
 ///
 /// `TAPS` is 8 for luma and 4 for chroma; (`xi`, `yi`) is the integer sample position of the
-/// block in the reference plane and (`fx`, `fy`) the fraction. Positions outside the plane are
-/// clamped to its edges, as the spec does.
-#[allow(clippy::too_many_arguments)]
-fn interpolate<const TAPS: usize, T: PlaneSample>(
+/// block in the reference plane.
+fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
     plane: &[T],
-    stride: usize,
-    plane_h: usize,
-    xi: i64,
-    yi: i64,
-    fx: usize,
-    fy: usize,
-    w: usize,
-    h: usize,
-    bit_depth: u8,
+    (stride, plane_h): (usize, usize),
+    (xi, yi): (i64, i64),
+    fraction: Fraction,
     filters: &[[i32; TAPS]],
-    out: &mut [i32],
+    rows: &mut [P],
+    out: &mut [P],
 ) {
-    let shift1 = (i32::from(bit_depth) - 8).min(4);
-    let shift3 = (14 - i32::from(bit_depth)).max(2);
     let before = (TAPS / 2 - 1) as i64;
-    // The source area: the block and the filter margins. When it lies inside the plane
-    // (most blocks), the plane is read in place; otherwise the area is copied once with its
-    // coordinates clamped to the plane, as the spec does.
-    let (sw, sh) = (w + TAPS - 1, h + TAPS - 1);
+    // The block and the filter margins. When they lie inside the plane (most blocks), the plane
+    // is read in place.
+    let (sw, sh) = (fraction.w + TAPS - 1, fraction.h + TAPS - 1);
     let (x0, y0) = (xi - before, yi - before);
     if x0 >= 0 && y0 >= 0 && x0 as usize + sw <= stride && y0 as usize + sh <= plane_h {
         let src = &plane[y0 as usize * stride + x0 as usize..];
-        interpolate_block::<TAPS, _>(
-            src,
-            stride,
-            sw,
-            sh,
-            before as usize,
-            fx,
-            fy,
-            w,
-            h,
-            shift1,
-            shift3,
-            filters,
-            out,
-        );
+        P::interpolate(src, stride, fraction, filters, rows, out);
     } else {
-        interpolate_clamped::<TAPS, _>(
-            plane,
-            stride,
-            plane_h,
-            x0,
-            y0,
-            sw,
-            sh,
-            before as usize,
-            fx,
-            fy,
-            w,
-            h,
-            shift1,
-            shift3,
-            filters,
-            out,
-        );
+        let mut stack = [T::default(); (64 + 7) * (64 + 7)];
+        let mut heap;
+        let area = if sw * sh <= stack.len() {
+            &mut stack[..sw * sh]
+        } else {
+            heap = vec![T::default(); sw * sh];
+            &mut heap[..]
+        };
+        clamped_area(plane, (stride, plane_h), (x0, y0), sw, area);
+        P::interpolate(area, sw, fraction, filters, rows, out);
     }
 }
 
@@ -765,65 +771,59 @@ pub fn predict_component(
 ) {
     let size = (reference.widths[c] as usize, reference.heights[c] as usize);
     let bit_depth = reference.bit_depth[usize::from(c > 0)];
-    predict_from_plane(
-        &reference.planes[c],
-        size,
-        bit_depth,
-        c,
-        (x, y, w, h),
-        mv,
-        sub,
-        out,
-    );
+    let plane = &reference.planes[c];
+    // Clearing the largest buffer costs more than the filters of a small block.
+    let (mut small, mut large);
+    let rows: &mut [i32] = if w * (h + 7) <= 16 * (16 + 7) {
+        small = [0i32; 16 * (16 + 7)];
+        &mut small
+    } else {
+        large = [0i32; ROWS];
+        &mut large
+    };
+    predict_from_plane(plane, size, bit_depth, c, (x, y, w, h), mv, sub, rows, out);
 }
 
-/// [`predict_component`] from a plane of `stride` by `plane_h` samples.
+/// Values that the rows of the largest block take between its two filters.
+pub(crate) const ROWS: usize = 64 * (64 + 7);
+
+/// [`predict_component`] from a plane of `stride` by `plane_h` samples, with `rows` of any content,
+/// [`ROWS`] at most.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn predict_from_plane<T: PlaneSample>(
+pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
     plane: &[T],
-    (stride, plane_h): (usize, usize),
+    size: (usize, usize),
     bit_depth: u8,
     c: usize,
     (x, y, w, h): (u32, u32, u32, u32),
     mv: Mv,
-    sub: (u32, u32),
-    out: &mut [i32],
+    (sw, sh): (u32, u32),
+    rows: &mut [P],
+    out: &mut [P],
 ) {
+    let (mx, my) = (i64::from(mv[0]), i64::from(mv[1]));
     if c == 0 {
-        let (mx, my) = (i64::from(mv[0]), i64::from(mv[1]));
-        interpolate::<8, _>(
-            plane,
-            stride,
-            plane_h,
-            i64::from(x) + (mx >> 2),
-            i64::from(y) + (my >> 2),
-            (mx & 3) as usize,
-            (my & 3) as usize,
-            w as usize,
-            h as usize,
+        let at = (i64::from(x) + (mx >> 2), i64::from(y) + (my >> 2));
+        let fraction = Fraction {
+            fx: (mx & 3) as usize,
+            fy: (my & 3) as usize,
+            w: w as usize,
+            h: h as usize,
             bit_depth,
-            &LUMA_FILTER,
-            out,
-        );
+        };
+        interpolate::<8, _, _>(plane, size, at, fraction, &LUMA_FILTER, rows, out);
     } else {
-        let (sw, sh) = sub;
         // Chroma vectors are in 1/8 chroma samples (8-228, 8-229).
-        let mx = i64::from(mv[0]) * 2 / i64::from(sw);
-        let my = i64::from(mv[1]) * 2 / i64::from(sh);
-        interpolate::<4, _>(
-            plane,
-            stride,
-            plane_h,
-            i64::from(x / sw) + (mx >> 3),
-            i64::from(y / sh) + (my >> 3),
-            (mx & 7) as usize,
-            (my & 7) as usize,
-            (w / sw) as usize,
-            (h / sh) as usize,
+        let (mx, my) = (mx * 2 / i64::from(sw), my * 2 / i64::from(sh));
+        let at = (i64::from(x / sw) + (mx >> 3), i64::from(y / sh) + (my >> 3));
+        let fraction = Fraction {
+            fx: (mx & 7) as usize,
+            fy: (my & 7) as usize,
+            w: (w / sw) as usize,
+            h: (h / sh) as usize,
             bit_depth,
-            &CHROMA_FILTER,
-            out,
-        );
+        };
+        interpolate::<4, _, _>(plane, size, at, fraction, &CHROMA_FILTER, rows, out);
     }
 }
 
