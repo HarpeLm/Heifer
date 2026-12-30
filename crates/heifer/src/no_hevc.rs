@@ -128,6 +128,18 @@ pub fn decode_units_view_into<'w>(
     Err(Error)
 }
 
+pub type TakeRows<'t> = dyn FnMut(&DecodedFrameView<'_>, u32) -> bool + Send + Sync + 't;
+
+pub fn decode_units_by_rows(
+    _sets: Option<&()>,
+    _units: Vec<&[u8]>,
+    _options: DecodeOptions,
+    _workspace: &mut DecodeWorkspace,
+    _rows: &mut TakeRows<'_>,
+) -> Result<(), Error> {
+    Err(Error)
+}
+
 /// Only HEVC has SEI messages to unescape.
 pub fn unescape_rbsp(_data: &[u8]) -> Vec<u8> {
     Vec::new()
