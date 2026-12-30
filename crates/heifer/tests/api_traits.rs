@@ -9,7 +9,7 @@ use heifer::{
     FrameInfo, GainMap, Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId,
     MasteringDisplayColourVolume, Metadata, MetadataAction, MetadataPatch, Options, PreviewOptions,
     ReadError, Region, RegionItem, Regions, Sample, SequenceFrames, SequenceInfo, SequenceReader,
-    ToneMapCurve, UserDescription, color::ColorParams,
+    ToneMapCurve, UserDescription, Viewer, color::ColorParams,
 };
 
 fn assert_send<T: Send>() {}
@@ -49,6 +49,9 @@ fn public_options_and_info_types() {
     assert_clone::<PreviewOptions>();
     assert_default::<PreviewOptions>();
     assert_eq::<PreviewOptions>();
+
+    assert_send_sync::<Viewer>();
+    assert_debug::<Viewer>();
 
     assert_send_sync::<FileTypeResult>();
     assert_debug::<FileTypeResult>();
