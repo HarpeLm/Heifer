@@ -211,7 +211,7 @@ git tag -a vX.Y.Z -m "X.Y.Z — what changed" && git push origin vX.Y.Z
 #    and Publish heifer-js (npm OIDC).
 gh run list --workflow release.yml --limit 1 --json databaseId,status,url --jq '.[0]'
 gh run list --workflow publish-npm.yml --limit 1 --json databaseId,status,url --jq '.[0]'
-gh run watch <run-id> -R HarpeLm/Heifer --exit-status
+gh run watch <run-id> -R memsafe-codecs/Heifer --exit-status
 ```
 
 ```bash
