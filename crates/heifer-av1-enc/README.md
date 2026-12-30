@@ -9,7 +9,7 @@ transform selection, deblocking, CDEF, Wiener/SGR loop restoration, multi-tile t
 `SequenceEncoder` (`encode_frame` and `encode_gop` hierarchical B-frame pyramids with multi-reference
 and compound prediction). Reconstructed pictures match `heifer-av1-dec` and `dav1d` bit for bit.
 
-Part of [Heifer](https://github.com/HarpeLm/Heifer). To write AVIF files, use the
+Part of [Heifer](https://github.com/memsafe-codecs/Heifer). To write AVIF files, use the
 [`heifer`](https://crates.io/crates/heifer) crate.
 
 Licensed under MIT or Apache-2.0, at your option.
