@@ -1,0 +1,19 @@
+[package]
+name = "heifer-jpeg"
+description = "Pure-Rust JPEG decoder and encoder: baseline and progressive, gray, YCbCr, RGB, CMYK and YCCK, every sampling ratio, and metadata — no third-party dependency, no unsafe code"
+readme = "README.md"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/heifer-jpeg"
+keywords = ["jpeg", "jpg", "decoder", "encoder", "image"]
+categories = ["multimedia::images", "parser-implementations"]
+
+[dependencies]
+heifer-core.workspace = true
+
+[lints]
+workspace = true

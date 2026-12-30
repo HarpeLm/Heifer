@@ -4,13 +4,13 @@ use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use heifer_core::{Image, Sample};
+use heifer_jpeg::abbreviated as jpeg;
 
 use crate::Metadata;
 use crate::compression::compress;
 use crate::error::Error;
 use crate::fax;
 use crate::ifd::Endian;
-use crate::jpeg_encode;
 use crate::metadata;
 use crate::parallel;
 use crate::samples::{SampleData, Samples};
@@ -445,7 +445,7 @@ struct Page {
     /// Bytes of a row, before compression.
     row_bytes: usize,
     compression: Compression,
-    jpeg: Option<jpeg_encode::Encoder>,
+    jpeg: Option<jpeg::Encoder>,
 }
 
 /// Buffers of a thread.
@@ -456,7 +456,7 @@ struct Scratch {
     /// A row, and its bytes grouped by weight.
     line: Vec<u8>,
     grouped: Vec<u8>,
-    jpeg: jpeg_encode::Scratch,
+    jpeg: jpeg::Scratch,
 }
 
 impl Page {
@@ -516,8 +516,7 @@ impl Page {
                 }
                 _ => 1,
             };
-        let jpeg =
-            is_jpeg.then(|| jpeg_encode::Encoder::new(source.channels, options.jpeg_quality));
+        let jpeg = is_jpeg.then(|| jpeg::Encoder::new(source.channels, options.jpeg_quality));
         let photometric = match source.colours {
             // 0 is white: fax codes are made for it.
             _ if fax => 0,
@@ -540,7 +539,7 @@ impl Page {
                 tiled: options.tile_size.is_some(),
                 chunk_width,
                 chunk_height,
-                jpeg_tables: jpeg.as_ref().map(jpeg_encode::Encoder::tables),
+                jpeg_tables: jpeg.as_ref().map(jpeg::Encoder::tables),
                 offsets: Vec::new(),
                 byte_counts: Vec::new(),
                 metadata: metadata::to_tags(metadata, endian)?,
@@ -650,7 +649,7 @@ impl Page {
     fn code(
         &self,
         raw: &[u8],
-        scratch: &mut jpeg_encode::Scratch,
+        scratch: &mut jpeg::Scratch,
         target: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let width = self.data.chunk_width as usize;
