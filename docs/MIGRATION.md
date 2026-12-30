@@ -510,10 +510,9 @@ match heifer::decode(&bytes) {
   duration in seconds (no `sequence_timescale` to divide by). `decode_sequence` iterates over the
   frames in display order (attaching any `auxl` alpha sequence track), and
   `decode_sequence_frame` decodes one. On sequence-only files without a `meta` box,
-  still-image functions return `Error::Unsupported` pointing to the sequence API. On multi-layer
-  Apple MOV/HEVC tracks (such as `hevc_alpha.mov` or MV-HEVC), the high-level sequence facade
-  decodes the base layer opaque; full multi-view decoding lives in `heifer-hevc-dec`. Sequences
-  are encoded with `encode_sequence` and `encode_sequence_to_size`. Thumbnail tracks are not
+  still-image functions return `Error::Unsupported` pointing to the sequence API. Videos with
+  transparency made by Apple devices (`hevc_alpha.mov`) have it in each frame, and
+  `decode_sequence_views` gives both views of a spatial video (MV-HEVC). Sequences are encoded with `encode_sequence` and `encode_sequence_to_size`. Thumbnail tracks are not
   exposed, so there is no `track_ids` list.
 
 ## What you give up
