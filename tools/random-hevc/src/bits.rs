@@ -67,6 +67,7 @@ pub fn nal(unit_type: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone)]
 pub struct Random(pub u64);
 
 impl Random {
