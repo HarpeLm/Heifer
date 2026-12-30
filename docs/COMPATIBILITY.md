@@ -16,7 +16,7 @@ every codec that `libheif` can load.
 | | Supported |
 |---|---|
 | Container | `meta` and `mini` boxes, grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks |
-| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits with extended precision, 4:0:0 to 4:4:4, every view of MV-HEVC streams (`heifer-hevc-dec`) |
+| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits with extended precision, 4:0:0 to 4:4:4, both views of spatial videos (MV-HEVC), transparency of Apple videos |
 | AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain, quantizer matrices |
 | Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB, grey, CMYK and Lab ICC profiles to sRGB |
 | HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light, or tone-mapped to sRGB or to an HDR display's headroom |
@@ -99,9 +99,9 @@ against conformance streams and reference decoders where available.
   `decode_sequence*` / `decode_sequence_reader*`. Still-image entry points (`decode`,
   `decode_reader`, `decode_preview_rgba8`, etc.) return `Error::Unsupported` pointing to the
   sequence API instead of a raw missing-`meta` container error.
-- **Multi-layer Apple tracks (`hevc_alpha.mov`, MV-HEVC):** The low-level `heifer-hevc-dec` crate
-  decodes and validates all views of the 9 official MV-HEVC conformance streams. The high-level
-  `heifer` sequence facade currently decodes only the base layer (opaque) of multi-layer HEVC
-  tracks in MOV/MP4 containers unless an auxiliary `auxl` alpha track is present.
+- **Multi-layer Apple tracks (`hevc_alpha.mov`, MV-HEVC):** The `decode_sequence*` functions
+  give the frames of `hevc_alpha.mov` with their transparency, and the first view of an MV-HEVC
+  video. `decode_sequence_views*` give every view, and `SequenceInfo::views` tells which eye each
+  one is for. The functions that take a reader give the first view only.
 - **Out-of-scope HEVC tools and codecs:** SCC, SHVC, 3D-HEVC, `separate_colour_plane_flag`, AVC
   (`avci`), VVC (`vvc1`), JPEG-in-HEIF and JPEG 2000 remain outside the supported HEIC scope.
