@@ -11,15 +11,15 @@
 
 ## Documentation
 
-- [README](https://github.com/HarpeLm/Heifer/blob/main/README.md): what to use, speed and size figures, comparison with other libraries, examples
+- [README](https://github.com/memsafe-codecs/Heifer/blob/main/README.md): what to use, speed and size figures, comparison with other libraries, examples
 - [Rust API](https://docs.rs/heifer)
-- [heifer-js](https://github.com/HarpeLm/Heifer/blob/main/npm/README.md): JavaScript API and replacement of heic2any, heic-to and heic-decode
-- [heifer-cli](https://github.com/HarpeLm/Heifer/blob/main/crates/heifer-cli/README.md): options of the command
-- [Migration from libheif-rs](https://github.com/HarpeLm/Heifer/blob/main/docs/MIGRATION.md)
-- [Benchmarks](https://github.com/HarpeLm/Heifer/blob/main/docs/BENCHMARKS.md)
+- [heifer-js](https://github.com/memsafe-codecs/Heifer/blob/main/npm/README.md): JavaScript API and replacement of heic2any, heic-to and heic-decode
+- [heifer-cli](https://github.com/memsafe-codecs/Heifer/blob/main/crates/heifer-cli/README.md): options of the command
+- [Migration from libheif-rs](https://github.com/memsafe-codecs/Heifer/blob/main/docs/MIGRATION.md)
+- [Benchmarks](https://github.com/memsafe-codecs/Heifer/blob/main/docs/BENCHMARKS.md)
 
 ## Optional
 
-- [Compatibility](https://github.com/HarpeLm/Heifer/blob/main/docs/COMPATIBILITY.md): profiles, bit depths and codecs supported
-- [Resource limits](https://github.com/HarpeLm/Heifer/blob/main/docs/RESOURCE_LIMITS.md): files from untrusted sources
-- [WebAssembly](https://github.com/HarpeLm/Heifer/blob/main/docs/WASM.md): custom builds
+- [Compatibility](https://github.com/memsafe-codecs/Heifer/blob/main/docs/COMPATIBILITY.md): profiles, bit depths and codecs supported
+- [Resource limits](https://github.com/memsafe-codecs/Heifer/blob/main/docs/RESOURCE_LIMITS.md): files from untrusted sources
+- [WebAssembly](https://github.com/memsafe-codecs/Heifer/blob/main/docs/WASM.md): custom builds
