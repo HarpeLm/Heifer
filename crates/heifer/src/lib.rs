@@ -33,6 +33,7 @@
 //! | `HeifContext::read_from_bytes` + `decode` | [`decode`] / [`decode_rgba8`] / [`decode_srgb`] / [`decode_srgb_rgba8`] |
 //! | Stream from `Read + Seek` | [`decode_reader`] / [`decode_reader_srgb_rgba8`] / [`read_info_reader`] |
 //! | Bounded-memory downscaled previews | [`decode_preview_rgba8`] / [`decode_reader_preview_rgba8`] ([`PreviewOptions`]) |
+//! | Zoom and move in a large photo, keeping its decoded tiles | [`Viewer`] |
 //! | Bursts, collections & embedded thumbnails | [`decode_all`] / [`decode_all_srgb_rgba8`] / [`decode_thumbnail`] / [`decode_thumbnail_with_options`] |
 //! | `check_file_type` / `FileTypeResult` | [`check_file_type`] / [`FileTypeResult`] / [`read_info`] |
 //! | `metadata_block_ids` / `metadata` | [`read_metadata`] / [`read_metadata_reader`] / [`read_iptc`] |
@@ -108,6 +109,7 @@ mod hevc {
 
     pub(crate) use crate::layers::{decode_sample, layers_of};
 }
+mod canvas;
 #[doc(hidden)]
 pub mod color;
 mod control;
@@ -137,6 +139,7 @@ mod sequence;
 #[cfg(feature = "tiff")]
 mod tiff;
 mod uncompressed;
+mod viewer;
 #[cfg(feature = "webp")]
 mod webp;
 // The HEIF/HEIC/AVIF decoding API; lib.rs keeps the crate docs, the modules and the re-exports.
@@ -222,6 +225,8 @@ pub use sequence::{
     decode_sequence_views, decode_sequence_views_with_control, decode_sequence_views_with_options,
     decode_sequence_with_control, decode_sequence_with_options, read_sequence,
 };
+
+pub use viewer::Viewer;
 
 /// Errors produced while decoding or encoding a HEIF file.
 #[derive(Debug)]
