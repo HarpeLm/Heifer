@@ -7,10 +7,12 @@ use random_hevc_generator::decoder::DecodeOptions;
 use std::collections::BTreeSet;
 
 use crate::bits::{Bits, Random, escape, nal};
-use crate::params::{self, Pps, Sps};
+use crate::params::{self, Coded, Pps, Sps};
 
 pub struct Stream {
     pub data: Vec<u8>,
+    /// The three monochrome streams of colour planes coded apart, or none.
+    pub planes: Vec<Vec<u8>>,
     pub pictures: usize,
     /// The settings, to describe a stream that gives wrong samples.
     pub settings: String,
@@ -40,6 +42,21 @@ struct Picture<'a> {
     references: Vec<Reference>,
 }
 
+/// One of the colour planes coded apart: its `colour_plane_id`, and whether it starts the pictures.
+#[derive(Debug, Clone, Copy)]
+struct Plane {
+    id: u32,
+    first: bool,
+}
+
+/// The slice segments of a stream, picture by picture.
+#[derive(Default)]
+struct Slices {
+    sets: Vec<u8>,
+    pictures: Vec<Vec<Vec<u8>>>,
+    settings: String,
+}
+
 /// A slice segment: its address in tile scan, and whether it depends on the one before it.
 #[derive(Debug, Clone, Copy)]
 struct Segment {
@@ -49,36 +66,104 @@ struct Segment {
 
 /// A stream made from `seed`, with any bit depth if `wide`, and with the tools for screen content if
 /// `screen`. It has fewer pictures than planned, or none, when the draw comes to
-/// something that no stream may have.
-pub fn stream(seed: u64, wide: bool, screen: bool) -> Stream {
-    let r = &mut Random::new(seed);
-    let (sps, body) = params::sps(r, wide, screen);
-    let mut sets = [nal(32, &params::vps()), nal(33, &body)].concat();
-    let mut settings = format!("{sps:?}");
-    let mut ppss = Vec::new();
-    for id in 0..=r.below(3) {
-        let (pps, body) = params::pps(r, &sps, id);
-        sets.extend(nal(34, &body));
-        settings += &format!("\n{pps:?}");
-        ppss.push(pps);
+/// something that no stream may have. `apart`: its colour planes are coded apart.
+pub fn stream(seed: u64, wide: bool, screen: bool, apart: bool) -> Stream {
+    let whole = |slices: &Slices, count: usize| {
+        let pictures = slices.pictures[..count].iter().flatten();
+        [
+            &slices.sets[..],
+            &pictures.flatten().copied().collect::<Vec<u8>>(),
+        ]
+        .concat()
+    };
+    if !apart {
+        let [slices, _] = slices(seed, wide, screen, None);
+        return Stream {
+            data: whole(&slices, slices.pictures.len()),
+            planes: Vec::new(),
+            pictures: slices.pictures.len(),
+            settings: slices.settings,
+        };
     }
+    let first = (seed / 32 % 3) as u32;
+    let planes = [0, 1, 2].map(|id| {
+        let first = id == first;
+        slices(seed, wide, screen, Some(Plane { id, first }))
+    });
+    let counts = planes.iter().map(|[alone, _]| alone.pictures.len());
+    let pictures = counts.min().unwrap_or(0);
+    // Slices of the planes come in any order, but that of a plane, and its first slice.
+    let mut data = planes[0][1].sets.clone();
+    let r = &mut Random::new(seed ^ 1 << 60);
+    for picture in 0..pictures {
+        let slices = |id: usize| planes[id][1].pictures[picture].iter().peekable();
+        let mut left = [0, 1, 2].map(slices);
+        let mut id = first as usize;
+        while left.iter_mut().any(|slices| slices.peek().is_some()) {
+            // The dependent segments, which do not tell their plane, are with their slice.
+            if let Some(slice) = left[id].next() {
+                data.extend(slice);
+            }
+            id = r.below(3) as usize;
+        }
+    }
+    Stream {
+        data,
+        planes: planes
+            .iter()
+            .map(|[alone, _]| whole(alone, pictures))
+            .collect(),
+        pictures,
+        settings: planes.map(|[alone, _]| alone.settings).join("\n"),
+    }
+}
 
-    let count = if r.percent(40) { 1 } else { r.below(6) + 2 };
+/// The slices of a stream, or of one of its colour planes: as a monochrome stream, then as they are
+/// among those of the other planes.
+fn slices(seed: u64, wide: bool, screen: bool, plane: Option<Plane>) -> [Slices; 2] {
+    // What the planes share, and what each has.
+    let common = &mut Random::new(seed);
+    let r = &mut Random::new(seed ^ u64::from(plane.map_or(1, |plane| plane.id + 1)) << 40);
+    let mut made = [const { Vec::new() }; 2];
+    let mut settings = String::new();
+    let mut sps_and_pps = None;
+    let start = common.clone();
+    for (coded, sets) in [Coded::Apart, Coded::Alone].into_iter().zip(&mut made) {
+        *common = start.clone();
+        let (sps, body) = params::sps(common, wide, screen, plane.map(|_| coded));
+        *sets = [nal(32, &params::vps()), nal(33, &body)].concat();
+        settings = format!("{plane:?}, {sps:?}");
+        let mut ppss = Vec::new();
+        for id in 0..=common.below(3) {
+            let (pps, body) = params::pps(common, &sps, id);
+            sets.extend(nal(34, &body));
+            settings += &format!("\n{pps:?}");
+            ppss.push(pps);
+        }
+        sps_and_pps = Some((sps, ppss));
+    }
+    let (sps, ppss) = sps_and_pps.expect("parameter sets were made");
+    let [sets_apart, sets] = made;
+
+    let count = if common.percent(40) {
+        1
+    } else {
+        common.below(6) + 2
+    };
     let pocs = &[0, 4, 2, 1, 3, 8, 6][..count as usize];
     // The pictures kept, and those that became long-term references.
     let (mut kept, mut long_term) = (Vec::new(), BTreeSet::new());
     let mut decoder = SequenceDecoder::new(DecodeOptions::new());
-    let mut data = sets.clone();
-    let mut pictures = 0;
+    let mut pictures = [const { Vec::new() }; 2];
     for &poc in pocs {
-        let pps_id = r.below(ppss.len() as u32);
+        let pps_id = common.below(ppss.len() as u32);
         let pps = &ppss[pps_id as usize];
         let idr = poc == 0;
         let (addresses, segments) = segments(r, &sps, pps);
         let references = if idr {
             Vec::new()
         } else {
-            references(r, &sps, &kept, &mut long_term)
+            references(common, &sps, &kept, &mut long_term)
         };
         kept = references.iter().map(|reference| reference.poc).collect();
         let picture = Picture {
@@ -87,16 +172,19 @@ pub fn stream(seed: u64, wide: bool, screen: bool) -> Stream {
             pps_id,
             poc,
             idr,
-            output: !pps.output_flag || r.percent(80),
-            temporal_mvp: !idr && sps.temporal_mvp && r.percent(75),
+            output: !pps.output_flag || common.percent(80),
+            temporal_mvp: !idr && sps.temporal_mvp && common.percent(75),
             references,
         };
-        let headers: Vec<Bits> = segments
+        // Each header twice: alone, then among those of the other planes.
+        let headers: Vec<[Bits; 2]> = segments
             .iter()
             .map(|&segment| {
                 loop {
-                    if let Some(header) = header(r, &picture, segment, &addresses) {
-                        break header;
+                    let again = &mut r.clone();
+                    if let Some(alone) = header(r, &picture, segment, &addresses, None) {
+                        let apart = header(again, &picture, segment, &addresses, plane);
+                        break [alone, apart.expect("the same draws")];
                     }
                 }
             })
@@ -105,15 +193,15 @@ pub fn stream(seed: u64, wide: bool, screen: bool) -> Stream {
             .iter()
             .map(|_| (0..r.below(4)).map(|_| r.below(256) as u8).collect())
             .collect();
-        let end = |i: usize, substreams: &[usize]| {
-            end_header(&headers[i], pps, substreams, &extensions[i])
+        let end = |i: usize, kind: usize, substreams: &[usize]| {
+            end_header(&headers[i][kind], pps, substreams, &extensions[i])
         };
 
         // The parser gets the headers, and makes the data.
         let unit_type = if idr { 19 } else { 1 };
         let mut unit = if idr { sets.clone() } else { Vec::new() };
         for i in 0..segments.len() {
-            unit.extend(nal(unit_type, &[end(i, &[]), vec![0x80]].concat()));
+            unit.extend(nal(unit_type, &[end(i, 0, &[]), vec![0x80]].concat()));
         }
         let starts = segments[1..].iter().map(|segment| segment.start);
         let ends = starts.chain([addresses.len() as u32]).collect();
@@ -128,6 +216,7 @@ pub fn stream(seed: u64, wide: bool, screen: bool) -> Stream {
         if decoded.is_err() {
             break;
         }
+        let mut slices = [const { Vec::new() }; 2];
         for (i, segment) in writer.segments.iter().enumerate() {
             // The sizes of the substreams count the bytes that prevent start codes.
             let mut start = 0;
@@ -138,19 +227,26 @@ pub fn stream(seed: u64, wide: bool, screen: bool) -> Stream {
                     escape(&segment.bytes[std::mem::replace(&mut start, next)..next]).len()
                 })
                 .collect();
-            data.extend(nal(
-                unit_type,
-                &[&end(i, &sizes)[..], &segment.bytes].concat(),
-            ));
+            for (kind, slices) in slices.iter_mut().enumerate() {
+                let bytes = [&end(i, kind, &sizes)[..], &segment.bytes].concat();
+                let unit = nal(unit_type, &bytes);
+                match slices.last_mut() {
+                    Some(slice) if segments[i].dependent => Vec::extend(slice, unit),
+                    _ => slices.push(unit),
+                }
+            }
+        }
+        for (pictures, slices) in pictures.iter_mut().zip(slices) {
+            pictures.push(slices);
         }
         kept.push(poc);
-        pictures += 1;
     }
-    Stream {
-        data,
+    let [alone, apart] = pictures;
+    [(sets, alone), (sets_apart, apart)].map(|(sets, pictures)| Slices {
+        sets,
         pictures,
-        settings,
-    }
+        settings: settings.clone(),
+    })
 }
 
 /// The addresses of the CTBs in coding order, and the slice segments that share them.
@@ -235,21 +331,24 @@ fn references(
     references
 }
 
-/// `slice_segment_header` up to the entry points. `None`: the draw is not valid.
+/// `slice_segment_header` up to the entry points, of a slice of `plane` if the colour planes are coded
+/// apart. `None`: the draw is not valid.
 fn header(
     r: &mut Random,
     picture: &Picture<'_>,
     segment: Segment,
     addresses: &[u32],
+    plane: Option<Plane>,
 ) -> Option<Bits> {
     let Picture { sps, pps, .. } = *picture;
     let mut b = Bits::default();
-    b.flag(segment.start == 0);
+    let first = segment.start == 0 && plane.is_none_or(|plane| plane.first);
+    b.flag(first);
     if picture.idr {
         b.flag(false); // no_output_of_prior_pics_flag
     }
     b.ue(picture.pps_id);
-    if segment.start > 0 {
+    if !first {
         if pps.dependent_segments {
             b.flag(segment.dependent);
         }
@@ -268,6 +367,9 @@ fn header(
     b.ue(kind);
     if pps.output_flag {
         b.flag(picture.output);
+    }
+    if let Some(plane) = plane {
+        b.u(2, plane.id);
     }
     if !picture.idr {
         b.u(8, picture.poc as u32 & 255);
