@@ -19,6 +19,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 6. **`std::arch` ne sert à rien sans `unsafe`** : une fonction ordinaire n'a pas le droit d'appeler une fonction `#[target_feature]`, même pour NEON ou SSE2, toujours présents (rustc 1.100.1).
 7. **L'assembleur de `cargo rustc -- --emit asm` n'est pas celui d'une compilation normale** : des boucles y sont vectorisées et ne le sont plus dans le vrai programme. Désassembler la bibliothèque construite par `cargo build --release`. De même, un essai isolé avec `codegen-units=1` a choisi une forme que ThinLTO défait : compiler avec `codegen-units=16`.
 8. **Compter sur la quatrième image, pas sur la première** : `vec![0; n]` est gratuit la première fois, puis glibc efface la mémoire rendue par l'image d'avant. 4,6 Mo par image de 2 Mpx sont restés cachés ainsi dans les profils de callgrind.
+9. **La place de la pile change les temps.** Un tableau à cheval sur deux pages ralentissait une vidéo de 40 à 76 %, selon la longueur des arguments et des variables d'environnement. Un écart sur une seule vidéo se remesure avec une variable d'environnement de longueurs diverses, et les tableaux des boucles chaudes s'alignent (`repr(align(64))`).
 
 ## AV1, décodeur
 
@@ -212,7 +213,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Éviter la copie de la dernière image d'un flux non marqué fixe | 0 | | |
 | Opérations en attente plus petites | 1,003 | | |
 | État des blocs glissant pour les images inter | 1,003 | | |
-| Image montrée rendue sans copie (borne haute, essai non correct) | x86-64 0,998 ± 0,010, M5 0,99 | il faudrait une nouvelle fonction publique | |
+| Image montrée rendue sans copie (borne haute, essai non correct ; puis prêtée à une fonction, essai correct) | x86-64 0,998 ± 0,010, M5 0,99 ; prêtée, M5 0,988 à 0,998 sur 7 vidéos | il faudrait une nouvelle fonction publique | un appelant qui n'a pas besoin de garder l'image |
 | x86-64, tableaux effacés à chaque image | environ 0,15 % à gagner, non essayé | callgrind en montre 3 à 5 %, mais il compte chaque octet de `rep stosb` comme une instruction | |
 
 ### Conversion des couleurs
