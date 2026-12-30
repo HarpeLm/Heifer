@@ -1240,6 +1240,9 @@ pub struct Sps {
     pub range_extension: SpsRangeExtension,
     /// `inter_view_mv_vert_constraint_flag` from `sps_multilayer_extension()` (§F.7.3.2.2.2).
     pub inter_view_mv_vert_constraint_flag: bool,
+    /// `sps_3d_extension_flag`: the layers above the base one use the tools of 3D-HEVC, which are
+    /// not implemented. The base layer does not.
+    pub sps_3d_extension_flag: bool,
 }
 
 impl Sps {
@@ -1401,6 +1404,10 @@ impl Sps {
             r.ue_max(depth_max, "max_transform_hierarchy_depth_intra")? as u8;
 
         let scaling_list = if r.flag()? {
+            // sps_infer_scaling_list_flag
+            if vps_ref.is_some() && r.flag()? {
+                return Err(Error::Unimplemented("scaling lists of another layer"));
+            }
             Some(if r.flag()? {
                 ScalingList::parse(&mut r)?
             } else {
@@ -1460,11 +1467,12 @@ impl Sps {
 
         let mut range_extension = SpsRangeExtension::default();
         let mut inter_view_mv_vert_constraint_flag = false;
+        let mut sps_3d_extension_flag = false;
         if r.flag()? {
             // sps_extension_present_flag
             let sps_range_extension_flag = r.flag()?;
             let sps_multilayer_extension_flag = r.flag()?;
-            let sps_3d_extension_flag = r.flag()?;
+            sps_3d_extension_flag = r.flag()?;
             let sps_scc_extension_flag = r.flag()?;
             r.skip(4)?; // sps_extension_4bits: ignored
             if sps_range_extension_flag {
@@ -1483,8 +1491,9 @@ impl Sps {
             if sps_multilayer_extension_flag {
                 inter_view_mv_vert_constraint_flag = r.flag()?;
             }
-            if sps_3d_extension_flag {
-                return Err(Error::Unimplemented("3D-HEVC"));
+            // No profile has both: what follows `sps_3d_extension()` is not read.
+            if sps_3d_extension_flag && sps_scc_extension_flag {
+                return Err(Error::Unimplemented("3D-HEVC with SCC"));
             }
             // sps_curr_pic_ref_enabled_flag, palette_mode_enabled_flag,
             // motion_vector_resolution_control_idc and intra_boundary_filtering_disabled_flag.
@@ -1529,6 +1538,7 @@ impl Sps {
             vui,
             range_extension,
             inter_view_mv_vert_constraint_flag,
+            sps_3d_extension_flag,
         };
         let (w, h) = sps.output_size();
         if w == 0 || h == 0 {
@@ -1680,6 +1690,12 @@ pub struct Pps {
     pub range_extension: PpsRangeExtension,
     /// `poc_reset_info_present_flag` from `pps_multilayer_extension()` (§F.7.3.2.3.2).
     pub poc_reset_info_present_flag: bool,
+    /// `pps_multilayer_extension()` has the pictures of other layers changed before they are
+    /// references (offsets, phases, colour mapping), or takes their scaling lists: this is SHVC,
+    /// not implemented.
+    pub changes_reference_layers: bool,
+    /// `pps_3d_extension_flag`, as [`Sps::sps_3d_extension_flag`].
+    pub pps_3d_extension_flag: bool,
 }
 
 impl Pps {
@@ -1793,11 +1809,13 @@ impl Pps {
             ..Default::default()
         };
         let mut poc_reset_info_present_flag = false;
+        let mut changes_reference_layers = false;
+        let mut pps_3d_extension_flag = false;
         if r.flag()? {
             // pps_extension_present_flag
             let pps_range_extension_flag = r.flag()?;
             let pps_multilayer_extension_flag = r.flag()?;
-            let pps_3d_extension_flag = r.flag()?;
+            pps_3d_extension_flag = r.flag()?;
             let pps_scc_extension_flag = r.flag()?;
             r.skip(4)?; // pps_extension_4bits: ignored
             if pps_range_extension_flag {
@@ -1827,9 +1845,12 @@ impl Pps {
             }
             if pps_multilayer_extension_flag {
                 poc_reset_info_present_flag = r.flag()?;
+                // The base layer decodes even if the rest is damaged.
+                changes_reference_layers = changes_reference_layers_in(&mut r).unwrap_or(true);
             }
-            if pps_3d_extension_flag {
-                return Err(Error::Unimplemented("3D-HEVC"));
+            // The extension for screen content comes last: what precedes it must be read whole.
+            if pps_scc_extension_flag && (pps_3d_extension_flag || changes_reference_layers) {
+                return Err(Error::Unimplemented("SCC with other layers"));
             }
             // pps_curr_pic_ref_enabled_flag, residual_adaptive_colour_transform_enabled_flag and
             // pps_palette_predictor_initializers_present_flag.
@@ -1871,8 +1892,37 @@ impl Pps {
             slice_segment_header_extension_present_flag,
             range_extension,
             poc_reset_info_present_flag,
+            changes_reference_layers,
+            pps_3d_extension_flag,
         })
     }
+}
+
+/// Reads `pps_multilayer_extension()` (§F.7.3.2.3.4) after its first flag: see
+/// [`Pps::changes_reference_layers`]. It stops where the answer is known to be yes.
+fn changes_reference_layers_in(r: &mut BitReader<'_>) -> Result<bool, Error> {
+    // pps_infer_scaling_list_flag
+    if r.flag()? {
+        return Ok(true);
+    }
+    for _ in 0..r.ue_max(62, "num_ref_loc_offsets")? {
+        r.bits(6)?; // ref_loc_offset_layer_id
+        // scaled_ref_layer_offset_present_flag, then ref_region_offset_present_flag
+        for _ in 0..2 {
+            if r.flag()? {
+                for _ in 0..4 {
+                    if r.se()? != 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        // resample_phase_set_present_flag
+        if r.flag()? {
+            return Ok(true);
+        }
+    }
+    r.flag() // colour_mapping_enabled_flag
 }
 
 /// All active parameter sets, indexed by their ID.
@@ -2661,7 +2711,9 @@ pub(crate) mod tests {
             Err(Error::Unimplemented(name)) => assert!(name.contains(what), "{name}"),
             other => panic!("{what}: {other:?}"),
         };
-        unimplemented(sps(0b0010_0000, 0), "3D-HEVC");
+        // The base layer does not use the tools of 3D-HEVC.
+        assert!(sps(0b0010_0000, 0).unwrap().sps_3d_extension_flag);
+        unimplemented(sps(0b0011_0000, 0), "3D-HEVC");
         // Current picture referencing; then the extension with every tool off, which decodes.
         unimplemented(sps(0b0001_0000, 0b10000), "SCC");
         sps(0b0001_0000, 0).unwrap();
@@ -2691,9 +2743,42 @@ pub(crate) mod tests {
         w.bit(false).bit(false).ue(0).bit(true); // slice_header_ext=1
         w.bit(true).bit(false).bit(true).bits(0, 6); // pps_ext, range=0, multilayer=1
         w.bit(true); // poc_reset_info_present_flag = 1
-        let pps = Pps::parse(&w.finish(), &sps_list).unwrap();
-        assert!(pps.slice_segment_header_extension_present_flag);
-        assert!(pps.poc_reset_info_present_flag);
+        let pps = |multilayer: &dyn Fn(&mut BitWriter)| {
+            let mut w = w.clone();
+            multilayer(&mut w);
+            Pps::parse(&w.finish(), &sps_list).unwrap()
+        };
+        let unused = pps(&|w| {
+            w.bit(false).ue(0).bit(false);
+        });
+        assert!(unused.slice_segment_header_extension_present_flag);
+        assert!(unused.poc_reset_info_present_flag);
+        assert!(!unused.changes_reference_layers);
+        // Offsets of 0 for one layer, then one that is not 0.
+        for (offset, changes) in [(0, false), (-3, true)] {
+            let pps = pps(&|w| {
+                w.bit(false).ue(1).bits(0, 6).bit(false);
+                w.bit(true).se(0).se(0).se(offset).se(0);
+                w.bit(false).bit(false);
+            });
+            assert_eq!(pps.changes_reference_layers, changes);
+        }
+        // The scaling lists of another layer, phases, and a colour mapping.
+        let inferred = pps(&|w| {
+            w.bit(true).bits(0, 6);
+        });
+        let phases = pps(&|w| {
+            w.bit(false).ue(1).bits(0, 6).bit(false).bit(false);
+            w.bit(true).ue(0).ue(0).ue(8).ue(8).bit(false);
+        });
+        let mapping = pps(&|w| {
+            w.bit(false).ue(0).bit(true);
+        });
+        assert!(
+            [inferred, phases, mapping]
+                .iter()
+                .all(|p| p.changes_reference_layers)
+        );
     }
 
     /// An SPS whose fields next to a limit of §7.4.3.2 can be set.
