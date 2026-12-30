@@ -313,6 +313,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | `near_sides` simplifié et en ligne, avec les marques (x86-64) | AMD +0,7 %, Intel +1,2 % | | fait le 27 décembre 2026, sans les marques |
 | SAO d'un bloc hors ligne, avec largeurs connues (x86-64) | 0 | ffmpeg y a de l'AVX2 | |
 | `add_products` avec moins de masques, `store_columns` par trois `zip` ou par `black_box` (x86-64) | code plus long | LLVM perd `pmaddwd` ou les paires | |
+| Sortir de `Parser` le prédicteur de palette et les drapeaux de SCC (2026-12-30) | 0 instruction gagnée sur x86-64 : `residual_coding` en fait toujours 1 % de plus qu'avant SCC | son code n'a pas changé : le compilateur range autrement ses registres | le compilateur change |
 
 ## HEIC, encodeur
 
