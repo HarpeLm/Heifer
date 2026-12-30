@@ -1353,7 +1353,7 @@ fn encode_kind_sharing(
                 return Err(Error::InvalidInput("reference picture of another size"));
             }
             enc.recon.set_references(
-                [vec![(reference, ref_poc, false)], Vec::new()],
+                [vec![(Some(reference), ref_poc, false)], Vec::new()],
                 [None, None],
             );
             enc.references = [Some(reference), None];
@@ -1374,8 +1374,10 @@ fn encode_kind_sharing(
                     return Err(Error::InvalidInput("reference picture of another size"));
                 }
             }
-            enc.recon
-                .set_references([vec![(r0, p0, false)], vec![(r1, p1, false)]], [None, None]);
+            enc.recon.set_references(
+                [vec![(Some(r0), p0, false)], vec![(Some(r1), p1, false)]],
+                [None, None],
+            );
             enc.references = [Some(r0), Some(r1)];
             enc.ref_motions = ref_motions;
             enc.poc = poc as i32;
