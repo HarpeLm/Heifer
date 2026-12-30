@@ -177,7 +177,7 @@ friction rather than adding another large codec subsystem:
 
 - iPhone 15/16 photos from iOS 18 (the files other web decoders reject), Pixel, recent Samsung
   and Xiaomi, ProRAW-adjacent HEIC.
-- Every new fixture becomes a regression test. Contributions welcome in [#41](https://github.com/HarpeLm/Heifer/issues/41).
+- Every new fixture becomes a regression test. Contributions welcome in [#41](https://github.com/memsafe-codecs/Heifer/issues/41).
 
 ### 2. OSS-Fuzz (#22)
 
@@ -190,15 +190,15 @@ friction rather than adding another large codec subsystem:
   - stills take 5% more time on one thread, and 6 to 8% less on four and ten threads, over 24
     pictures: 8 and 10 bits, 4:4:4, film grain, lossless. Without loop restoration they are 3%
     behind on one thread; with it, 10%
-    ([#44](https://github.com/HarpeLm/Heifer/issues/44), [#45](https://github.com/HarpeLm/Heifer/issues/45));
+    ([#44](https://github.com/memsafe-codecs/Heifer/issues/44), [#45](https://github.com/memsafe-codecs/Heifer/issues/45));
   - sequences given to `Decoder::decode_ahead`, over 8 clips, take 34% more cycles on one thread, as
     long on four and 8% longer on ten.
-- No x86-64 measurement yet, where dav1d has AVX2 and AVX-512 code ([#43](https://github.com/HarpeLm/Heifer/issues/43)).
+- No x86-64 measurement yet, where dav1d has AVX2 and AVX-512 code ([#43](https://github.com/memsafe-codecs/Heifer/issues/43)).
 
 ### 4. Single-thread hot loops
 
 - Multi-threaded HEIC decoding is already faster than libheif. Remaining single-thread hotspots
-  (such as `residual_coding`, [#47](https://github.com/HarpeLm/Heifer/issues/47)) remain targets for further gains without `unsafe`.
+  (such as `residual_coding`, [#47](https://github.com/memsafe-codecs/Heifer/issues/47)) remain targets for further gains without `unsafe`.
 
 ### 5. Smaller items
 
