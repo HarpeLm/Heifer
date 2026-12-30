@@ -173,7 +173,32 @@ struct Shared<'a> {
     /// Threads for a task that is alone.
     spare: usize,
     max_pixels: u64,
-    stash: Arc<Stash>,
+    /// `None` if each frame has its own.
+    stash: Option<Arc<Stash>>,
+}
+
+/// If `frames` may share the memory of their rows and tiles. It stays as large as the largest that
+/// used it: with other sizes, the small rows of a frame would keep the memory of large ones.
+fn alike(frames: &[CodedFrame<'_>]) -> bool {
+    let mut coded = frames
+        .iter()
+        .filter(|f| f.header.show_existing_frame.is_none());
+    let Some(first) = coded.next() else {
+        return true;
+    };
+    let (fh, tiles) = (&first.header, &first.header.tile_info);
+    let largest = |starts: &[u32]| starts.windows(2).map(|s| s[1] - s[0]).max().unwrap_or(0);
+    let tile = u64::from(largest(&tiles.mi_col_starts)) * u64::from(largest(&tiles.mi_row_starts));
+    let frame = u64::from(fh.mi_cols) * u64::from(fh.mi_rows);
+    tile * first.tiles.len() as u64 <= 4 * frame
+        && coded.all(|other| {
+            let (a, b) = (&first.sequence, &other.sequence);
+            (fh.frame_width, fh.frame_height)
+                == (other.header.frame_width, other.header.frame_height)
+                && (a.use_128x128_superblock, a.color) == (b.use_128x128_superblock, b.color)
+                && tiles.mi_col_starts == other.header.tile_info.mi_col_starts
+                && tiles.mi_row_starts == other.header.tile_info.mi_row_starts
+        })
 }
 
 impl Decoder {
@@ -229,7 +254,7 @@ impl Decoder {
             ahead,
             spare: if alone { threads } else { 1 },
             max_pixels: self.max_pixels(),
-            stash: Arc::default(),
+            stash: alike(frames).then(Arc::default),
         };
         std::thread::scope(|scope| {
             // On an error, or a panic of `done`: the threads stop.
@@ -367,12 +392,13 @@ impl<'a> Shared<'a> {
             };
             state.references.enter(frame);
             let slots = state.references.slots.clone();
+            let stash = self.stash.clone().unwrap_or_default();
             let current = match frame.header.show_existing_frame {
                 Some(idx) => state.references.existing(idx),
                 None => {
                     let sb_log2 = 6 + u32::from(frame.sequence.use_128x128_superblock);
                     let mut current = RefFrame::new(frame, sb_log2);
-                    current.stash = Arc::downgrade(&self.stash);
+                    current.stash = Arc::downgrade(&stash);
                     Ok(Arc::new(current))
                 }
             };
@@ -381,9 +407,9 @@ impl<'a> Shared<'a> {
                     state.references.refresh(frame, &current);
                     let out = Arc::clone(&current);
                     let work: Arc<dyn Work + 'a> = if frame.sequence.color.bit_depth == 8 {
-                        Arc::new(Coded::<u8>::new(frame, slots, out, self))
+                        Arc::new(Coded::<u8>::new(frame, slots, out, self, stash))
                     } else {
-                        Arc::new(Coded::<u16>::new(frame, slots, out, self))
+                        Arc::new(Coded::<u16>::new(frame, slots, out, self, stash))
                     };
                     Flight {
                         work: Some(work),
@@ -603,6 +629,7 @@ impl<'a, S: PainterSlot + 'static> Coded<'a, S> {
         slots: [Option<Arc<RefFrame>>; 8],
         out: Arc<RefFrame>,
         shared: &Shared<'_>,
+        stash: Arc<Stash>,
     ) -> Self {
         let rows = (frame.header.mi_rows as usize).div_ceil(superblock(frame));
         let empty = || RowSamples {
@@ -616,7 +643,7 @@ impl<'a, S: PainterSlot + 'static> Coded<'a, S> {
             out,
             max_pixels: shared.max_pixels,
             spare: shared.spare,
-            stash: Arc::clone(&shared.stash),
+            stash,
             begun: OnceLock::new(),
             tiles: frame.tiles.iter().map(|_| Mutex::new(None)).collect(),
             reading: Mutex::new(Reading {
@@ -1183,6 +1210,35 @@ impl<S: PainterSlot + 'static> Work for Coded<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream whose frames change size would otherwise take more memory with each of them.
+    #[test]
+    fn only_frames_of_one_shape_share_memory() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/streams/tiles_many.obu");
+        let data = std::fs::read(path).unwrap();
+        let frame = crate::frames(&data, &[]).unwrap().remove(0);
+        assert!(alike(&[frame.clone(), frame.clone()]));
+        let changes: [fn(&mut CodedFrame<'_>); 4] = [
+            |f| f.header.frame_width += 8,
+            |f| f.header.frame_height += 8,
+            |f| f.sequence.color.bit_depth = 10,
+            |f| f.header.tile_info.mi_col_starts[1] += 16,
+        ];
+        for change in changes {
+            let mut other = frame.clone();
+            change(&mut other);
+            assert!(!alike(&[frame.clone(), other]));
+        }
+        // One tile much larger than the others.
+        let mut uneven = frame;
+        let starts = &mut uneven.header.tile_info.mi_col_starts;
+        let (count, end) = (starts.len(), starts[starts.len() - 1]);
+        *starts = (0..count as u32 - 1).chain([end]).collect();
+        let starts = &mut uneven.header.tile_info.mi_row_starts;
+        let (count, end) = (starts.len(), starts[starts.len() - 1]);
+        *starts = (0..count as u32 - 1).chain([end]).collect();
+        assert!(!alike(&[uneven]));
+    }
 
     /// A frame has up to 4096 tiles: those that are over are not gone through for each task.
     #[test]
