@@ -393,10 +393,15 @@ impl<'a> Exif<'a> {
     /// from MakerNote tags 33 and 48 with Apple's published formula ("Applying Apple HDR effect
     /// to your photos"). `None` if the photo does not carry both tags.
     pub fn apple_hdr_headroom(&self) -> Option<f32> {
-        let note = self.apple_maker_note()?;
-        let m33 = note.real(note.ifd0, tag::APPLE_HDR_33)? as f32;
-        let m48 = note.real(note.ifd0, tag::APPLE_HDR_48)? as f32;
+        let (m33, m48) = self.apple_hdr_tags()?;
         Some(apple_headroom(m33, m48))
+    }
+
+    /// MakerNote tags 33 and 48 of an Apple photo.
+    pub(crate) fn apple_hdr_tags(&self) -> Option<(f32, f32)> {
+        let note = self.apple_maker_note()?;
+        let real = |tag| note.real(note.ifd0, tag).map(|v| v as f32);
+        Some((real(tag::APPLE_HDR_33)?, real(tag::APPLE_HDR_48)?))
     }
 
     fn exif_ifd(&self) -> Option<usize> {
@@ -487,7 +492,7 @@ impl<'a> Exif<'a> {
 }
 
 /// Apple's headroom formula from MakerNote tags 33 and 48.
-fn apple_headroom(m33: f32, m48: f32) -> f32 {
+pub(crate) fn apple_headroom(m33: f32, m48: f32) -> f32 {
     let stops = match (m33 < 1.0, m48 <= 0.01) {
         (true, true) => -20.0 * m48 + 1.8,
         (true, false) => -0.101 * m48 + 1.601,
