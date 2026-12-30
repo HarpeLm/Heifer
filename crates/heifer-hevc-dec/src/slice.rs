@@ -8,6 +8,7 @@ use crate::Error;
 use crate::bitreader::BitReader;
 use crate::nal::{NalHeader, NalUnitType};
 use crate::params::{ParameterSets, ShortTermRps, Sps, parse_st_ref_pic_set};
+use crate::refs::place_in_temp_list;
 
 /// Explicit weighted prediction of one reference picture (§7.4.7.3): weight and offset of
 /// luma, Cb and Cr, the offsets already scaled to the sample bit depth.
@@ -105,9 +106,10 @@ fn ceil_log2(n: usize) -> u32 {
     }
 }
 
-/// Derives per-entry `is_inter_layer` flags for `pred_weight_table()` in §G.8.3.4 list order.
+/// The entries of a list, in the order of §G.8.3.4, that `pred_weight_table()` has nothing for:
+/// inter-layer reference pictures, and the current one (`with_current`).
 #[allow(clippy::too_many_arguments)]
-fn inter_layer_flags(
+fn entries_without_weight(
     list: usize,
     st_rps: &ShortTermRps,
     lt_used: usize,
@@ -115,8 +117,9 @@ fn inter_layer_flags(
     il1_len: usize,
     num_active: usize,
     list_entry: Option<&[u8]>,
+    with_current: bool,
 ) -> Vec<bool> {
-    if il0_len == 0 && il1_len == 0 {
+    if il0_len == 0 && il1_len == 0 && !with_current {
         return Vec::new();
     }
     let st_before = st_rps
@@ -139,16 +142,15 @@ fn inter_layer_flags(
     temp.extend(std::iter::repeat_n(true, first_il));
     temp.extend(std::iter::repeat_n(false, second_st + lt_used));
     temp.extend(std::iter::repeat_n(true, second_il));
+    temp.extend(with_current.then_some(true));
     if temp.is_empty() {
         return Vec::new();
     }
+    let current_last = with_current && list == 0;
     (0..num_active)
         .map(|i| {
-            let idx = match list_entry {
-                Some(entries) => entries.get(i).map_or(i % temp.len(), |&e| usize::from(e)),
-                None => i % temp.len(),
-            };
-            temp.get(idx).copied().unwrap_or(false)
+            place_in_temp_list(i, temp.len(), num_active, list_entry, current_last)
+                .is_some_and(|place| temp[place])
         })
         .collect()
 }
@@ -210,6 +212,8 @@ pub struct SliceHeader {
     pub collocated_ref_idx: u8,
     /// `five_minus_max_num_merge_cand`.
     pub five_minus_max_num_merge_cand: u8,
+    /// `use_integer_mv_flag`: motion vectors point at whole samples.
+    pub use_integer_mv_flag: bool,
     /// `list_entry_l0` when `ref_pic_list_modification_flag_l0` is set.
     pub list_entry_l0: Option<Vec<u8>>,
     /// `list_entry_l1` when `ref_pic_list_modification_flag_l1` is set (B slices).
@@ -230,6 +234,9 @@ pub struct SliceHeader {
     pub slice_cb_qp_offset: i8,
     /// `slice_cr_qp_offset`.
     pub slice_cr_qp_offset: i8,
+    /// `PpsActQpOffsetY + slice_act_y_qp_offset`, and the same for Cb and Cr: what the adaptive
+    /// colour transform changes the quantization parameters by.
+    pub act_qp_offsets: [i8; 3],
     /// `cu_chroma_qp_offset_enabled_flag`.
     pub cu_chroma_qp_offset_enabled_flag: bool,
     /// `slice_deblocking_filter_disabled_flag` (inherited from the PPS when not overridden).
@@ -417,6 +424,7 @@ impl SliceHeader {
             let mut collocated_from_l0_flag = true;
             let mut collocated_ref_idx = 0;
             let mut five_minus_max_num_merge_cand = 0;
+            let mut use_integer_mv_flag = false;
             let mut list_entry_l0 = None;
             let mut list_entry_l1 = None;
             let mut mvd_l1_zero_flag = false;
@@ -442,9 +450,14 @@ impl SliceHeader {
                 } else {
                     0
                 };
-                // NumPicTotalCurr (7-55 / F-69): short-term, long-term and active inter-layer.
+                // NumPicTotalCurr (7-55 / F-69): short-term, long-term, active inter-layer and
+                // the current picture.
                 let lt_used = long_term_refs.iter().filter(|l| l.used_by_curr_pic).count();
-                let total = st_rps.used_count() + lt_used + active_ref_layer_ids.len();
+                let with_current = pps.scc_extension.curr_pic_ref_enabled_flag;
+                let total = st_rps.used_count()
+                    + lt_used
+                    + active_ref_layer_ids.len()
+                    + usize::from(with_current);
                 if pps.lists_modification_present_flag && total > 1 {
                     let bits = usize::BITS - (total - 1).leading_zeros();
                     let mut entries = |num: usize| -> Result<Option<Vec<u8>>, Error> {
@@ -495,7 +508,7 @@ impl SliceHeader {
                             }
                         }
                     }
-                    let is_il_l0 = inter_layer_flags(
+                    let is_il_l0 = entries_without_weight(
                         0,
                         &st_rps,
                         lt_used,
@@ -503,9 +516,10 @@ impl SliceHeader {
                         il1_len,
                         num_l0,
                         list_entry_l0.as_deref(),
+                        with_current,
                     );
                     let is_il_l1 = if is_b {
-                        inter_layer_flags(
+                        entries_without_weight(
                             1,
                             &st_rps,
                             lt_used,
@@ -513,6 +527,7 @@ impl SliceHeader {
                             il1_len,
                             num_l1,
                             list_entry_l1.as_deref(),
+                            with_current,
                         )
                     } else {
                         Vec::new()
@@ -525,6 +540,10 @@ impl SliceHeader {
                     }
                 }
                 five_minus_max_num_merge_cand = r.ue_max(4, "five_minus_max_num_merge_cand")? as u8;
+                use_integer_mv_flag = match sps.scc_extension.motion_vector_resolution_control_idc {
+                    2 => r.flag()?,
+                    idc => idc == 1,
+                };
             }
 
             let qp_bd_offset = 6 * (i32::from(sps.bit_depth_luma) - 8);
@@ -540,6 +559,17 @@ impl SliceHeader {
                     || !(-12..=12).contains(&(pps.pps_cr_qp_offset + slice_cr_qp_offset))
                 {
                     return Err(Error::Invalid("chroma QP offset out of range"));
+                }
+            }
+            let mut act_qp_offsets = pps.scc_extension.act_qp_offsets.unwrap_or_default();
+            if pps.scc_extension.slice_act_qp_offsets_present_flag {
+                for offset in &mut act_qp_offsets {
+                    *offset += r.se_range(-12, 12, "slice_act_qp_offset")? as i8;
+                    if !(-12..=12).contains(offset) {
+                        return Err(Error::Invalid(
+                            "QP offset of the colour transform out of range",
+                        ));
+                    }
                 }
             }
             let cu_chroma_qp_offset_enabled_flag =
@@ -587,6 +617,7 @@ impl SliceHeader {
                 collocated_from_l0_flag,
                 collocated_ref_idx,
                 five_minus_max_num_merge_cand,
+                use_integer_mv_flag,
                 list_entry_l0,
                 list_entry_l1,
                 mvd_l1_zero_flag,
@@ -597,6 +628,7 @@ impl SliceHeader {
                 slice_qp_delta,
                 slice_cb_qp_offset,
                 slice_cr_qp_offset,
+                act_qp_offsets,
                 cu_chroma_qp_offset_enabled_flag,
                 slice_deblocking_filter_disabled_flag,
                 slice_beta_offset_div2,
@@ -1171,15 +1203,23 @@ mod tests {
             positive: vec![pic(true)],
         };
         // Two pictures before, one after, a long-term one, one and two of other layers.
-        let flags = |list, count, entries| inter_layer_flags(list, &rps, 1, 1, 2, count, entries);
+        let flags = |list, count, entries| {
+            entries_without_weight(list, &rps, 1, 1, 2, count, entries, false)
+        };
         let (f, t) = (false, true);
         assert_eq!(flags(0, 8, None), [f, f, t, f, f, t, t, f]);
         assert_eq!(flags(1, 8, None), [f, t, t, f, f, f, t, f]);
-        assert_eq!(flags(0, 3, Some(&[2])), [t, f, t]);
+        assert_eq!(flags(0, 3, Some(&[2, 0, 2])), [t, f, t]);
         assert_eq!(flags(0, 4, Some(&[6, 3, 5, 1])), [t, f, t, f]);
-        assert_eq!(inter_layer_flags(0, &rps, 0, 0, 0, 3, None), []);
-        assert_eq!(inter_layer_flags(0, &rps, 0, 0, 1, 4, None), [f, f, f, t]);
-        assert_eq!(inter_layer_flags(0, &rps, 0, 1, 0, 4, None), [f, f, t, f]);
+        assert_eq!(entries_without_weight(0, &rps, 0, 0, 0, 3, None, false), []);
+        assert_eq!(
+            entries_without_weight(0, &rps, 0, 0, 1, 4, None, false),
+            [f, f, f, t]
+        );
+        assert_eq!(
+            entries_without_weight(0, &rps, 0, 1, 0, 4, None, false),
+            [f, f, t, f]
+        );
     }
 
     #[test]
