@@ -1,14 +1,32 @@
 --- src/syntax.rs
 +++ src/syntax.rs
-@@ -727,6 +727,7 @@
+@@ -286,6 +286,8 @@
+     /// Whether the residual of the transform blocks that follow is in another colour space
+     /// (`tu_residual_act_flag`). Only called with pictures that may change it.
+     fn colour_transform(&mut self, _on: bool) {}
++    /// The motion given for a coding unit is not that of the stream.
++    fn forget(&mut self, _x: u32, _y: u32, _size: u32) {}
+     /// The samples of one component of a coding unit in palette mode, at the place of `tb`, which
+     /// also tells how they are quantized. Its `log2_size` is that of the coding unit.
+     fn palette(&mut self, _tb: &TransformBlock<'_>, _samples: &PaletteSamples<'_>) {}
+@@ -325,7 +327,7 @@
+ }
+ 
+ /// Per-picture parsing state, shared by all slice segments of a picture.
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ pub struct Picture<'a> {
+     /// Active SPS.
+     pub sps: &'a Sps,
+@@ -755,6 +757,7 @@
          refs: Option<SliceRefs<'p>>,
      ) -> Result<Self, Error> {
          let (sps, pps) = (pic.sps, pic.pps);
 +        crate::cabac::start_segment();
          let init_type = Contexts::init_type(header.slice_type, header.cabac_init_flag);
-         Ok(Self {
+         let mut parser = Self {
              sps,
-@@ -929,6 +930,7 @@
+@@ -972,6 +975,7 @@
                  sink.row_of_ctbs(cy);
              }
  
@@ -16,7 +34,7 @@
              let end_of_slice_segment = self.engine.decode_terminate() == 1;
              if wpp && cx == self.pic.layout.tile_column_start(cx) + 1 {
                  self.pic.wpp_saved = Some(self.ctx);
-@@ -954,9 +956,11 @@
+@@ -999,9 +1003,11 @@
              if (self.pps.tiles.is_some() && new_tile)
                  || (wpp && (next_x == self.pic.layout.tile_column_start(next_x) || new_tile))
              {
@@ -28,7 +46,60 @@
                  self.pos += self.engine.aligned_position_after_terminate();
                  let rest = self.data.get(self.pos..).ok_or(Error::UnexpectedEof)?;
                  self.engine = ArithmeticDecoder::new(rest)?;
-@@ -1487,17 +1491,17 @@
+@@ -1159,10 +1165,51 @@
+             }
+             Ok(())
+         } else {
+-            self.coding_unit(x0, y0, log2_size, depth, sink)
++            self.valid_coding_unit(x0, y0, log2_size, depth, sink)
+         }
+     }
+ 
++    /// Draws a coding unit until it is one that a stream may have.
++    fn valid_coding_unit(
++        &mut self,
++        x0: u32,
++        y0: u32,
++        log2_size: u8,
++        depth: u8,
++        sink: &mut impl Sink,
++    ) -> Result<(), Error> {
++        let place = crate::cabac::place();
++        let pic = self.pic.clone();
++        let before = (
++            (self.ctx, self.engine.clone(), self.pos),
++            self.palette_predictor.clone(),
++            (self.is_cu_qp_delta_coded, self.cu_qp_delta_val),
++            (self.is_cu_chroma_qp_offset_coded, self.cu_qp_offset),
++            (self.qp_y_pred, self.last_qp_y),
++            (self.first_qg_in_substream, self.current_qg),
++        );
++        let mut result = Ok(());
++        for _ in 0..300 {
++            result = self.coding_unit(x0, y0, log2_size, depth, sink);
++            if !matches!(result, Err(Error::Invalid(_))) {
++                break;
++            }
++            crate::cabac::back_to(place);
++            self.pic.clone_from(&pic);
++            sink.forget(x0, y0, 1 << log2_size);
++            self.coeffs.fill(0);
++            (
++                (self.ctx, self.engine, self.pos),
++                self.palette_predictor,
++                (self.is_cu_qp_delta_coded, self.cu_qp_delta_val),
++                (self.is_cu_chroma_qp_offset_coded, self.cu_qp_offset),
++                (self.qp_y_pred, self.last_qp_y),
++                (self.first_qg_in_substream, self.current_qg),
++            ) = before.clone();
++        }
++        result
++    }
++
+     /// `Log2MinCuQpDeltaSize`: size of a quantization group.
+     fn log2_min_qg(&self) -> u8 {
+         self.sps.log2_ctb_size - self.pps.diff_cu_qp_delta_depth.unwrap_or(0)
+@@ -1618,17 +1665,17 @@
      ) -> Result<(), Error> {
          let start = self.pos + self.engine.aligned_position_after_terminate();
          let data = self.data.get(start..).ok_or(Error::UnexpectedEof)?;
@@ -50,20 +121,20 @@
                      .collect::<Result<Vec<_>, _>>()
              };
              (read()?, read()?)
-@@ -1757,8 +1761,10 @@
-                     abs += 1;
-                 }
-                 if abs == 5 {
--                    abs = self
--                        .eg_bypass(0)?
-+                    crate::cabac::set_calm(true);
-+                    let suffix = self.eg_bypass(0);
-+                    crate::cabac::set_calm(false);
-+                    abs = suffix?
-                         .checked_add(abs)
-                         .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
-                 }
-@@ -2410,11 +2416,21 @@
+@@ -1864,8 +1911,10 @@
+             abs += 1;
+         }
+         if abs == 5 {
+-            abs = self
+-                .eg_bypass(0)?
++            crate::cabac::set_calm(true);
++            let suffix = self.eg_bypass(0);
++            crate::cabac::set_calm(false);
++            abs = suffix?
+                 .checked_add(abs)
+                 .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
+         }
+@@ -2570,10 +2619,20 @@
                  // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
                  // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
                  // A hidden sign is not known yet: `coeff_max + 1` stays for `coeff_min`.
@@ -74,14 +145,31 @@
              }
              // The hidden sign is that of the last level: negative if the sum of all is odd.
              signs |= (parity & u32::from(sign_hidden)) << (32 - n_sig);
- 
++
 +            for (k, &level) in levels.iter().enumerate().take(n_sig) {
 +                let level = if (signs << k) as i32 >= 0 { level } else { -level };
 +                if !(coeff_min..=coeff_max).contains(&level) {
 +                    return Err(Error::Invalid("no stream may have this level"));
 +                }
 +            }
-+
+ 
              let sb_base = (ys << 2) * size + (xs << 2);
              let sb = &mut self.coeffs[sb_base..][..3 * size + 4];
-             let coeffs = Coefficients {
+--- src/recon.rs
++++ src/recon.rs
+@@ -4061,6 +4061,15 @@
+ }
+ 
+ impl Sink for Reconstructor<'_, Frame> {
++    fn forget(&mut self, x: u32, y: u32, size: u32) {
++        let info = &mut self.filter_info;
++        let columns = x as usize >> 2..((x + size) as usize).div_ceil(4).min(info.w4);
++        let rows = y as usize >> 2..((y + size) as usize).div_ceil(4).min(info.h4);
++        if !info.motion.is_empty() {
++            fill_units(&mut info.motion, info.w4, columns, rows, inter::ColMotion::INTRA);
++        }
++    }
++
+     fn start_row(&mut self, ctb_y: u32) {
+         self.grow((ctb_y + 1) * self.sps.ctb_size());
+     }
