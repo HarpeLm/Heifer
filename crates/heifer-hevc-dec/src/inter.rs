@@ -70,22 +70,36 @@ pub enum PartMode {
 impl PartMode {
     /// The prediction blocks of a coding unit of size `n` at (`x`, `y`): position and size.
     pub fn blocks(self, x: u32, y: u32, n: u32) -> Vec<(u32, u32, u32, u32)> {
+        self.parts(x, y, n).collect()
+    }
+
+    /// [`Self::blocks`], without memory of their own.
+    pub(crate) fn parts(
+        self,
+        x: u32,
+        y: u32,
+        n: u32,
+    ) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+        // Widths of the columns and heights of the rows.
         let (h, q) = (n / 2, n / 4);
-        match self {
-            Self::Part2Nx2N => vec![(x, y, n, n)],
-            Self::Part2NxN => vec![(x, y, n, h), (x, y + h, n, h)],
-            Self::PartNx2N => vec![(x, y, h, n), (x + h, y, h, n)],
-            Self::PartNxN => vec![
-                (x, y, h, h),
-                (x + h, y, h, h),
-                (x, y + h, h, h),
-                (x + h, y + h, h, h),
-            ],
-            Self::Part2NxnU => vec![(x, y, n, q), (x, y + q, n, n - q)],
-            Self::Part2NxnD => vec![(x, y, n, n - q), (x, y + n - q, n, q)],
-            Self::PartnLx2N => vec![(x, y, q, n), (x + q, y, n - q, n)],
-            Self::PartnRx2N => vec![(x, y, n - q, n), (x + n - q, y, q, n)],
-        }
+        let (widths, heights) = match self {
+            Self::Part2Nx2N => ([n, 0], [n, 0]),
+            Self::Part2NxN => ([n, 0], [h, h]),
+            Self::PartNx2N => ([h, h], [n, 0]),
+            Self::PartNxN => ([h, h], [h, h]),
+            Self::Part2NxnU => ([n, 0], [q, n - q]),
+            Self::Part2NxnD => ([n, 0], [n - q, q]),
+            Self::PartnLx2N => ([q, n - q], [n, 0]),
+            Self::PartnRx2N => ([n - q, q], [n, 0]),
+        };
+        [(0, 0), (0, 1), (1, 0), (1, 1)]
+            .into_iter()
+            .map(move |(row, column): (usize, usize)| {
+                let left = x + column as u32 * widths[0];
+                let top = y + row as u32 * heights[0];
+                (left, top, widths[column], heights[row])
+            })
+            .filter(|&(_, _, w, h)| w > 0 && h > 0)
     }
 
     fn is_vertical_split(self) -> bool {
@@ -741,13 +755,13 @@ fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
         let src = &plane[y0 as usize * stride + x0 as usize..];
         P::interpolate(src, stride, fraction, filters, rows, out);
     } else {
-        let mut stack = [T::default(); (64 + 7) * (64 + 7)];
-        let mut heap;
-        let area = if sw * sh <= stack.len() {
-            &mut stack[..sw * sh]
+        let (mut small, mut large);
+        let area = if sw * sh <= 23 * 23 {
+            small = [T::default(); 23 * 23];
+            &mut small[..sw * sh]
         } else {
-            heap = vec![T::default(); sw * sh];
-            &mut heap[..]
+            large = vec![T::default(); sw * sh];
+            &mut large[..]
         };
         clamped_area(plane, (stride, plane_h), (x0, y0), sw, area);
         P::interpolate(area, sw, fraction, filters, rows, out);
@@ -801,30 +815,38 @@ pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
     rows: &mut [P],
     out: &mut [P],
 ) {
+    let (at, (fx, fy)) = position(c, (x, y), mv, (sw, sh));
+    let (sw, sh) = if c == 0 { (1, 1) } else { (sw, sh) };
+    let fraction = Fraction {
+        fx,
+        fy,
+        w: (w / sw) as usize,
+        h: (h / sh) as usize,
+        bit_depth,
+    };
+    if c == 0 {
+        interpolate::<8, _, _>(plane, size, at, fraction, &LUMA_FILTER, rows, out);
+    } else {
+        interpolate::<4, _, _>(plane, size, at, fraction, &CHROMA_FILTER, rows, out);
+    }
+}
+
+/// The sample of component `c` that `mv` points at from the luma position (`x`, `y`), and how far
+/// past it in quarters of a sample, or in eighths for chroma (8-228, 8-229).
+fn position(
+    c: usize,
+    (x, y): (u32, u32),
+    mv: Mv,
+    (sw, sh): (u32, u32),
+) -> ((i64, i64), (usize, usize)) {
     let (mx, my) = (i64::from(mv[0]), i64::from(mv[1]));
     if c == 0 {
         let at = (i64::from(x) + (mx >> 2), i64::from(y) + (my >> 2));
-        let fraction = Fraction {
-            fx: (mx & 3) as usize,
-            fy: (my & 3) as usize,
-            w: w as usize,
-            h: h as usize,
-            bit_depth,
-        };
-        interpolate::<8, _, _>(plane, size, at, fraction, &LUMA_FILTER, rows, out);
-    } else {
-        // Chroma vectors are in 1/8 chroma samples (8-228, 8-229).
-        let (mx, my) = (mx * 2 / i64::from(sw), my * 2 / i64::from(sh));
-        let at = (i64::from(x / sw) + (mx >> 3), i64::from(y / sh) + (my >> 3));
-        let fraction = Fraction {
-            fx: (mx & 7) as usize,
-            fy: (my & 7) as usize,
-            w: (w / sw) as usize,
-            h: (h / sh) as usize,
-            bit_depth,
-        };
-        interpolate::<4, _, _>(plane, size, at, fraction, &CHROMA_FILTER, rows, out);
+        return (at, ((mx & 3) as usize, (my & 3) as usize));
     }
+    let (mx, my) = (mx * 2 / i64::from(sw), my * 2 / i64::from(sh));
+    let at = (i64::from(x / sw) + (mx >> 3), i64::from(y / sh) + (my >> 3));
+    (at, ((mx & 7) as usize, (my & 7) as usize))
 }
 
 /// Default weighted sample prediction for one list (8-252): back to the sample bit depth.
