@@ -9,8 +9,8 @@
 //!
 //! Two details follow Apple's own decoder (ImageIO) rather than that document, so that the result
 //! matches what Apple devices show: gain map samples are linearized with a 2.2 gamma (the
-//! document says Rec.709), and [`decode_hdr`] limits the headroom to [`APPLE_MAX_HEADROOM`].
-//! On an iPhone 12 Pro photo, heifer then matches ImageIO's HDR decoding within 0.3% on average.
+//! document says Rec.709), and the headroom is limited as told in [`APPLE_MAX_HEADROOM`].
+//! On nine iPhone photos, heifer then matches the HDR decoding of macOS 27 within 0.3%.
 //!
 //! Files with an ISO 21496-1 gain map (`tmap` item) are decoded by the `iso21496` submodule instead.
 //!
@@ -31,23 +31,26 @@ use heifer_isobmff::boxes::Property;
 
 use crate::{
     DecodeControl, Error, Exif, Options, Region, decode_item_controlled, decode_item_with,
-    decode_region_item, format, item_info,
+    decode_region_item, format, item_info, metadata::apple_headroom,
 };
 
 /// Auxiliary type of Apple HDR gain maps.
 pub const APPLE_GAIN_MAP: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
 
 /// Headroom limit applied by Apple's decoder (ImageIO) when decoding to HDR.
-pub const APPLE_MAX_HEADROOM: f32 = 4.0;
+///
+/// With this limit, heifer also stops at 4 as ImageIO does for older photos, whose headroom comes
+/// from the MakerNote, when tag 48 of it is above 0.
+pub const APPLE_MAX_HEADROOM: f32 = 8.0;
 
 /// BT.2408 reference white for HDR, in cd/m²: the linear value 1.0 of [`HdrImage`].
-const REFERENCE_WHITE: f32 = 203.0;
+pub(crate) const REFERENCE_WHITE: f32 = 203.0;
 
 /// Peak luminance of the PQ (SMPTE ST 2084) signal, in cd/m².
 const PQ_PEAK: f32 = 10_000.0;
 
 /// Nominal peak luminance of the HLG reference OOTF, in cd/m².
-const HLG_PEAK: f32 = 1_000.0;
+pub(crate) const HLG_PEAK: f32 = 1_000.0;
 
 /// The transfer function of the base image.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -465,7 +468,7 @@ pub(crate) fn read_gain_map_from_file(
     if let Some(map) = iso21496::read_gain_map(file, options)? {
         return Ok(Some(map));
     }
-    gain_map(file, options)
+    Ok(gain_map(file, options)?.map(|(map, _)| map))
 }
 
 /// Decodes an ISO 21496-1 or Apple gain-mapped image, or an image with a PQ or HLG transfer, in
@@ -580,8 +583,13 @@ pub(crate) fn decode_hdr_from_file(
         c.check()?;
     }
     let gain = optional(gain_map(file, options), &mut failed)?.flatten();
-    let gain = gain.map(|mut g| {
-        g.headroom = g.headroom.min(max_headroom).max(1.0);
+    let gain = gain.map(|(mut g, apple_limit)| {
+        let limit = if max_headroom == APPLE_MAX_HEADROOM {
+            apple_limit
+        } else {
+            max_headroom
+        };
+        g.headroom = g.headroom.min(limit).max(1.0);
         g
     });
 
@@ -608,7 +616,8 @@ pub(crate) fn decode_hdr_from_file(
     })
 }
 
-fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<GainMap>, Error> {
+/// The Apple gain map of the primary image, and the headroom up to which ImageIO applies it.
+fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<(GainMap, f32)>, Error> {
     let primary = file.primary_id;
     let mut aux_items = file.referencing_items(primary, b"auxl").into_iter();
     let found = aux_items.try_fold(None, |found, aux| -> Result<_, Error> {
@@ -623,17 +632,25 @@ fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<GainMap>, E
     let Some(aux) = found else {
         return Ok(None);
     };
-    // Apple: the gain map is valid only with the `HDRGainMapVersion` key and both MakerNote tags.
-    let has_version = file
-        .xmp(aux)?
-        .is_some_and(|x| x.windows(17).any(|w| w == b"HDRGainMapVersion"));
-    let exif = file.exif(primary)?;
-    let headroom = exif
-        .as_deref()
-        .and_then(Exif::parse)
-        .and_then(|e| e.apple_hdr_headroom());
-    let (true, Some(headroom)) = (has_version, headroom) else {
+    // Apple: the gain map is valid only with the `HDRGainMapVersion` key, and a headroom next to it
+    // (since version 2) or both MakerNote tags.
+    let xmp = file.xmp(aux)?.unwrap_or_default();
+    if !xmp.windows(17).any(|w| w == b"HDRGainMapVersion") {
         return Ok(None);
+    }
+    let (headroom, limit) = if let Some(headroom) = xmp_headroom(&xmp) {
+        (headroom, APPLE_MAX_HEADROOM)
+    } else {
+        let exif = file.exif(primary)?;
+        let tags = exif
+            .as_deref()
+            .and_then(Exif::parse)
+            .and_then(|e| e.apple_hdr_tags());
+        let Some((m33, m48)) = tags else {
+            return Ok(None);
+        };
+        let limit = if m48 > 0.0 { 4.0 } else { APPLE_MAX_HEADROOM };
+        (apple_headroom(m33, m48), limit)
     };
 
     let image = decode_item_with::<u16>(file, aux, 0, options)?;
@@ -647,12 +664,23 @@ fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<GainMap>, E
         .chunks_exact(4)
         .map(|p| (f32::from(p[0]) / max).powf(2.2))
         .collect();
-    Ok(Some(GainMap {
+    let map = GainMap {
         width: image.width,
         height: image.height,
         data,
         headroom,
-    }))
+    };
+    Ok(Some((map, limit)))
+}
+
+/// The `HDRGainMapHeadroom` of the XMP of an Apple gain map, an element or an attribute.
+fn xmp_headroom(xmp: &[u8]) -> Option<f32> {
+    let xmp = String::from_utf8_lossy(xmp);
+    let (_, rest) = xmp.split_once("HDRGainMapHeadroom")?;
+    let value = rest.trim_start_matches(['=', '>', '"', '\'', ' ']);
+    let end = value.find(['<', '"', '\'', ' ']).unwrap_or(value.len());
+    let headroom: f32 = value[..end].parse().ok()?;
+    (headroom.is_finite() && headroom >= 1.0).then_some(headroom)
 }
 
 /// sRGB transfer function to linear light.
@@ -667,6 +695,17 @@ pub(crate) fn srgb_to_linear(v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_headroom_of_apple_xmp() {
+        let element = b"<G:HDRGainMapHeadroom>6.905872</G:HDRGainMapHeadroom>";
+        assert_eq!(xmp_headroom(element), Some(6.905_872));
+        assert_eq!(xmp_headroom(b"G:HDRGainMapHeadroom=\"3.5\" x"), Some(3.5));
+        for bad in ["", ">", ">NaN<", ">inf<", ">0.5<", ">-3<", ">x<", ">\u{e9}"] {
+            let xmp = format!("HDRGainMapHeadroom{bad}");
+            assert_eq!(xmp_headroom(xmp.as_bytes()), None, "{bad}");
+        }
+    }
 
     #[test]
     fn transfer_functions() {
