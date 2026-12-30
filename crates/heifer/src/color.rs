@@ -140,6 +140,8 @@ static HLG: LazyLock<Curves> = LazyLock::new(|| {
 pub(crate) enum NativeFrame {
     #[cfg_attr(not(feature = "avif"), allow(dead_code))] // Only the AV1 decoder gives them.
     U8(Frame8),
+    // Only the video decoders give them.
+    #[cfg_attr(not(any(feature = "heic", feature = "avif")), allow(dead_code))]
     U16(Frame),
 }
 
