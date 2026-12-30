@@ -1,7 +1,7 @@
 # heifer-js
 
 Decode, preview, crop, inspect, and strip metadata from HEIC/HEIF photos (iPhone and others) in
-the browser and in Node.js. Powered by [heifer](https://github.com/HarpeLm/Heifer), written in
+the browser and in Node.js. Powered by [heifer](https://github.com/memsafe-codecs/Heifer), written in
 100% safe Rust and compiled to WebAssembly: no `libheif`, no native addons.
 
 ```sh
