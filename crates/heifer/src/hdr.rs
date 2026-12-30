@@ -25,6 +25,9 @@ mod iso21496;
 #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 pub(crate) use iso21496::payload as tmap_payload;
 
+use std::sync::{Mutex, PoisonError};
+
+use crate::canvas::{each, lock};
 use crate::control::ControlExt as _;
 use heifer_isobmff::boxes::Property;
 use heifer_isobmff::{HeifFile, ItemId};
@@ -87,44 +90,30 @@ impl Transfer {
 /// Linearises coded samples with a transfer function, on a scale where 1.0 is SDR white.
 pub(super) struct Linearizer {
     transfer: Transfer,
-    max: f32,
-    /// sRGB table for SDR transfers, much cheaper than a power per sample.
+    /// The light of each sample value, much cheaper than a power per sample. For HLG, that of the
+    /// scene.
     lut: Vec<f32>,
 }
 
 impl Linearizer {
     pub(super) fn new(transfer: Transfer, max: u16) -> Self {
-        let lut = match transfer {
-            Transfer::Sdr => (0..=max)
-                .map(|v| srgb_to_linear(f32::from(v) / f32::from(max)))
-                .collect(),
-            Transfer::Pq | Transfer::Hlg => Vec::new(),
+        let light = match transfer {
+            Transfer::Sdr => srgb_to_linear,
+            Transfer::Pq => pq_to_linear,
+            Transfer::Hlg => hlg_to_scene,
         };
-        Self {
-            transfer,
-            max: f32::from(max),
-            lut,
-        }
+        let lut = (0..=max)
+            .map(|v| light(f32::from(v) / f32::from(max)))
+            .collect();
+        Self { transfer, lut }
     }
 
     /// The linear RGB value of one coded pixel.
     pub(super) fn apply(&self, rgb: [u16; 3]) -> [f32; 3] {
+        let light = rgb.map(|v| self.lut[usize::from(v).min(self.lut.len() - 1)]);
         match self.transfer {
-            Transfer::Sdr => [
-                self.lut[usize::from(rgb[0])],
-                self.lut[usize::from(rgb[1])],
-                self.lut[usize::from(rgb[2])],
-            ],
-            Transfer::Pq => [
-                pq_to_linear(f32::from(rgb[0]) / self.max),
-                pq_to_linear(f32::from(rgb[1]) / self.max),
-                pq_to_linear(f32::from(rgb[2]) / self.max),
-            ],
-            Transfer::Hlg => hlg_to_linear([
-                f32::from(rgb[0]) / self.max,
-                f32::from(rgb[1]) / self.max,
-                f32::from(rgb[2]) / self.max,
-            ]),
+            Transfer::Sdr | Transfer::Pq => light,
+            Transfer::Hlg => hlg_scene_to_linear(light),
         }
     }
 }
@@ -142,23 +131,74 @@ fn pq_to_linear(value: f32) -> f32 {
     (numerator / denominator).powf(1.0 / M1) * (PQ_PEAK / REFERENCE_WHITE)
 }
 
-/// BT.2100 HLG to linear light, on the SDR-white scale: inverse OETF, then the 1 000 cd/m²
-/// reference OOTF with BT.2020 luma.
-fn hlg_to_linear(rgb: [f32; 3]) -> [f32; 3] {
+/// The inverse OETF of BT.2100 HLG: the light of the scene.
+fn hlg_to_scene(value: f32) -> f32 {
     const A: f32 = 0.178_832_77;
     const B: f32 = 0.284_668_92;
     const C: f32 = 0.559_910_7;
-    let scene = rgb.map(|value| {
-        let value = value.clamp(0.0, 1.0);
-        if value <= 0.5 {
-            value * value / 3.0
-        } else {
-            (((value - C) / A).exp() + B) / 12.0
-        }
-    });
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.5 {
+        value * value / 3.0
+    } else {
+        (((value - C) / A).exp() + B) / 12.0
+    }
+}
+
+/// The light of an HLG scene to linear light, on the SDR-white scale: the 1 000 cd/m² reference
+/// OOTF with BT.2020 luma.
+fn hlg_scene_to_linear(scene: [f32; 3]) -> [f32; 3] {
     let luma = 0.2627 * scene[0] + 0.6780 * scene[1] + 0.0593 * scene[2];
     let scale = luma.powf(0.2) * (HLG_PEAK / REFERENCE_WHITE);
     scene.map(|value| value * scale)
+}
+
+/// Where position `p` of `out` falls among the `size` samples of a gain map: the samples on each
+/// side, and how close it is to the second.
+fn between(p: u32, out: u32, size: u32) -> (u32, u32, f32) {
+    let position =
+        ((p as f32 + 0.5) * size as f32 / out as f32 - 0.5).clamp(0.0, (size - 1) as f32);
+    let first = (position as u32).min(size - 1);
+    (first, (first + 1).min(size - 1), position - first as f32)
+}
+
+/// Bilinear interpolation in the samples `at` a column and a row.
+fn bilinear(
+    at: impl Fn(u32, u32) -> f32,
+    (x0, x1, fx): (u32, u32, f32),
+    (y0, y1, fy): (u32, u32, f32),
+) -> f32 {
+    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+    let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+    top * (1.0 - fy) + bottom * fy
+}
+
+/// Linear RGB data whose rows are given by `row`, on several threads.
+fn linear_rows(
+    (width, height): (u32, u32),
+    threads: usize,
+    row: impl Fn(u32, &mut [f32]) -> Result<(), Error> + Sync,
+) -> Result<Vec<f32>, Error> {
+    const ROWS: usize = 32;
+    let stride = width as usize * 3;
+    let mut data = vec![0.0; stride * height as usize];
+    let bands = Mutex::new(data.chunks_mut(stride * ROWS).enumerate());
+    let result = Mutex::new(Ok(()));
+    // Tests and fuzzing use small pictures, and must reach the threads.
+    let per_thread = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 18 };
+    let threads = threads.min(stride * height as usize / per_thread).max(1);
+    each((height as usize).div_ceil(ROWS), threads, |_| {
+        let Some((i, rows)) = lock(&bands).next() else {
+            return;
+        };
+        for (y, out) in rows.chunks_exact_mut(stride).enumerate() {
+            if let Err(e) = row((i * ROWS + y) as u32, out) {
+                *lock(&result) = Err(e);
+                return;
+            }
+        }
+    });
+    let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
+    result.map(|()| data)
 }
 
 /// An HDR gain map, ready to be applied.
@@ -179,18 +219,14 @@ impl GainMap {
     /// The gain at image position (`x`, `y`) of an image of size `width`×`height`, with
     /// bilinear interpolation.
     pub fn sample(&self, x: u32, y: u32, width: u32, height: u32) -> f32 {
-        let coord = |p: u32, out: u32, size: u32| {
-            let f =
-                ((p as f32 + 0.5) * size as f32 / out as f32 - 0.5).clamp(0.0, (size - 1) as f32);
-            let i = (f as u32).min(size - 1);
-            (i, (i + 1).min(size - 1), f - i as f32)
-        };
-        let (x0, x1, fx) = coord(x, width, self.width);
-        let (y0, y1, fy) = coord(y, height, self.height);
-        let at = |x: u32, y: u32| self.data[(y * self.width + x) as usize];
-        let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-        let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
-        top * (1.0 - fy) + bottom * fy
+        self.at(
+            between(x, width, self.width),
+            between(y, height, self.height),
+        )
+    }
+
+    fn at(&self, x: (u32, u32, f32), y: (u32, u32, f32)) -> f32 {
+        bilinear(|x, y| self.data[(y * self.width + x) as usize], x, y)
     }
 }
 
@@ -626,15 +662,26 @@ fn decode_without_iso<S: Sample>(
 
     let linearizer = Linearizer::new(transfer, sdr.max_value());
     let (w, h) = (sdr.width, sdr.height);
-    let mut data = Vec::with_capacity(w as usize * h as usize * 3);
-    for (i, px) in sdr.data.chunks_exact(4).enumerate() {
-        let factor = gain.as_ref().map_or(1.0, |g| {
-            let (x, y) = (i as u32 % w, i as u32 / w);
-            1.0 + (g.headroom - 1.0) * g.sample(x0 + x, y0 + y, full_w, full_h)
-        });
-        let linear = linearizer.apply([px[0], px[1], px[2]].map(S::to_u16));
-        data.extend(linear.map(|value| value * factor));
-    }
+    let gain_columns: Vec<_> = gain
+        .iter()
+        .flat_map(|g| (0..w).map(|x| between(x0 + x, full_w, g.width)))
+        .collect();
+    let data = linear_rows((w, h), options.threads(), |y, out| {
+        let start = y as usize * w as usize * 4;
+        let pixels = sdr.data[start..start + w as usize * 4].chunks_exact(4);
+        let linear = pixels.map(|px| linearizer.apply([px[0], px[1], px[2]].map(S::to_u16)));
+        let out = out.chunks_exact_mut(3).zip(linear);
+        if let Some(g) = &gain {
+            let row = between(y0 + y, full_h, g.height);
+            for ((out, linear), &column) in out.zip(&gain_columns) {
+                let factor = 1.0 + (g.headroom - 1.0) * g.at(column, row);
+                out.copy_from_slice(&linear.map(|value| value * factor));
+            }
+        } else {
+            out.for_each(|(out, linear)| out.copy_from_slice(&linear));
+        }
+        Ok(())
+    })?;
     let base_headroom = transfer.headroom();
     Ok(HdrImage {
         width: w,
@@ -689,11 +736,14 @@ fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<(GainMap, f
         return Err(Error::Invalid("gain map size is zero"));
     }
     // Grayscale: the red channel holds the gain map samples, encoded with a 2.2 gamma.
-    let max = f32::from(image.max_value());
+    let max = image.max_value();
+    let light: Vec<f32> = (0..=max)
+        .map(|v| (f32::from(v) / f32::from(max)).powf(2.2))
+        .collect();
     let data = image
         .data
         .chunks_exact(4)
-        .map(|p| (f32::from(p[0]) / max).powf(2.2))
+        .map(|p| light[usize::from(p[0].min(max))])
         .collect();
     let map = GainMap {
         width: image.width,
@@ -752,9 +802,10 @@ mod tests {
         assert!((pq_to_linear(1.0) - 49.261).abs() < 0.01);
 
         // HLG 0.75 is the reference white; 1.0 is the nominal 1 000 cd/m² peak.
-        assert_eq!(hlg_to_linear([0.0; 3]), [0.0; 3]);
-        assert!((hlg_to_linear([0.75; 3])[0] - 1.0).abs() < 0.01);
-        assert!((hlg_to_linear([1.0; 3])[0] - 4.926).abs() < 0.01);
+        let hlg = Linearizer::new(Transfer::Hlg, 1000);
+        assert_eq!(hlg.apply([0; 3]), [0.0; 3]);
+        assert!((hlg.apply([750; 3])[0] - 1.0).abs() < 0.01);
+        assert!((hlg.apply([1000; 3])[0] - 4.926).abs() < 0.01);
     }
 
     #[test]
@@ -777,5 +828,26 @@ mod tests {
         // A 4-pixel-wide image over a 2-pixel gain map: edges clamp, the middle interpolates.
         let row: Vec<f32> = (0..4).map(|x| g.sample(x, 0, 4, 1)).collect();
         assert_eq!(row, vec![0.0, 0.25, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn rows_of_light_are_each_in_their_place() {
+        for (threads, height) in [(1, 100), (4, 100), (4, 1)] {
+            let fill = |y: u32, out: &mut [f32]| {
+                out.fill(y as f32);
+                Ok(())
+            };
+            let data = linear_rows((5, height), threads, fill).unwrap();
+            let expected: Vec<f32> = (0..height).flat_map(|y| [y as f32; 15]).collect();
+            assert_eq!(data, expected);
+            let failed = linear_rows((5, height), threads, |y, _| {
+                if y == height - 1 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(failed, Err(Error::Cancelled)));
+        }
     }
 }
