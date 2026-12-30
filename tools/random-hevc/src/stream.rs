@@ -47,11 +47,12 @@ struct Segment {
     dependent: bool,
 }
 
-/// A stream made from `seed`. It has fewer pictures than planned, or none, when the draw comes to
+/// A stream made from `seed`, with any bit depth if `wide`, and with the tools for screen content if
+/// `screen`. It has fewer pictures than planned, or none, when the draw comes to
 /// something that no stream may have.
-pub fn stream(seed: u64, wide: bool) -> Stream {
+pub fn stream(seed: u64, wide: bool, screen: bool) -> Stream {
     let r = &mut Random::new(seed);
-    let (sps, body) = params::sps(r, wide);
+    let (sps, body) = params::sps(r, wide, screen);
     let mut sets = [nal(32, &params::vps()), nal(33, &body)].concat();
     let mut settings = format!("{sps:?}");
     let mut ppss = Vec::new();
@@ -92,7 +93,13 @@ pub fn stream(seed: u64, wide: bool) -> Stream {
         };
         let headers: Vec<Bits> = segments
             .iter()
-            .map(|&segment| header(r, &picture, segment, &addresses))
+            .map(|&segment| {
+                loop {
+                    if let Some(header) = header(r, &picture, segment, &addresses) {
+                        break header;
+                    }
+                }
+            })
             .collect();
         let extensions: Vec<Vec<u8>> = headers
             .iter()
@@ -228,8 +235,13 @@ fn references(
     references
 }
 
-/// `slice_segment_header` up to the entry points.
-fn header(r: &mut Random, picture: &Picture<'_>, segment: Segment, addresses: &[u32]) -> Bits {
+/// `slice_segment_header` up to the entry points. `None`: the draw is not valid.
+fn header(
+    r: &mut Random,
+    picture: &Picture<'_>,
+    segment: Segment,
+    addresses: &[u32],
+) -> Option<Bits> {
     let Picture { sps, pps, .. } = *picture;
     let mut b = Bits::default();
     b.flag(segment.start == 0);
@@ -245,10 +257,10 @@ fn header(r: &mut Random, picture: &Picture<'_>, segment: Segment, addresses: &[
         b.u(32 - last.leading_zeros(), addresses[segment.start as usize]);
     }
     if segment.dependent {
-        return b;
+        return Some(b);
     }
     b.u(pps.extra_bits, 0);
-    let kind = if picture.idr {
+    let kind = if picture.idr && !pps.own_reference {
         I
     } else {
         r.one_of(&[B, B, B, P, P, I])
@@ -270,7 +282,7 @@ fn header(r: &mut Random, picture: &Picture<'_>, segment: Segment, addresses: &[
         sao_chroma = sps.chroma_format != 0 && b.flag(r.percent(75));
     }
     if kind != I {
-        inter(&mut b, r, picture, kind);
+        inter(&mut b, r, picture, kind)?;
     }
     let qp = if r.percent(60) {
         r.between(15, 40)
@@ -281,6 +293,11 @@ fn header(r: &mut Random, picture: &Picture<'_>, segment: Segment, addresses: &[
     if pps.slice_chroma_qp {
         // Together with the offset of the PPS, from -12 to 12.
         for offset in pps.chroma_qp {
+            b.se(r.between((-12 - offset).max(-12), (12 - offset).min(12)));
+        }
+    }
+    if let Some(offsets) = pps.transform_qp {
+        for offset in offsets {
             b.se(r.between((-12 - offset).max(-12), (12 - offset).min(12)));
         }
     }
@@ -298,7 +315,7 @@ fn header(r: &mut Random, picture: &Picture<'_>, segment: Segment, addresses: &[
     if pps.filter_across_slices && (sao_luma || sao_chroma || !deblocking_off) {
         b.flag(r.percent(50));
     }
-    b
+    Some(b)
 }
 
 /// The short-term reference picture set, then the long-term one.
@@ -334,7 +351,7 @@ fn reference_sets(b: &mut Bits, picture: &Picture<'_>) {
 }
 
 /// What only P and B slices have.
-fn inter(b: &mut Bits, r: &mut Random, picture: &Picture<'_>, kind: u32) {
+fn inter(b: &mut Bits, r: &mut Random, picture: &Picture<'_>, kind: u32) -> Option<()> {
     let Picture { sps, pps, .. } = *picture;
     let lists = if kind == B { 2 } else { 1 };
     let mut active = pps.refs.map(|n| n + 1);
@@ -344,15 +361,26 @@ fn inter(b: &mut Bits, r: &mut Random, picture: &Picture<'_>, kind: u32) {
             b.ue(*n - 1);
         }
     }
-    let used = picture.references.iter().filter(|v| v.used).count() as u32;
-    if pps.list_modification && used > 1 {
-        for &n in &active[..lists] {
-            if b.flag(r.percent(60)) {
-                for _ in 0..n {
-                    b.u(32 - (used - 1).leading_zeros(), r.below(used));
-                }
-            }
-        }
+    // The current picture comes last.
+    let others = picture.references.iter().filter(|v| v.used).count() as u32;
+    let used = others + u32::from(pps.own_reference);
+    // Whether each entry of the lists is the current picture.
+    let mut own = [const { Vec::new() }; 2];
+    for (list, &n) in active[..lists].iter().enumerate() {
+        let places: Vec<u32> = if pps.list_modification && used > 1 && b.flag(r.percent(60)) {
+            let mut place = || {
+                let place = r.below(used);
+                b.u(32 - (used - 1).leading_zeros(), place);
+                place
+            };
+            (0..n).map(|_| place()).collect()
+        } else {
+            let last = |i| pps.own_reference && list == 0 && used > n && i + 1 == n;
+            (0..n)
+                .map(|i| if last(i) { used - 1 } else { i % used })
+                .collect()
+        };
+        own[list] = places.iter().map(|&place| place == others).collect();
     }
     if kind == B {
         b.flag(r.percent(40)); // mvd_l1_zero_flag
@@ -362,9 +390,13 @@ fn inter(b: &mut Bits, r: &mut Random, picture: &Picture<'_>, kind: u32) {
     }
     if picture.temporal_mvp {
         let from_l0 = kind == P || b.flag(r.percent(50));
-        let n = active[usize::from(!from_l0)];
-        if n > 1 {
-            b.ue(r.below(n)); // collocated_ref_idx
+        let own = &own[usize::from(!from_l0)];
+        let collocated = r.below(own.len() as u32);
+        if own.len() > 1 {
+            b.ue(collocated);
+        }
+        if own[collocated as usize] {
+            return None;
         }
     }
     if if kind == B {
@@ -372,13 +404,21 @@ fn inter(b: &mut Bits, r: &mut Random, picture: &Picture<'_>, kind: u32) {
     } else {
         pps.weighted
     } {
-        weights(b, r, sps, &active[..lists]);
+        weights(b, r, sps, &own[..lists]);
     }
     b.ue(r.below(5)); // five_minus_max_num_merge_cand
+    if sps
+        .screen
+        .is_some_and(|screen| screen.vector_resolution == 2)
+    {
+        b.flag(r.percent(50)); // use_integer_mv_flag
+    }
+    Some(())
 }
 
-/// `pred_weight_table`.
-fn weights(b: &mut Bits, r: &mut Random, sps: &Sps, active: &[u32]) {
+/// `pred_weight_table`. `own`: whether each entry of the lists is the current picture, which has no
+/// weights.
+fn weights(b: &mut Bits, r: &mut Random, sps: &Sps, own: &[Vec<bool>]) {
     let colour = sps.chroma_format != 0;
     let denominator = r.below(8);
     b.ue(denominator);
@@ -395,10 +435,13 @@ fn weights(b: &mut Bits, r: &mut Random, sps: &Sps, active: &[u32]) {
     let (luma, chroma) = (half(sps.bits_luma), half(sps.bits_chroma));
     // A slice has 24 weights at most.
     let mut left = 24;
-    for &n in active {
+    for own in own {
         let mut flags = |b: &mut Bits, r: &mut Random, cost: u32| -> Vec<bool> {
-            (0..n)
-                .map(|_| {
+            own.iter()
+                .map(|own| {
+                    if *own {
+                        return false;
+                    }
                     let present = b.flag(left >= cost && r.percent(60));
                     left -= if present { cost } else { 0 };
                     present
@@ -409,7 +452,7 @@ fn weights(b: &mut Bits, r: &mut Random, sps: &Sps, active: &[u32]) {
         let has_chroma = if colour {
             flags(b, r, 2)
         } else {
-            vec![false; n as usize]
+            vec![false; own.len()]
         };
         for (has_luma, has_chroma) in has_luma.into_iter().zip(has_chroma) {
             if has_luma {
