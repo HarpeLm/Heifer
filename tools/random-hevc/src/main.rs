@@ -33,8 +33,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let next = AtomicU64::new(from);
     let [same, pictures, empty, different] = [const { AtomicU64::new(0) }; 4];
     let run = |seed: u64| {
-        // Half of the streams have any bit depth, and half the tools for screen content.
-        let made = panic::catch_unwind(|| stream::stream(seed, seed % 2 == 1, seed % 4 > 1));
+        // Half of the streams have any bit depth, half the tools for screen content, and an eighth
+        // colour planes coded apart.
+        let made = panic::catch_unwind(|| {
+            stream::stream(seed, seed % 2 == 1, seed % 4 > 1, seed % 32 < 4)
+        });
         let (data, result) = match &made {
             Ok(stream) if stream.pictures == 0 => {
                 empty.fetch_add(1, Relaxed);
@@ -99,10 +102,29 @@ fn compare(stream: &Stream, hm: &Path, work: &Path, seed: u64) -> Result<(), Str
     if run(4)? != frames {
         return Err("4 threads give other samples than 1".into());
     }
-    if samples(&frames) != reference(data, hm, work, seed)? {
+    if stream.planes.is_empty() && samples(&frames) != reference(data, hm, work, seed)? {
         return Err("other samples than the reference software".into());
     }
+    // It does not read colour planes coded apart: it gets each as a monochrome stream.
+    for (id, plane) in stream.planes.iter().enumerate() {
+        let frames: Vec<Frame> = frames.iter().map(|frame| alone_plane(frame, id)).collect();
+        if samples(&frames) != reference(plane, hm, work, seed)? {
+            return Err(format!(
+                "other samples than the reference software in plane {id}"
+            ));
+        }
+    }
     Ok(())
+}
+
+/// A plane of `frame` as a monochrome picture.
+fn alone_plane(frame: &Frame, id: usize) -> Frame {
+    let mut plane = Frame {
+        chroma_format: 0,
+        ..frame.clone()
+    };
+    plane.planes = [frame.planes[id].clone(), Vec::new(), Vec::new()];
+    plane
 }
 
 fn decode(data: &[u8], threads: usize) -> Result<Vec<Frame>, String> {
