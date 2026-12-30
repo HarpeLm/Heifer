@@ -152,6 +152,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | x86-64, partie centrale du filtre dans sa propre fonction | 1,001 ± 0,005 ; vidéos 0,995 ± 0,010 | | |
 | M5, sortie anticipée quand aucun échantillon ne change (`filter_group`) | +2,6 % sur un extrait en 1080p | branches mal prédites | |
 | M5, calcul de `flat` retardé, tampons gardés par thread, déblocage par bandes contiguës sur 1 thread | 0,9995 sur 14 vidéos : -1 % sur deux, +1,3 et +0,7 % sur deux autres | retarder `flat` coûte sur les images pleines d'arêtes | les bandes contiguës et les tampons, sans toucher à `filter_group` |
+| M5, niveaux des arêtes lus 64 à la fois en vecteurs, avant de former les groupes | 1,003 à 1,016 sur 4 extraits | la plupart des rangées ont peu d'arêtes : le travail fixe par rangée coûte plus que la boucle par groupe | |
+| M5, rangées sans arête sautées et tailles réunies par quatre avant de former les groupes | 1,000 à 1,004 sur 6 extraits, pour 0,1 à 0,4 % d'instructions en moins | le test de rangée vide est mal prédit ; sans lui, 1,000 à 1,007. Trouver les arêtes prend 1,5 à 5,4 % du temps, contre 6 à 16 % pour tout le déblocage | des masques d'arêtes écrits à la lecture des blocs, mais dav1d y passe aussi près de 3 % sur le même extrait |
 
 ### CDEF
 
@@ -182,8 +184,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
 | Indices lus par mots de 64 bits | 8 bits +6 %, 16 bits -2 % | non cherchée | une version par profondeur vaut son code |
-| M5, grain calculé bloc par bloc sans allocation | 0,973 sur la seule vidéo avec du grain sur 14, soit 0,998 en moyenne | trop peu de vidéos en ont | les vidéos avec du grain comptent davantage |
+| M5, grain calculé bloc par bloc sans allocation | 0,973 sur la seule vidéo avec du grain sur 14, soit 0,998 en moyenne | trop peu de vidéos en ont | fait le 30 décembre 2026 : grain ajouté en une passe (0,985), modèles de grain quatre nombres à la fois (0,983) |
 | M5, grain écrit sans copier d'abord l'image | +0,5 % sur la même vidéo | mémoire neuve à chaque image et deux fois plus de données en cache | l'image rendue peut être réutilisée |
+| M5, moyennes de luma partagées par les deux plans de chroma | 0,9985 sur la même vidéo | il reste une lecture de table par échantillon | |
 
 ### Threads
 
@@ -196,6 +199,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Peindre avant de lire les autres tuiles (vidéo) | 0 à 2 et 4 threads, +2 % à 10 | | |
 | Moins de threads pour toutes les images inter à tuiles | 1080p à 2 colonnes plus lent | limite gardée pour les petites images | |
 | Lire d'abord les symboles que les images suivantes attendent, pour toutes les images | 4 threads -1,5 %, mais 3 à 8 Mo de plus | chaque image lue garde ses symboles en mémoire ; limité au nombre de threads moins un | |
+| M5, prédictions en attente sur 20 octets au lieu de 128 | 1,000 à 4 threads, 1,004 à 10 | la mémoire de pointe baisse, la vitesse non ; gardé pour la mémoire | |
 | Rangées décalées de 8 lignes | 0, simulé seulement | le filtrage dans n'importe quel ordre suffit | |
 
 ### Mémoire et copies
