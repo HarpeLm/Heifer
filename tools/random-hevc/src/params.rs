@@ -6,6 +6,8 @@ use crate::bits::{Bits, Random};
 #[derive(Debug)]
 pub struct Sps {
     pub chroma_format: u32,
+    /// A stream of three colour planes coded apart: they are monochrome but for these headers.
+    pub apart: bool,
     pub bits_luma: u32,
     pub bits_chroma: u32,
     pub log2_min_cb: u32,
@@ -119,6 +121,13 @@ fn scaling_lists(b: &mut Bits, r: &mut Random) {
     }
 }
 
+/// How a colour plane is coded: with two others, or in a monochrome stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Coded {
+    Apart,
+    Alone,
+}
+
 /// Entries of a palette predictor, component after component.
 fn palette(b: &mut Bits, r: &mut Random, sps_bits: &[u32], entries: u32) {
     for &bits in sps_bits {
@@ -128,8 +137,15 @@ fn palette(b: &mut Bits, r: &mut Random, sps_bits: &[u32], entries: u32) {
     }
 }
 
+/// The entries of Cb and Cr, which the planes coded apart do not use.
+fn unused(b: &mut Bits, bits: u32, entries: u32) {
+    for _ in 0..2 * entries {
+        b.u(bits, 1);
+    }
+}
+
 /// `sps_scc_extension`.
-fn screen(b: &mut Bits, r: &mut Random, bits: &[u32]) -> Screen {
+fn screen(b: &mut Bits, r: &mut Random, bits: &[u32], apart: bool) -> Screen {
     let own_reference = b.flag(r.percent(70));
     let palette_mode = b.flag(r.percent(70)).then(|| {
         let largest = r.one_of(&[63, 31, 8, 2, 1, 0]);
@@ -140,6 +156,9 @@ fn screen(b: &mut Bits, r: &mut Random, bits: &[u32]) -> Screen {
             let last = r.below(largest + more);
             b.ue(last);
             palette(b, r, bits, last + 1);
+            if apart {
+                unused(b, bits[0], last + 1);
+            }
         }
         [largest, largest + more]
     });
@@ -154,11 +173,14 @@ fn screen(b: &mut Bits, r: &mut Random, bits: &[u32]) -> Screen {
 }
 
 /// `wide`: any bit depth, up to 16 bits, and the tools for more than 12 bits. `with_screen`: the
-/// tools for screen content.
-pub fn sps(r: &mut Random, wide: bool, with_screen: bool) -> (Sps, Vec<u8>) {
+/// tools for screen content. `plane`: of a colour plane, coded apart or alone.
+pub fn sps(r: &mut Random, wide: bool, with_screen: bool, plane: Option<Coded>) -> (Sps, Vec<u8>) {
+    let apart = plane == Some(Coded::Apart);
     let mut b = Bits::default();
     let range_extensions = r.percent(50);
-    let chroma_format = if with_screen {
+    let chroma_format = if plane.is_some() {
+        0
+    } else if with_screen {
         r.one_of(&[3, 3, 3, 1, 1, 2, 0])
     } else if range_extensions {
         r.below(4)
@@ -170,7 +192,7 @@ pub fn sps(r: &mut Random, wide: bool, with_screen: bool) -> (Sps, Vec<u8>) {
     } else {
         r.one_of(&[8, 8, 8, 9, 10, 12])
     };
-    let bits_chroma = if wide && r.percent(60) {
+    let bits_chroma = if wide && plane.is_none() && r.percent(60) {
         r.between(8, 16) as u32
     } else {
         bits_luma
@@ -189,9 +211,9 @@ pub fn sps(r: &mut Random, wide: bool, with_screen: bool) -> (Sps, Vec<u8>) {
     b.flag(true);
     profile(&mut b);
     b.ue(0);
-    b.ue(chroma_format);
-    if chroma_format == 3 {
-        b.flag(false); // separate_colour_plane_flag
+    b.ue(if apart { 3 } else { chroma_format });
+    if apart || chroma_format == 3 {
+        b.flag(apart); // separate_colour_plane_flag
     }
     b.ue(width);
     b.ue(height);
@@ -259,10 +281,11 @@ pub fn sps(r: &mut Random, wide: bool, with_screen: bool) -> (Sps, Vec<u8>) {
     }
     let planes = if chroma_format == 0 { 1 } else { 3 };
     let bits = &[bits_luma, bits_chroma, bits_chroma][..planes];
-    let screen = with_screen.then(|| screen(&mut b, r, bits));
+    let screen = with_screen.then(|| screen(&mut b, r, bits, apart));
     b.end();
     let sps = Sps {
         chroma_format,
+        apart,
         bits_luma,
         bits_chroma,
         log2_min_cb: min_cb as u32,
@@ -403,13 +426,17 @@ pub fn pps(r: &mut Random, sps: &Sps, id: u32) -> (Pps, Vec<u8>) {
             let entries = r.below(predictor + 1);
             b.ue(entries);
             if entries > 0 {
-                let grey = b.flag(sps.chroma_format == 0);
+                let grey = sps.chroma_format == 0;
+                b.flag(grey && !sps.apart); // monochrome_palette_flag
                 b.ue(sps.bits_luma - 8);
-                if !grey {
+                if !grey || sps.apart {
                     b.ue(sps.bits_chroma - 8);
                 }
                 let bits = [sps.bits_luma, sps.bits_chroma, sps.bits_chroma];
                 palette(&mut b, r, &bits[..if grey { 1 } else { 3 }], entries);
+                if sps.apart {
+                    unused(&mut b, sps.bits_luma, entries);
+                }
             }
         }
     }
