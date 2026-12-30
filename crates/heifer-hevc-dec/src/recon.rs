@@ -380,7 +380,8 @@ fn reset_plane_storage<T: PlaneSample>(
         sps.pic_height_in_luma_samples,
     );
     let (sw, sh) = sps.chroma_subsampling();
-    let (cw, ch) = if sps.chroma_array_type() == 0 && sps.chroma_format_idc == 0 {
+    // One of the colour planes coded apart is a monochrome picture.
+    let (cw, ch) = if sps.chroma_array_type() == 0 {
         (0, 0)
     } else {
         (w / sw, h / sh)
@@ -388,11 +389,8 @@ fn reset_plane_storage<T: PlaneSample>(
     *widths = [w, cw, cw];
     *heights = [h, ch, ch];
     let lens = [w * h, cw * ch, cw * ch].map(|len| len as usize);
-    for (c, (plane, len)) in planes.iter_mut().zip(lens).enumerate() {
-        if c > 0 && sps.chroma_array_type() == 0 {
-            // Colour planes coded apart are not decoded: they stay grey.
-            plane.clear();
-        } else if plane.capacity() < len {
+    for (plane, len) in planes.iter_mut().zip(lens) {
+        if plane.capacity() < len {
             // These systems give zeroed memory for less than it costs to write it. Elsewhere, what a
             // program freed is written again: `grow` does it in the cache.
             *plane = if cfg!(any(target_vendor = "apple", windows)) {
@@ -405,7 +403,7 @@ fn reset_plane_storage<T: PlaneSample>(
         plane.truncate(len);
     }
     *bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
-    *chroma_format = sps.chroma_format_idc;
+    *chroma_format = sps.chroma_array_type();
     *full_range = sps.vui.as_ref().is_some_and(|v| v.video_full_range_flag);
     *matrix_coeffs = sps.vui.as_ref().map_or(2, |v| v.matrix_coeffs);
 }
