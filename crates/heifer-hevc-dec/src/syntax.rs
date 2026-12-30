@@ -1854,7 +1854,7 @@ impl Parser<'_, '_> {
     }
 
     /// `delta_qp()` (§7.3.8.14).
-    #[inline]
+    #[inline(always)]
     fn delta_qp(&mut self) -> Result<(), Error> {
         if self.pps.diff_cu_qp_delta_depth.is_none() || self.is_cu_qp_delta_coded {
             return Ok(());
@@ -1882,7 +1882,7 @@ impl Parser<'_, '_> {
     }
 
     /// `chroma_qp_offset()` (§7.3.8.14).
-    #[inline]
+    #[inline(always)]
     fn chroma_qp_offset(&mut self) {
         if !self.cu_chroma_qp_offset_enabled || self.is_cu_chroma_qp_offset_coded {
             return;
