@@ -1673,3 +1673,33 @@ fn repeated_tiles_only_read_the_parameter_sets_they_use() {
     let refused = decode("many references", &grid(w, tile));
     assert!(matches!(refused, Err(Error::Invalid(_))));
 }
+
+/// Found by fuzzing: images that cover the transparent background of an overlay make it opaque,
+/// which its headers do not tell. A `Viewer` tells the same as the whole image, first and again.
+#[test]
+fn viewers_tell_whether_overlays_are_opaque() {
+    let picture = grey(512, 64);
+    for (x, transparent) in [(0, false), (8, true)] {
+        for in_grid in [false, true] {
+            let mut writer = HeifWriter::new();
+            let mut layer = spec(512, 64, &picture, None);
+            layer.hidden = true;
+            let layer = writer.add_image(&layer);
+            let overlay = writer.add_overlay(512, 64, [0; 4], &[(layer, x, 0)], None);
+            if in_grid {
+                writer.add_grid(1, 2, 1024, 64, &[overlay; 2], None, None);
+            }
+            let bytes = writer.finish();
+            let whole = heifer::decode_srgb_rgba8(&bytes, &heifer::Options::new()).unwrap();
+            assert_eq!(whole.has_alpha, transparent);
+            let mut viewer = heifer::Viewer::open(bytes).unwrap();
+            for _ in 0..2 {
+                let all = heifer::Region::new(0, 0, whole.width, whole.height);
+                let control = heifer::DecodeControl::new();
+                assert!(viewer.view(all, (0, 0), &control).unwrap() == whole);
+                let part = viewer.view(heifer::Region::new(20, 3, 30, 40), (0, 0), &control);
+                assert!(part.unwrap() == whole.crop(20, 3, 30, 40));
+            }
+        }
+    }
+}
