@@ -1289,7 +1289,7 @@ impl Parser<'_, '_> {
         } else {
             let part_mode = self.inter_part_mode(log2_size);
             let mut merge_2nx2n = false;
-            for (i, (x, y, w, h)) in part_mode.blocks(x0, y0, size).into_iter().enumerate() {
+            for (i, (x, y, w, h)) in part_mode.parts(x0, y0, size).enumerate() {
                 let g = PuGeom {
                     x,
                     y,
