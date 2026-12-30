@@ -4,6 +4,8 @@
 
 **Added**
 
+- **JPEG thumbnails (`heifer`)**: `decode_thumbnail` and the functions like it read the thumbnails of Fujifilm cameras, which only store JPEG ones and gave `Error::Unsupported`. They give the smallest one with the shape of the photo, since the others have black bars, turned as the photo is. Files with HEVC thumbnails give the same ones as before. The new `jpeg` feature is on by default.
+- **`heifer-jpeg`**: a JPEG decoder and encoder in safe Rust, with the pixels of libjpeg-turbo, for these thumbnails and for the JPEG data of TIFF files.
 - **Zoom in large photos (`heifer`)**: a `Viewer` opens a HEIC or AVIF photo once, gives the small image stored in it, then any part of the photo at any smaller size, and keeps the tiles it decoded (256 MiB by default) for the next views. A view can be cancelled when the user moves on, and what it decoded is kept. Pixels are those of `decode_srgb_rgba8`. On ten threads of an Apple M5, the whole of a photo of 48 megapixels shows in 1920x1080 in 64 ms, then again in 6 ms, and moving at full size takes less than 1 ms. One of 200 megapixels shows in 0.2 s, then again in 0.15 s, or 0.04 s with a cache that holds it whole (1 GiB).
 - **Spatial videos (`heifer`)**: `decode_sequence_views` gives both views of the MV-HEVC videos of iPhones and Apple Vision Pro, and `SequenceInfo::views` tells which eye each one is for. `decode_sequence` still gives the first view.
 - **Transparency of Apple videos (`heifer`)**: frames of `hevc_alpha.mov` files, whose alpha plane is a second layer of the video, now have it. They came out opaque.
