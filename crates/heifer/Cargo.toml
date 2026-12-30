@@ -22,13 +22,14 @@ heifer-av1-dec = { workspace = true, optional = true }
 heifer-webp-dec = { workspace = true, optional = true }
 heifer-tiff = { workspace = true, optional = true }
 heifer-png = { workspace = true, optional = true }
+heifer-jpeg = { workspace = true, optional = true }
 heifer-hevc-enc = { workspace = true, optional = true }
 heifer-av1-enc = { workspace = true, optional = true }
 heifer-webp-enc = { workspace = true, optional = true }
 image = { version = "0.25.8", default-features = false, optional = true }
 
 [features]
-default = ["heic", "encoder", "avif", "unci-compression"]
+default = ["heic", "encoder", "avif", "jpeg", "unci-compression"]
 # Compressed `unci` items (`defl`, `zlib`, `brot` via `miniz_oxide` and `brotli-decompressor`).
 unci-compression = ["dep:miniz_oxide", "dep:brotli-decompressor"]
 # HEIC decoding (the `heifer-hevc-dec` crate). Without it, no HEVC code is compiled.
@@ -52,6 +53,8 @@ tiff-encoder = ["encoder", "tiff"]
 png = ["dep:heifer-png"]
 # PNG and APNG encoding (the same crate), chosen with `EncodeOptions::codec` like AVIF.
 png-encoder = ["encoder", "png"]
+# JPEG thumbnails of HEIF files (the `heifer-jpeg` crate), the only ones of Fujifilm cameras.
+jpeg = ["dep:heifer-jpeg"]
 # Integration with the `image` crate (decoder, encoder, hooks for image::open).
 image = ["dep:image"]
 
@@ -81,6 +84,10 @@ required-features = ["heic"]
 [[test]]
 name = "auxiliary"
 required-features = ["encoder"]
+
+[[test]]
+name = "jpeg_thumbnail"
+required-features = ["encoder", "jpeg"]
 
 [[test]]
 name = "color"
