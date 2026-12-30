@@ -1355,10 +1355,6 @@ impl Sps {
         } else {
             let chroma_format_idc = r.ue_max(3, "chroma_format_idc")? as u8;
             let separate_colour_plane_flag = chroma_format_idc == 3 && r.flag()?;
-            // Three monochrome pictures in one: read as one, the last would hide the others.
-            if separate_colour_plane_flag {
-                return Err(Error::Unimplemented("separate colour planes"));
-            }
             let pic_width_in_luma_samples = r.ue()?;
             let pic_height_in_luma_samples = r.ue()?;
             if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
@@ -1386,6 +1382,15 @@ impl Sps {
                 bit_depth_chroma,
             )
         };
+        // The three are decoded as luma: nothing tells what to do with the depth of the chroma.
+        if separate_colour_plane_flag && bit_depth_luma != bit_depth_chroma {
+            return Err(Error::Unimplemented("separate colour planes of two depths"));
+        }
+        if separate_colour_plane_flag && layer_id > 0 {
+            return Err(Error::Unimplemented(
+                "separate colour planes in other layers",
+            ));
+        }
         let log2_max_pic_order_cnt_lsb =
             r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")? as u8 + 4;
         let (max_num_reorder_pics, max_dec_pic_buffering, max_latency_increase_plus1) =
@@ -2920,10 +2925,11 @@ pub(crate) mod tests {
         let none = sps(0b0001_0000, 0).unwrap().scc_extension;
         assert_eq!(none, SpsSccExtension::default());
 
+        // Three colour planes coded apart have the same depth.
         let mut w = BitWriter::default();
         w.bits(0, 4).bits(0, 3).bit(true);
         ptl(&mut w);
-        w.ue(0).ue(3).bit(true).ue(64).ue(48);
+        w.ue(0).ue(3).bit(true).ue(64).ue(48).bit(false).ue(0).ue(1);
         unimplemented(Sps::parse(&w.finish()), "separate colour planes");
     }
 
