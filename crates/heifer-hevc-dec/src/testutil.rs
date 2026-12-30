@@ -3,7 +3,7 @@
 use crate::cabac::{ContextModel, RANGE_TAB_LPS};
 
 /// Writes bits MSB-first, with Exp-Golomb helpers, to build test parameter sets.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BitWriter {
     bytes: Vec<u8>,
     n: usize,
