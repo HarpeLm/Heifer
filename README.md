@@ -200,7 +200,7 @@ CI compares every picture with the reference, and fails if a file is missing.
 
 | Check | Identical |
 |---|---:|
-| Official HEVC streams: version 1, Range Extensions, MV-HEVC | 205 / 205 |
+| Official HEVC streams: version 1, Range Extensions, MV-HEVC, Screen Content Coding | 220 / 220 |
 | AV1 items of the av1-avif test set, against dav1d | 210 / 210 |
 | Files of the same set after conversion to RGB, against dav1d | 172 / 172 |
 
