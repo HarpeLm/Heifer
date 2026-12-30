@@ -1267,6 +1267,8 @@ pub struct Sps {
     pub vui: Option<Vui>,
     /// Range extension flags (all false when absent).
     pub range_extension: SpsRangeExtension,
+    /// Tools for screen content, all off when absent.
+    pub scc_extension: SpsSccExtension,
     /// `inter_view_mv_vert_constraint_flag` from `sps_multilayer_extension()` (§F.7.3.2.2.2).
     pub inter_view_mv_vert_constraint_flag: bool,
     /// `sps_3d_extension_flag`: the layers above the base one use the tools of 3D-HEVC, which are
@@ -1495,6 +1497,7 @@ impl Sps {
         };
 
         let mut range_extension = SpsRangeExtension::default();
+        let mut scc_extension = SpsSccExtension::default();
         let mut inter_view_mv_vert_constraint_flag = false;
         let mut sps_3d_extension_flag = false;
         if r.flag()? {
@@ -1524,10 +1527,12 @@ impl Sps {
             if sps_3d_extension_flag && sps_scc_extension_flag {
                 return Err(Error::Unimplemented("3D-HEVC with SCC"));
             }
-            // sps_curr_pic_ref_enabled_flag, palette_mode_enabled_flag,
-            // motion_vector_resolution_control_idc and intra_boundary_filtering_disabled_flag.
-            if sps_scc_extension_flag && (r.flag()? || r.flag()? || r.bits(3)? != 0) {
-                return Err(Error::Unimplemented("screen content coding (SCC)"));
+            if sps_scc_extension_flag {
+                let depths = [bit_depth_luma, bit_depth_chroma];
+                scc_extension = SpsSccExtension::parse(&mut r, chroma_format_idc, depths)?;
+                if layer_id > 0 && scc_extension != SpsSccExtension::default() {
+                    return Err(Error::Unimplemented("SCC with other layers"));
+                }
             }
         }
 
@@ -1566,6 +1571,7 @@ impl Sps {
             strong_intra_smoothing_enabled_flag,
             vui,
             range_extension,
+            scc_extension,
             inter_view_mv_vert_constraint_flag,
             sps_3d_extension_flag,
         };
@@ -1652,6 +1658,157 @@ pub struct PpsRangeExtension {
     pub log2_sao_offset_scale_chroma: u8,
 }
 
+/// `sps_scc_extension()` (§7.3.2.2.3): the tools for screen content.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpsSccExtension {
+    /// `sps_curr_pic_ref_enabled_flag`.
+    pub curr_pic_ref_enabled_flag: bool,
+    /// The palette mode, if `palette_mode_enabled_flag`.
+    pub palette: Option<PaletteMode>,
+    /// `motion_vector_resolution_control_idc`, 0 to 2.
+    pub motion_vector_resolution_control_idc: u8,
+    /// `intra_boundary_filtering_disabled_flag`.
+    pub intra_boundary_filtering_disabled_flag: bool,
+}
+
+/// Palettes of a sequence (§7.4.3.2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PaletteMode {
+    /// `palette_max_size`, 64 at most.
+    pub max_size: u8,
+    /// `PaletteMaxPredictorSize`, 128 at most.
+    pub max_predictor_size: u8,
+    /// `sps_palette_predictor_initializer`, by entry.
+    pub initializers: Vec<[u16; 3]>,
+}
+
+/// Reads `count` initializers of the palette predictor, component after component.
+fn palette_initializers(
+    r: &mut BitReader<'_>,
+    count: u32,
+    comps: usize,
+    bit_depths: [u8; 2],
+) -> Result<Vec<[u16; 3]>, Error> {
+    let mut entries = vec![[0; 3]; count as usize];
+    for c in 0..comps {
+        for entry in &mut entries {
+            entry[c] = r.bits(u32::from(bit_depths[usize::from(c > 0)]))? as u16;
+        }
+    }
+    Ok(entries)
+}
+
+impl SpsSccExtension {
+    fn parse(
+        r: &mut BitReader<'_>,
+        chroma_format_idc: u8,
+        bit_depths: [u8; 2],
+    ) -> Result<Self, Error> {
+        let curr_pic_ref_enabled_flag = r.flag()?;
+        let palette = if r.flag()? {
+            // The limits of every profile that has palettes (§A.3.7).
+            let max_size = r.ue_max(64, "palette_max_size")?;
+            let delta = r.ue_max(128 - max_size, "delta_palette_max_predictor_size")?;
+            let max_predictor_size = max_size + delta;
+            let initializers = if r.flag()? {
+                let last = max_predictor_size
+                    .checked_sub(1)
+                    .ok_or(Error::Invalid("initializers of an empty palette"))?;
+                let count = r.ue_max(last, "sps_num_palette_predictor_initializers_minus1")? + 1;
+                let comps = if chroma_format_idc == 0 { 1 } else { 3 };
+                palette_initializers(r, count, comps, bit_depths)?
+            } else {
+                Vec::new()
+            };
+            Some(PaletteMode {
+                max_size: max_size as u8,
+                max_predictor_size: max_predictor_size as u8,
+                initializers,
+            })
+        } else {
+            None
+        };
+        let motion_vector_resolution_control_idc = r.bits(2)? as u8;
+        if motion_vector_resolution_control_idc == 3 {
+            return Err(Error::Invalid("motion_vector_resolution_control_idc is 3"));
+        }
+        Ok(Self {
+            curr_pic_ref_enabled_flag,
+            palette,
+            motion_vector_resolution_control_idc,
+            intra_boundary_filtering_disabled_flag: r.flag()?,
+        })
+    }
+}
+
+/// `pps_scc_extension()` (§7.3.2.3.3): the tools for screen content.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PpsSccExtension {
+    /// `pps_curr_pic_ref_enabled_flag`: blocks may be copied from the same picture.
+    pub curr_pic_ref_enabled_flag: bool,
+    /// `PpsActQpOffsetY`, `PpsActQpOffsetCb` and `PpsActQpOffsetCr`, if
+    /// `residual_adaptive_colour_transform_enabled_flag`.
+    pub act_qp_offsets: Option<[i8; 3]>,
+    /// `pps_slice_act_qp_offsets_present_flag`.
+    pub slice_act_qp_offsets_present_flag: bool,
+    /// `pps_palette_predictor_initializer`, by entry, instead of those of the SPS.
+    pub palette_initializers: Option<Vec<[u16; 3]>>,
+}
+
+impl PpsSccExtension {
+    fn parse(r: &mut BitReader<'_>, sps: &Sps) -> Result<Self, Error> {
+        let mut ext = Self {
+            curr_pic_ref_enabled_flag: r.flag()?,
+            ..Self::default()
+        };
+        if ext.curr_pic_ref_enabled_flag && !sps.scc_extension.curr_pic_ref_enabled_flag {
+            return Err(Error::Invalid(
+                "the PPS refers to the current picture, but not the SPS",
+            ));
+        }
+        if r.flag()? {
+            if sps.chroma_array_type() != 3 {
+                return Err(Error::Invalid("adaptive colour transform without 4:4:4"));
+            }
+            ext.slice_act_qp_offsets_present_flag = r.flag()?;
+            ext.act_qp_offsets = Some([
+                r.se_range(-7, 17, "pps_act_y_qp_offset_plus5")? as i8 - 5,
+                r.se_range(-7, 17, "pps_act_cb_qp_offset_plus5")? as i8 - 5,
+                r.se_range(-9, 15, "pps_act_cr_qp_offset_plus3")? as i8 - 3,
+            ]);
+        }
+        if r.flag()? {
+            let max = sps.scc_extension.palette.as_ref();
+            let max = max.map_or(0, |p| u32::from(p.max_predictor_size));
+            if max == 0 {
+                return Err(Error::Invalid("initializers of an empty palette"));
+            }
+            let count = r.ue_max(max, "pps_num_palette_predictor_initializers")?;
+            let mut entries = Vec::new();
+            if count > 0 {
+                let monochrome = r.flag()?;
+                let mut depths = [0; 2];
+                for (depth, of_sps) in depths
+                    .iter_mut()
+                    .zip([sps.bit_depth_luma, sps.bit_depth_chroma])
+                    .take(if monochrome { 1 } else { 2 })
+                {
+                    *depth = r.ue_max(8, "luma_bit_depth_entry_minus8")? as u8 + 8;
+                    if *depth != of_sps {
+                        return Err(Error::Invalid("palette entries of another bit depth"));
+                    }
+                }
+                if monochrome != (sps.chroma_format_idc == 0) {
+                    return Err(Error::Invalid("palette entries of another chroma format"));
+                }
+                entries = palette_initializers(r, count, if monochrome { 1 } else { 3 }, depths)?;
+            }
+            ext.palette_initializers = Some(entries);
+        }
+        Ok(ext)
+    }
+}
+
 /// Picture parameter set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pps {
@@ -1717,6 +1874,8 @@ pub struct Pps {
     pub slice_segment_header_extension_present_flag: bool,
     /// Range extension (defaults when absent).
     pub range_extension: PpsRangeExtension,
+    /// Tools for screen content, all off when absent.
+    pub scc_extension: PpsSccExtension,
     /// `poc_reset_info_present_flag` from `pps_multilayer_extension()` (§F.7.3.2.3.2).
     pub poc_reset_info_present_flag: bool,
     /// `pps_multilayer_extension()` has the pictures of other layers changed before they are
@@ -1837,6 +1996,7 @@ impl Pps {
             log2_max_transform_skip_block_size: 2,
             ..Default::default()
         };
+        let mut scc_extension = PpsSccExtension::default();
         let mut poc_reset_info_present_flag = false;
         let mut changes_reference_layers = false;
         let mut pps_3d_extension_flag = false;
@@ -1881,10 +2041,8 @@ impl Pps {
             if pps_scc_extension_flag && (pps_3d_extension_flag || changes_reference_layers) {
                 return Err(Error::Unimplemented("SCC with other layers"));
             }
-            // pps_curr_pic_ref_enabled_flag, residual_adaptive_colour_transform_enabled_flag and
-            // pps_palette_predictor_initializers_present_flag.
-            if pps_scc_extension_flag && r.bits(3)? != 0 {
-                return Err(Error::Unimplemented("screen content coding (SCC)"));
+            if pps_scc_extension_flag {
+                scc_extension = PpsSccExtension::parse(&mut r, sps)?;
             }
         }
 
@@ -1920,6 +2078,7 @@ impl Pps {
             log2_parallel_merge_level,
             slice_segment_header_extension_present_flag,
             range_extension,
+            scc_extension,
             poc_reset_info_present_flag,
             changes_reference_layers,
             pps_3d_extension_flag,
@@ -2757,9 +2916,9 @@ pub(crate) mod tests {
         // The base layer does not use the tools of 3D-HEVC.
         assert!(sps(0b0010_0000, 0).unwrap().sps_3d_extension_flag);
         unimplemented(sps(0b0011_0000, 0), "3D-HEVC");
-        // Current picture referencing; then the extension with every tool off, which decodes.
-        unimplemented(sps(0b0001_0000, 0b10000), "SCC");
-        sps(0b0001_0000, 0).unwrap();
+        // Without a tool, the extension for screen content changes nothing.
+        let none = sps(0b0001_0000, 0).unwrap().scc_extension;
+        assert_eq!(none, SpsSccExtension::default());
 
         let mut w = BitWriter::default();
         w.bits(0, 4).bits(0, 3).bit(true);
@@ -2828,6 +2987,7 @@ pub(crate) mod tests {
     struct Fields {
         id: u32,
         max_sub_layers_minus1: u32,
+        chroma_format_idc: u32,
         size: (u32, u32),
         /// Conformance window: left, right, top, bottom.
         window: [u32; 4],
@@ -2839,8 +2999,8 @@ pub(crate) mod tests {
         transform: (u32, u32),
         depths: (u32, u32),
         pcm_bit_depths: Option<(u32, u32)>,
-        /// The bits of `sps_scc_extension()`.
-        scc: Option<u32>,
+        /// `sps_scc_extension()`, in binary.
+        scc: Option<&'static str>,
     }
 
     impl Default for Fields {
@@ -2848,6 +3008,7 @@ pub(crate) mod tests {
             Self {
                 id: 0,
                 max_sub_layers_minus1: 0,
+                chroma_format_idc: 1,
                 size: (64, 64),
                 window: [0; 4],
                 bit_depths: (8, 8),
@@ -2873,11 +3034,11 @@ pub(crate) mod tests {
             if self.max_sub_layers_minus1 > 0 {
                 w.bits(0, 16); // No sub-layer has a profile or a level.
             }
-            w.ue(self.id)
-                .ue(1)
-                .ue(self.size.0)
-                .ue(self.size.1)
-                .bit(true);
+            w.ue(self.id).ue(self.chroma_format_idc);
+            if self.chroma_format_idc == 3 {
+                w.bit(false); // separate_colour_plane_flag
+            }
+            w.ue(self.size.0).ue(self.size.1).bit(true);
             for o in self.window {
                 w.ue(o);
             }
@@ -2895,7 +3056,8 @@ pub(crate) mod tests {
             w.ue(0).bit(false).bit(false).bit(false).bit(false); // st_rps, lt, tmvp, strong, vui
             w.bit(self.scc.is_some());
             if let Some(scc) = self.scc {
-                w.bits(0b0001_0000, 8).bits(scc, 5);
+                w.bits(0b0001_0000, 8);
+                write_binary(&mut w, scc);
             }
             w.finish()
         }
@@ -2995,19 +3157,33 @@ pub(crate) mod tests {
             });
         }
 
-        // The tools for screen content, one by one: current picture reference, palette and the
-        // two values that change motion vectors and intra borders.
-        accepted(Fields {
-            scc: Some(0),
+        // The tools for screen content: `ue(v)` codes of 64 and 65 have 6 zeros first.
+        let scc = |scc| Fields {
+            scc: Some(scc),
             ..base()
-        });
-        for scc in [0b10000, 0b01000, 0b00100, 0b00010, 0b00001] {
-            let sps = Fields {
-                scc: Some(scc),
-                ..base()
-            }
-            .parse();
-            assert!(matches!(sps, Err(Error::Unimplemented(_))));
+        };
+        let ext = accepted(scc("1 0 10 1")).scc_extension;
+        assert!(ext.curr_pic_ref_enabled_flag && ext.intra_boundary_filtering_disabled_flag);
+        assert_eq!(ext.motion_vector_resolution_control_idc, 2);
+        refused(scc("0 0 11 0"));
+        // Palettes of 64 entries, and 64 more for the predictor; one entry more is refused.
+        let ext = accepted(scc("0 1 0000001000001 0000001000001 0 00 0")).scc_extension;
+        let palette = ext.palette.unwrap();
+        assert_eq!((palette.max_size, palette.max_predictor_size), (64, 128));
+        refused(scc("0 1 0000001000010 1 0 00 0"));
+        refused(scc("0 1 0000001000001 0000001000010 0 00 0"));
+        // Two initializers of a palette of 2, component after component.
+        let two = "0 1 011 1 1 010 00000001 00000010 00000011 00000100 00000101 00000110 00 0";
+        let palette = accepted(scc(two)).scc_extension.palette.unwrap();
+        assert_eq!(palette.initializers, [[1, 3, 5], [2, 4, 6]]);
+        refused(scc("0 1 011 1 1 011 00000001 00000010 00000011 00 0"));
+        refused(scc("0 1 1 1 1 1 00000001 00000010 00000011 00 0"));
+    }
+
+    /// Writes the digits of `bits`; spaces only make it easier to read.
+    fn write_binary(w: &mut BitWriter, bits: &str) {
+        for bit in bits.chars().filter(|&c| c != ' ') {
+            w.bit(bit == '1');
         }
     }
 
@@ -3023,14 +3199,26 @@ pub(crate) mod tests {
         tiles: Option<(u32, u32, Option<u32>)>,
         parallel_merge_level_minus2: u32,
         chroma_qp_offset_depth: Option<u32>,
-        /// The three flags of `pps_scc_extension()`.
-        scc: u32,
+        /// `pps_scc_extension()`, in binary, and the format of the picture and
+        /// `sps_scc_extension()` that it is for.
+        scc: Option<(&'static str, u32, &'static str)>,
     }
 
     impl PpsFields {
         fn parse(&self) -> Result<Pps, Error> {
             let mut sps: [Option<Sps>; 16] = Default::default();
-            sps[0] = Some(Sps::parse(&small_sps()).unwrap());
+            sps[0] = Some(match self.scc {
+                Some((_, chroma_format_idc, scc)) => Fields {
+                    chroma_format_idc,
+                    size: (64, 64),
+                    coding: (0, 2),
+                    scc: Some(scc),
+                    ..Fields::default()
+                }
+                .parse()
+                .unwrap(),
+                None => Sps::parse(&small_sps()).unwrap(),
+            });
             Pps::parse(&self.rbsp(), &sps)
         }
 
@@ -3071,7 +3259,8 @@ pub(crate) mod tests {
             if let Some(depth) = self.chroma_qp_offset_depth {
                 w.ue(depth).ue(0).se(0).se(0);
             }
-            w.ue(0).ue(0).bits(self.scc, 3);
+            w.ue(0).ue(0);
+            write_binary(&mut w, self.scc.map_or("000", |(scc, ..)| scc));
             w.finish()
         }
     }
@@ -3133,10 +3322,34 @@ pub(crate) mod tests {
                 ..base()
             });
         }
-        for scc in [0b100, 0b010, 0b001] {
-            let pps = PpsFields { scc, ..base() }.parse();
-            assert!(matches!(pps, Err(Error::Unimplemented(_))));
-        }
+        const ALL: &str = "1 1 011 010 0 00 0";
+        let scc = |pps, format, sps| PpsFields {
+            scc: Some((pps, format, sps)),
+            ..base()
+        };
+        // The three offsets of the colour transform: 5, 5 and 3 less than what is coded.
+        let ext = accepted(scc("1 1 1 00110 00111 1 0", 3, ALL)).scc_extension;
+        assert!(ext.curr_pic_ref_enabled_flag && ext.slice_act_qp_offsets_present_flag);
+        assert_eq!(ext.act_qp_offsets, Some([-2, -8, -3]));
+        accepted(scc("0 1 0 00000100010 1 1 0", 3, ALL)); // 17 - 5
+        refused(scc("0 1 0 00000100100 1 1 0", 3, ALL)); // 18 - 5
+        // Without what they need in the SPS.
+        refused(scc("0 1 0 1 1 1 0", 1, ALL));
+        refused(scc("1 0 0", 1, "0 0 00 0"));
+        refused(scc("0 0 1 1", 1, "0 0 00 0"));
+        // No initializer at all, two of them, one too many, and those of another format or depth.
+        let entries = |pps| {
+            let ext = accepted(scc(pps, 1, ALL)).scc_extension;
+            ext.palette_initializers.unwrap()
+        };
+        assert_eq!(entries("0 0 1 1"), [[0; 3]; 0]);
+        assert_eq!(
+            entries("0 0 1 011 0 1 1 00000001 00000010 00000011 00000100 00000101 00000110"),
+            [[1, 3, 5], [2, 4, 6]]
+        );
+        refused(scc("0 0 1 00101 0 1 1 00000001 00000001 00000001", 1, ALL));
+        refused(scc("0 0 1 010 1 1 00000001", 1, ALL));
+        refused(scc("0 0 1 010 0 010 1 000000001 00000001 00000001", 1, ALL));
     }
 
     #[test]
