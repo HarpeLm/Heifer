@@ -4,13 +4,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::inter::SliceRefs;
 use crate::nal::{NalHeader, NalUnit, NalUnitType, is_read, split_annex_b, unescape_rbsp};
-use crate::params::{ParameterSets, Sps};
+use crate::params::{ParameterSets, Pps, Sps};
 pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8};
 use crate::recon::{Reconstructor, ReconstructorBuffers};
+use crate::refs::{RefPic, slice_lists};
 use crate::scan::tiles_fit;
 use crate::sei::{PictureHash, parse_picture_hash};
-use crate::slice::SliceHeader;
+use crate::slice::{SliceHeader, SliceType};
 use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
 use crate::wavefront;
 use crate::{Cancel, Error};
@@ -125,6 +127,24 @@ pub(crate) fn picture_threads(sps: &Sps, max_threads: usize) -> usize {
     max_threads.min(w as usize * h as usize / PIXELS_PER_THREAD)
 }
 
+/// The number of entries of the reference lists of a slice whose only reference is the picture it
+/// belongs to; `None` if it is an I slice or if the picture cannot be its own reference.
+fn own_references(header: &SliceHeader, pps: &Pps) -> Result<Option<[usize; 2]>, Error> {
+    if header.slice_type == SliceType::I || !pps.scc_extension.curr_pic_ref_enabled_flag {
+        return Ok(None);
+    }
+    if header.slice_temporal_mvp_enabled_flag {
+        return Err(Error::Invalid("the collocated picture is the current one"));
+    }
+    let current = RefPic {
+        slot: 0,
+        poc: 0,
+        long_term: true,
+    };
+    let lists = slice_lists(header, 0, &[], &[current], [&[], &[]], true)?;
+    Ok(Some(lists.map(|list| list.len())))
+}
+
 struct DecodeMeta {
     is_u8: bool,
     crop: CropWindow,
@@ -186,17 +206,35 @@ impl<'a> ReconState<'a> {
         qp: i32,
         data: &[u8],
     ) -> Result<(), Error> {
+        let active = own_references(header, pic.pps)?;
+        let refs = active.map(|n| SliceRefs {
+            poc: 0,
+            lists: n.map(|n| &[0; 16][..n]),
+            long_term: n.map(|n| &[true; 16][..n]),
+            col: None,
+            collocated_from_l0: true,
+            no_backward_pred: true,
+            pic_size: (
+                pic.sps.pic_width_in_luma_samples,
+                pic.sps.pic_height_in_luma_samples,
+            ),
+            log2_ctb: pic.sps.log2_ctb_size,
+        });
+        let lists = active.map_or_else(Default::default, |n| n.map(|n| vec![(None, 0, true); n]));
+        let weights = [header.pred_weights.clone(), header.pred_weights_l1.clone()];
         match self {
             Self::U8 { recon, .. } => {
                 recon.set_grids();
-                decode_slice_segment(pic, header, qp, data, None, recon)?;
+                recon.set_references(lists, weights);
+                decode_slice_segment(pic, header, qp, data, refs.as_ref(), recon)?;
                 if let Some(e) = recon.error.take() {
                     return Err(e);
                 }
             }
             Self::U16(recon) => {
                 recon.set_grids();
-                decode_slice_segment(pic, header, qp, data, None, recon)?;
+                recon.set_references(lists, weights);
+                decode_slice_segment(pic, header, qp, data, refs.as_ref(), recon)?;
                 if let Some(e) = recon.error.take() {
                     return Err(e);
                 }
