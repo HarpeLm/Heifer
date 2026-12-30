@@ -33,8 +33,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let next = AtomicU64::new(from);
     let [same, pictures, empty, different] = [const { AtomicU64::new(0) }; 4];
     let run = |seed: u64| {
-        // Half of the streams have any bit depth.
-        let made = panic::catch_unwind(|| stream::stream(seed, seed % 2 == 1));
+        // Half of the streams have any bit depth, and half the tools for screen content.
+        let made = panic::catch_unwind(|| stream::stream(seed, seed % 2 == 1, seed % 4 > 1));
         let (data, result) = match &made {
             Ok(stream) if stream.pictures == 0 => {
                 empty.fetch_add(1, Relaxed);
