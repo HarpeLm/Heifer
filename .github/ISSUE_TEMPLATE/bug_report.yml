@@ -11,7 +11,7 @@ body:
 
         For a crash, hang, excessive memory use or memory-safety issue on a crafted file, report
         it privately through the Security tab, not here:
-        https://github.com/HarpeLm/Heifer/security/advisories/new
+        https://github.com/memsafe-codecs/Heifer/security/advisories/new
   - type: textarea
     id: what-happened
     attributes:
