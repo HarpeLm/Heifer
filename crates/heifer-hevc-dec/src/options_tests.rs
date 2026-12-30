@@ -5,10 +5,11 @@ use crate::Error;
 use crate::bitreader::BitReader;
 use crate::decoder::{
     DecodeOptions, DecodeWorkspace, HashCheck, decode_picture_checked, decode_picture_view_into,
-    decode_units_with_sets_view_into, parse_base_parameter_sets,
+    decode_units_by_rows, decode_units_view_into, decode_units_with_sets_view_into,
+    parse_base_parameter_sets,
 };
 use crate::nal::{NalUnit, access_units, split_annex_b};
-use crate::recon::Frame;
+use crate::recon::{DecodedFrameView, Frame};
 use crate::sei::PictureHash;
 use crate::sequence::SequenceDecoder;
 use crate::slice::SliceHeader;
@@ -167,6 +168,135 @@ fn units_and_a_stream_give_the_same_picture() {
     let mut decoder = SequenceDecoder::new(DecodeOptions::new());
     let expected = decoder.decode(picture).unwrap();
     assert_eq!(decoder.decode_units(None, units).unwrap(), expected);
+}
+
+/// The samples of `rows` rows of a view, from the top, without those that the window leaves out.
+fn shown(view: &DecodedFrameView<'_>, rows: u32) -> [Vec<u16>; 3] {
+    fn part<T: Copy + Into<u16>>(plane: &[T], stride: u32, at: [u32; 4]) -> Vec<u16> {
+        let [x, y, width, rows] = at.map(|v| v as usize);
+        let lines = plane.chunks_exact((stride as usize).max(1)).skip(y);
+        let lines = lines.take(rows).map(|line| &line[x..x + width]);
+        lines.flatten().map(|&sample| sample.into()).collect()
+    }
+    let crop = view.crop();
+    std::array::from_fn(|c| {
+        // Nothing may be left for the last call.
+        let rows = rows * crop.heights[c] / crop.heights[0].max(1);
+        let at = [crop.x[c], crop.y[c], crop.widths[c], rows];
+        match view {
+            DecodedFrameView::U8(frame, _) => part(&frame.planes[c], frame.widths[c], at),
+            DecodedFrameView::U16(frame, _) => part(&frame.planes[c], frame.widths[c], at),
+        }
+    })
+}
+
+/// Decodes by rows: the samples of all of them, and how many times some were given.
+fn by_rows(
+    stream: &[u8],
+    options: DecodeOptions,
+    workspace: &mut DecodeWorkspace,
+) -> Result<([Vec<u16>; 3], usize), Error> {
+    let (mut planes, mut calls): ([Vec<u16>; 3], _) = Default::default();
+    let mut take = |view: &DecodedFrameView<'_>, rows: u32| {
+        assert!(rows <= view.height());
+        for (plane, more) in planes.iter_mut().zip(shown(view, rows)) {
+            plane.extend(more);
+        }
+        calls += 1;
+        true
+    };
+    decode_units_by_rows(None, split_annex_b(stream), options, workspace, &mut take)?;
+    Ok((planes, calls))
+}
+
+/// The random pictures of `generated.rs`, of all formats and depths, given by rows or whole.
+#[test]
+fn rows_given_early_are_those_of_the_picture() {
+    let mut rest: &[u8] = include_bytes!("../tests/data/generated.bin");
+    let mut early = [0; 4];
+    // Used again: what a picture leaves there does not show in the next.
+    let mut workspace = DecodeWorkspace::default();
+    while let Some((length, tail)) = rest.split_first_chunk() {
+        let (stream, tail) = tail[8..].split_at(u32::from_be_bytes(*length) as usize);
+        rest = tail;
+        let picture = access_units(stream)[0];
+        for threads in [1, 4] {
+            let options = DecodeOptions::new().with_max_threads(threads);
+            let mut whole = DecodeWorkspace::default();
+            let units = split_annex_b(picture);
+            let (view, _) = decode_units_view_into(units, options, &mut whole).unwrap();
+            let (planes, calls) = by_rows(picture, options, &mut workspace).unwrap();
+            assert_eq!(planes, shown(&view, view.height()));
+            early[usize::from(view.chroma_format())] += usize::from(calls > 1);
+        }
+        // Damaged data ends in the same way.
+        for at in (0..picture.len()).step_by(picture.len() / 5 + 1) {
+            let mut damaged = picture.to_vec();
+            damaged[at] ^= 0x24;
+            let options = DecodeOptions::new().with_max_threads(1);
+            let mut whole = DecodeWorkspace::default();
+            let expected = decode_units_view_into(split_annex_b(&damaged), options, &mut whole)
+                .map(|(view, _)| shown(&view, view.height()));
+            let rows = by_rows(&damaged, options, &mut workspace).map(|(planes, _)| planes);
+            assert!(rows == expected, "byte {at}");
+        }
+    }
+    assert!(early.iter().all(|&count| count > 3), "{early:?}");
+}
+
+/// The first picture of `wavefront.hevc`, 1024×512 in 4:2:0, with a conformance window: its offsets
+/// count for two luma samples.
+#[test]
+fn rows_given_early_stay_in_the_window() {
+    let mut data = Vec::new();
+    for nal in split_annex_b(access_units(include_bytes!("../tests/data/wavefront.hevc"))[0]) {
+        if nal[0] >> 1 != 33 {
+            data.extend([0, 0, 1]);
+            data.extend(nal);
+            continue;
+        }
+        let nal = NalUnit::parse(nal).unwrap();
+        let mut old = BitReader::new(&nal.rbsp);
+        let mut new = BitWriter::default();
+        for _ in 0..13 {
+            new.bits(old.bits(8).unwrap(), 8); // Up to profile_tier_level(), one sub-layer.
+        }
+        for _ in 0..4 {
+            new.ue(old.ue().unwrap()); // ID, chroma format, width, height
+        }
+        assert!(!old.flag().unwrap());
+        new.bit(true).ue(3).ue(5).ue(21).ue(9);
+        while old.more_rbsp_data() {
+            new.bit(old.flag().unwrap());
+        }
+        data.extend(unit(33, new.finish()));
+    }
+    let options = DecodeOptions::new().with_max_threads(1);
+    let mut whole = DecodeWorkspace::default();
+    let (view, _) = decode_units_view_into(split_annex_b(&data), options, &mut whole).unwrap();
+    assert_eq!((view.width(), view.height()), (1024 - 16, 512 - 60));
+    assert_eq!(view.crop().y, [42, 21, 21]);
+    let (planes, calls) = by_rows(&data, options, &mut DecodeWorkspace::default()).unwrap();
+    assert!(calls > 3 && planes == shown(&view, view.height()));
+}
+
+#[test]
+fn refused_rows_stop_the_decoding() {
+    let picture = access_units(STREAM)[0];
+    for refused in [1, 2] {
+        let mut calls = 0;
+        let result = decode_units_by_rows(
+            None,
+            split_annex_b(picture),
+            DecodeOptions::new().with_max_threads(1),
+            &mut DecodeWorkspace::default(),
+            &mut |_, _| {
+                calls += 1;
+                calls < refused
+            },
+        );
+        assert_eq!((result, calls), (Err(Error::Cancelled), refused));
+    }
 }
 
 /// The parameter sets of `STREAM`, then its first slice, an IDR one, as a NAL unit of another type.
