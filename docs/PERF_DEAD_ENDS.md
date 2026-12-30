@@ -89,6 +89,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Copie à part pour les échantillons entiers | 1,000 | | |
 | Bords des références réécrits | 1,003 | | |
 | Bords des références : côtés gauche et droit remplis par morceaux entiers (`as_chunks_mut`, `fill`) | 1,000 sur 3 vidéos | seule la copie de l'intérieur sous cette forme gagne : 0,997 sur 6 vidéos, gardée le 30 décembre 2026 | |
+| Seconde passe sur 16 bits quand les échantillons d'un bloc sont proches (sommes modulo 2^16, centre retiré dans l'arrondi) | 1,000 sur 6 vidéos, de 0,997 à 1,005 | image exacte, 66 instructions au lieu de 102 par ligne de 32, et 17 à 75 % des pixels y ont droit ; mais chercher le minimum et le maximum coûte autant | l'étendue d'un bloc connue sans la chercher |
 | Filtre vertical au demi-pixel qui additionne les lignes symétriques | 0,997 | dans le bruit, pour une cinquantaine de lignes | |
 | Copie de blocs entiers avec `chunks_exact` ou `first_chunk` | 0,995 à 1,001 | chaque ligne devient un `memcpy`, ou rien ne change | |
 | Bord répété par une copie de l'intérieur et un remplissage | dans le bruit, 1,023 sur un extrait | | |
