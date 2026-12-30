@@ -10,8 +10,8 @@ use crate::pairs::{self, Residual};
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::{CtbLayout, is_before};
 use crate::syntax::{
-    CodingUnit, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock, fill_units, next_mark,
-    reset_grid, rows_in,
+    CodingUnit, PaletteSamples, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock,
+    fill_units, next_mark, reset_grid, rows_in,
 };
 use crate::{Cancel, Error};
 
@@ -1955,6 +1955,12 @@ pub struct Reconstructor<'a, F = Frame> {
     slice_mark: u8,
     slice_cb_qp_offset: i32,
     slice_cr_qp_offset: i32,
+    /// `PpsActQpOffsetY + slice_act_y_qp_offset`, and the same for Cb and Cr.
+    act_qp_offsets: [i32; 3],
+    /// `tu_residual_act_flag` of the transform blocks that follow, and the residuals of their
+    /// three planes, one after the other: they are changed together.
+    act: bool,
+    act_residual: Vec<i32>,
     /// Luma residual of the current transform unit, for cross-component prediction (4:4:4).
     luma_residual: Vec<i32>,
     /// Scratch buffers reused across transform blocks (prediction, residual, dequantized
@@ -1966,7 +1972,8 @@ pub struct Reconstructor<'a, F = Frame> {
     /// Information for the in-loop filters.
     pub(crate) filter_info: FilterInfo,
     /// `RefPicList0` and `RefPicList1` of the current slice: each picture and its POC.
-    refs: [Vec<(&'a Frame, i32, bool)>; 2],
+    /// No picture stands for the one being decoded.
+    refs: [Vec<(Option<&'a Frame>, i32, bool)>; 2],
     /// Explicit weighted prediction of the current slice, per entry of each list.
     weights: [Option<Vec<crate::slice::PredWeight>>; 2],
     /// Luma lines from `frame` to the picture whose row of CTBs it is, and the heights of that
@@ -2008,7 +2015,7 @@ impl Neighbours {
 
 /// The reference pictures of a slice, for the rows of CTBs decoded side by side.
 pub(crate) struct References<'a> {
-    lists: [Vec<(&'a Frame, i32, bool)>; 2],
+    lists: [Vec<(Option<&'a Frame>, i32, bool)>; 2],
     weights: [Option<Vec<crate::slice::PredWeight>>; 2],
     heights: [u32; 3],
 }
@@ -2079,6 +2086,9 @@ fn init_reconstructor<'a, F: ReconFrame>(
         slice_mark: 1,
         slice_cb_qp_offset: 0,
         slice_cr_qp_offset: 0,
+        act_qp_offsets: [0; 3],
+        act: false,
+        act_residual: Vec::new(),
         luma_residual: buf.luma_residual,
         scratch: buf.scratch,
         predicted: buf.predicted,
@@ -2380,10 +2390,12 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     }
 
     /// Sets the threads of a picture to decode, `max_threads` at most. The in-loop filters, applied
-    /// if `filter`, follow the rows of CTBs when there is only one.
+    /// if `filter`, follow the rows of CTBs when there is only one, unless blocks may be copied from
+    /// the same picture: that is from samples not filtered.
     pub(crate) fn set_decoding_threads(&mut self, max_threads: usize, filter: bool) {
         self.threads = picture_threads(self.sps, max_threads);
-        self.follow = filter && self.threads <= 1;
+        let own_reference = self.pps.scc_extension.curr_pic_ref_enabled_flag;
+        self.follow = filter && self.threads <= 1 && !own_reference;
     }
 
     /// Filters what can be once the row of CTBs `ctb_y` is decoded.
@@ -2479,6 +2491,7 @@ impl<'a, F> Reconstructor<'a, F> {
         }
         self.slice_cb_qp_offset = i32::from(header.slice_cb_qp_offset);
         self.slice_cr_qp_offset = i32::from(header.slice_cr_qp_offset);
+        self.act_qp_offsets = header.act_qp_offsets.map(i32::from);
         // A dependent segment goes on with the slice before it, and has the same parameters: a new
         // entry would make its start a slice border for the filters.
         if !header.dependent_slice_segment_flag || self.filter_info.slices.is_empty() {
@@ -2494,10 +2507,11 @@ impl<'a, F> Reconstructor<'a, F> {
     /// Sets `RefPicList0` and `RefPicList1` of the slice whose blocks follow: the reference
     /// pictures, already filtered, with their POC and whether they are long-term pictures,
     /// and the explicit prediction weights of
-    /// each list, if any. `RefPicList1` is empty for P slices.
+    /// each list, if any. `RefPicList1` is empty for P slices. `None` is the picture being
+    /// decoded, before the in-loop filters.
     pub fn set_references(
         &mut self,
-        lists: [Vec<(&'a Frame, i32, bool)>; 2],
+        lists: [Vec<(Option<&'a Frame>, i32, bool)>; 2],
         weights: [Option<Vec<crate::slice::PredWeight>>; 2],
     ) {
         self.refs = lists;
@@ -3065,9 +3079,13 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     /// Whether the DC (1), horizontal (10) or vertical (26) mode smooths the first line and column.
     fn smooths_edges(&self, c: usize, n: usize, mode: u8, transquant_bypass: bool) -> bool {
         // disableIntraBoundaryFilter (range extension) is about modes 10 and 26 (§8.4.4.2.6):
-        // the DC mode (§8.4.4.2.5) keeps its filter.
+        // the DC mode (§8.4.4.2.5) keeps its filter. The flag of the SCC extension is about all.
         let implicit_rdpcm = self.sps.range_extension.implicit_rdpcm_enabled_flag;
-        c == 0 && n < 32 && (mode == 1 || !(implicit_rdpcm && transquant_bypass))
+        let disabled = self
+            .sps
+            .scc_extension
+            .intra_boundary_filtering_disabled_flag;
+        c == 0 && n < 32 && !disabled && (mode == 1 || !(implicit_rdpcm && transquant_bypass))
     }
 
     /// Intra prediction from the reference samples of the mode, filtered or not.
@@ -3166,9 +3184,16 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let qp_bd_y = 6 * (i32::from(self.sps.bit_depth_luma) - 8);
         let qp_bd_c = 6 * (i32::from(self.sps.bit_depth_chroma) - 8);
         let qp = if c == 0 {
-            tb.qp_y + qp_bd_y
+            let qp = tb.qp_y + qp_bd_y;
+            if self.act {
+                (qp + self.act_qp_offsets[0]).clamp(0, 51 + qp_bd_y)
+            } else {
+                qp
+            }
         } else {
-            let (pps_off, slice_off) = if c == 1 {
+            let (pps_off, slice_off) = if self.act {
+                (0, self.act_qp_offsets[c])
+            } else if c == 1 {
                 (
                     i32::from(self.pps.pps_cb_qp_offset),
                     self.slice_cb_qp_offset,
@@ -3615,25 +3640,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
         };
 
-        if let Some(coeffs) = tb.coeffs {
-            self.residual(tb, coeffs, residual, d, g_buf);
-        } else {
-            residual.fill(0);
-        }
-        if c == 0 && ccp {
-            self.luma_residual[..n * n].copy_from_slice(residual);
-        }
-        if c > 0 && tb.res_scale_val != 0 {
-            let (bd_y, bd_c) = (
-                i32::from(self.frame.bit_depth()[0]),
-                i32::from(self.frame.bit_depth()[1]),
-            );
-            for (r, &ry) in residual.iter_mut().zip(&self.luma_residual) {
-                // i64: a forged residual shifted by a 16-bit bd_c overflows i32.
-                let v = (i64::from(tb.res_scale_val) * ((i64::from(ry) << bd_c) >> bd_y)) >> 3;
-                *r = r.wrapping_add(v as i32);
-            }
-        }
+        self.whole_residual(tb, residual, d, g_buf);
 
         let stride = self.frame.widths()[c] as usize;
         let plane = self.frame.plane_mut(c);
@@ -3649,14 +3656,146 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
             }
             self.mark_edges(tb.x, tb.y, n as u32, n as u32);
-            // The edges of intra blocks are filtered whatever their coefficients.
-            if tb.coeffs.is_some() && tb.inter {
-                let info = &mut self.filter_info;
-                let x4 = tb.x as usize >> 2;
-                let x4_end = (tb.x as usize + n).div_ceil(4).min(info.w4);
-                let rows = tb.y as usize >> 2..(tb.y as usize + n).div_ceil(4).min(info.h4);
-                fill_units(&mut info.coded, info.w4, x4..x4_end, rows, true);
+            self.mark_coded(tb);
+        }
+    }
+
+    /// Marks a luma transform block that has coefficients. The edges of intra blocks are filtered
+    /// whatever they have.
+    fn mark_coded(&mut self, tb: &TransformBlock<'_>) {
+        if tb.coeffs.is_some() && tb.inter {
+            let n = 1usize << tb.log2_size;
+            let info = &mut self.filter_info;
+            let x4 = tb.x as usize >> 2;
+            let x4_end = (tb.x as usize + n).div_ceil(4).min(info.w4);
+            let rows = tb.y as usize >> 2..(tb.y as usize + n).div_ceil(4).min(info.h4);
+            fill_units(&mut info.coded, info.w4, x4..x4_end, rows, true);
+        }
+    }
+
+    /// The residual of a block, with what cross-component prediction adds to it (§8.6.6). That of
+    /// luma is kept for it. `d` and `g_buf` are as in [`residual`](Self::residual).
+    #[inline]
+    fn whole_residual(
+        &mut self,
+        tb: &TransformBlock<'_>,
+        residual: &mut [i32],
+        d: &mut [i32],
+        g_buf: &mut [i32],
+    ) {
+        let c = usize::from(tb.c_idx);
+        if let Some(coeffs) = tb.coeffs {
+            self.residual(tb, coeffs, residual, d, g_buf);
+        } else {
+            residual.fill(0);
+        }
+        let range = &self.pps.range_extension;
+        if c == 0 && range.cross_component_prediction_enabled_flag {
+            self.luma_residual[..residual.len()].copy_from_slice(residual);
+        }
+        if c > 0 && tb.res_scale_val != 0 {
+            let (bd_y, bd_c) = (
+                i32::from(self.frame.bit_depth()[0]),
+                i32::from(self.frame.bit_depth()[1]),
+            );
+            for (r, &ry) in residual.iter_mut().zip(&self.luma_residual) {
+                // i64: a forged residual shifted by a 16-bit bd_c overflows i32.
+                let v = (i64::from(tb.res_scale_val) * ((i64::from(ry) << bd_c) >> bd_y)) >> 3;
+                *r = r.wrapping_add(v as i32);
             }
+        }
+    }
+
+    /// A transform block of a unit whose residual is in another colour space (§8.6.8): it is
+    /// predicted at once, and the residuals of the three planes are added after the last one.
+    #[inline(never)]
+    fn act_block(&mut self, tb: &TransformBlock<'_>) {
+        let (n, c) = (1usize << tb.log2_size, usize::from(tb.c_idx));
+        let len = n * n;
+        let prediction = TransformBlock {
+            coeffs: None,
+            res_scale_val: 0,
+            ..*tb
+        };
+        self.transform_block_impl(&prediction, None);
+        if c == 0 {
+            self.mark_coded(tb);
+        }
+        let mut residuals = std::mem::take(&mut self.act_residual);
+        residuals.resize(3 * 32 * 32, 0);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let (d, g_buf) = scratch.split_at_mut(32 * 32);
+        self.whole_residual(tb, &mut residuals[c * len..][..len], d, g_buf);
+        self.scratch = scratch;
+        if c == 2 {
+            let depths = self.frame.bit_depth().map(i32::from);
+            let [y, cb, cr] = [0, 1, 2].map(|c| c * len);
+            let extended = self.sps.range_extension.extended_precision_processing_flag;
+            let limit = depths.map(|depth| 1i32 << if extended { 15.max(depth + 6) } else { 15 });
+            // Both at the higher bit depth, and one bit more for chroma, unless lossless.
+            let up = depths.map(|depth| depths[0].max(depths[1]) - depth);
+            let (shift, one) = if tb.transquant_bypass {
+                ([0; 2], 0)
+            } else {
+                (up, 1)
+            };
+            let half = shift.map(|s| 1 << s >> 1);
+            for i in 0..len {
+                let clip = |v: i32, c: usize| v.clamp(-limit[c], limit[c] - 1);
+                let luma = clip(residuals[y + i], 0) << shift[0];
+                let [cg, co] = [cb, cr].map(|at| clip(residuals[at + i], 1) << (shift[1] + one));
+                let t = luma - (cg >> 1);
+                let b = t - (co >> 1);
+                residuals[y + i] = (t + cg + half[0]) >> shift[0];
+                residuals[cb + i] = (b + half[1]) >> shift[1];
+                residuals[cr + i] = (b + co + half[1]) >> shift[1];
+            }
+            for c in 0..3 {
+                let max = (1i32 << depths[usize::from(c > 0)]) - 1;
+                let stride = self.frame.widths()[c] as usize;
+                let block = &mut self.frame.plane_mut(c)[tb.y as usize * stride + tb.x as usize..];
+                let rows = residuals[c * len..][..len].chunks_exact(n);
+                for (line, row) in block.chunks_mut(stride).zip(rows) {
+                    for (o, &r) in line.iter_mut().zip(row) {
+                        *o = F::Sample::from_clamped(o.to_i32() + r, max);
+                    }
+                }
+            }
+        }
+        self.act_residual = residuals;
+    }
+
+    /// See [`Sink::palette`] (§8.4.4.2.7).
+    fn sink_palette(&mut self, tb: &TransformBlock<'_>, samples: &PaletteSamples<'_>) {
+        let c = usize::from(tb.c_idx);
+        self.act = false;
+        let scale = self.level_scale(tb);
+        let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
+        let stride = self.frame.widths()[c] as usize;
+        let block = &mut self.frame.plane_mut(c)[tb.y as usize * stride + tb.x as usize..];
+        let rows = (samples.values.chunks_exact(samples.width))
+            .zip(samples.coded.chunks_exact(samples.width));
+        for (line, (values, coded)) in block.chunks_mut(stride).zip(rows) {
+            for (o, (&v, &coded)) in line.iter_mut().zip(values.iter().zip(coded)) {
+                let v = if coded && !tb.transquant_bypass {
+                    ((i64::from(v) * scale + 32) >> 6).min(i64::from(max)) as i32
+                } else {
+                    v as i32
+                };
+                *o = F::Sample::from_clamped(v, max);
+            }
+        }
+        if c == 0 {
+            let size = 1u32 << tb.log2_size;
+            self.mark_decoded(tb.x, tb.y, size, size);
+            let info = &mut self.filter_info;
+            if info.palette.is_empty() {
+                info.palette.resize(info.w4 * info.h4, false);
+            }
+            let x4 = tb.x as usize >> 2;
+            let x4_end = ((tb.x + size) as usize).div_ceil(4).min(info.w4);
+            let rows = tb.y as usize >> 2..((tb.y + size) as usize).div_ceil(4).min(info.h4);
+            fill_units(&mut info.palette, info.w4, x4..x4_end, rows, true);
         }
     }
 
@@ -3674,7 +3813,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (reference, poc, lt) = *self.refs[list]
                 .get(i)
                 .ok_or(Error::Invalid("reference index outside the reference list"))?;
-            if reference.widths != *self.frame.widths() || reference.heights != self.ref_heights {
+            if reference
+                .is_some_and(|r| r.widths != *self.frame.widths() || r.heights != self.ref_heights)
+            {
                 return Err(Error::Invalid("reference picture of another size"));
             }
             let weight = match &self.weights[list] {
@@ -3709,10 +3850,24 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let len = (w * h) as usize;
             let (out0, out1) = (&mut buf0[..len], &mut buf1[..len]);
             for (list, out) in [(0, &mut *out0), (1, &mut *out1)] {
-                if let Some((reference, _, _)) = used[list] {
+                if let Some((Some(reference), _, _)) = used[list] {
                     let y = pu.y.wrapping_add_signed(self.y_offset);
                     inter::predict_component(
                         reference, c, pu.x, y, pu.w, pu.h, m.mv[list], sub, out,
+                    );
+                } else if used[list].is_some() {
+                    // The parser checked that the samples are there: only the edges of the picture
+                    // need more, and the lines that `grow` has yet to add do not.
+                    let (plane, stride) = (self.frame.plane(c), self.frame.widths()[c] as usize);
+                    inter::predict_from_plane(
+                        plane,
+                        (stride, plane.len() / stride),
+                        self.frame.bit_depth()[usize::from(c > 0)],
+                        c,
+                        (pu.x, pu.y, pu.w, pu.h),
+                        m.mv[list],
+                        sub,
+                        out,
                     );
                 }
             }
@@ -3800,6 +3955,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
     fn sink_transform_block(&mut self, tb: &TransformBlock<'_>) {
         if self.error.is_some() {
+            return;
+        }
+        if self.act {
+            self.act_block(tb);
             return;
         }
         let range = &self.pps.range_extension;
@@ -3940,6 +4099,14 @@ impl Sink for Reconstructor<'_, Frame> {
     fn sao(&mut self, ctb_x: u32, ctb_y: u32, params: &SaoParams) {
         self.sink_sao(ctb_x, ctb_y, params);
     }
+
+    fn colour_transform(&mut self, on: bool) {
+        self.act = on;
+    }
+
+    fn palette(&mut self, tb: &TransformBlock<'_>, samples: &PaletteSamples<'_>) {
+        self.sink_palette(tb, samples);
+    }
 }
 
 impl Sink for Reconstructor<'_, Frame8> {
@@ -3980,6 +4147,14 @@ impl Sink for Reconstructor<'_, Frame8> {
 
     fn sao(&mut self, ctb_x: u32, ctb_y: u32, params: &SaoParams) {
         self.sink_sao(ctb_x, ctb_y, params);
+    }
+
+    fn colour_transform(&mut self, on: bool) {
+        self.act = on;
+    }
+
+    fn palette(&mut self, tb: &TransformBlock<'_>, samples: &PaletteSamples<'_>) {
+        self.sink_palette(tb, samples);
     }
 }
 
