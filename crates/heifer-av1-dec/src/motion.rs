@@ -646,14 +646,17 @@ impl<'a, S: Sample> RefPlane<'a, S> {
             for at in (0..left).step_by(STEP) {
                 *out[at..].first_chunk_mut().expect("a step more") = edge(0);
             }
-            for at in (left..inside).step_by(STEP) {
-                let from = row.get((x + at as i32) as usize..).unwrap_or_default();
-                let to = out[at..].first_chunk_mut::<STEP>().expect("a step more");
-                if let Some(from) = from.first_chunk() {
+            let from = row.get((x + left as i32) as usize..).unwrap_or_default();
+            let len = inside.saturating_sub(left);
+            let whole = len.next_multiple_of(STEP);
+            if let (Some(from), Some(to)) = (from.get(..whole), out.get_mut(left..left + whole)) {
+                let (from, _) = from.as_chunks::<STEP>();
+                let (to, _) = to.as_chunks_mut::<STEP>();
+                for (to, from) in to.iter_mut().zip(from) {
                     *to = *from;
-                } else {
-                    to[..from.len()].copy_from_slice(from);
                 }
+            } else if let Some(from) = from.get(..len) {
+                out[left..left + len].copy_from_slice(from);
             }
             for at in (inside..w).step_by(STEP) {
                 *out[at..].first_chunk_mut().expect("a step more") = edge(self.last_x);
