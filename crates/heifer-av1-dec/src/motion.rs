@@ -675,8 +675,10 @@ pub(crate) struct Scratch<S: Sample> {
 }
 
 /// What [`warp`] makes of 8×8 samples, kept from block to block: setting it to 0 takes as long as
-/// a filter.
+/// a filter. Aligned: with a row across two pages, which depends on where the stack starts, warps
+/// took up to 4 times as long.
 #[derive(Default)]
+#[repr(align(64))]
 struct WarpScratch<S: Sample> {
     /// 15 rows and columns, and a last one that nothing uses.
     centered: [[S::Centered; 16]; 16],
