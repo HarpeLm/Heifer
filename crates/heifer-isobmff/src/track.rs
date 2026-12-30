@@ -5,7 +5,7 @@
 //! decode without the others). Every count comes from the file and is checked against the size
 //! of its box before anything is allocated.
 
-use crate::boxes::{Av1Config, HevcConfig};
+use crate::boxes::{Av1Config, HevcConfig, layer_nal_units};
 use crate::header::BoxIter;
 use crate::reader::Reader;
 use crate::{Error, FourCC};
@@ -58,12 +58,16 @@ pub struct Track {
     pub timescale: u32,
     /// Coding of the samples: the sample entry type, e.g. `hvc1` or `av01`.
     pub coding: FourCC,
-    /// HEVC configuration of the samples, for `hvc1`/`hev1` sample entries.
+    /// HEVC configuration of the samples, for `hvc1`/`hev1` sample entries. Its parameter sets end
+    /// with those of the other layers (`lhvC`).
     pub hevc_config: Option<HevcConfig>,
     /// AV1 configuration of the samples, for `av01` sample entries.
     pub av1_config: Option<Av1Config>,
     /// Auxiliary track type (`auxi`), e.g. `urn:mpeg:hevc:2015:auxid:1` (alpha).
     pub auxiliary_type: Option<String>,
+    /// For a stereo video (`stri` in `vexu`): whether the first view is for the right eye, rather
+    /// than for the left one. `None` if the track does not tell that it has both.
+    pub eyes_reversed: Option<bool>,
     /// The samples, in decoding order.
     pub samples: Vec<Sample>,
     /// Track references (`tref`): type and referenced track IDs, e.g. `thmb`.
@@ -378,6 +382,7 @@ fn parse_track(
     let mut hevc_config = None;
     let mut av1_config = None;
     let mut auxiliary_type = None;
+    let mut eyes_reversed = None;
     if let Some(entry) = BoxIter::new(entries).next() {
         let entry = entry?;
         coding = entry.header.box_type;
@@ -392,7 +397,13 @@ fn parse_track(
                     av1_config = Some(Av1Config::parse(av1c)?);
                 }
             } else if let Some(hvcc) = child(children, b"hvcC")? {
-                hevc_config = Some(HevcConfig::parse(hvcc)?);
+                let mut config = HevcConfig::parse(hvcc)?;
+                // The base layer decodes without them.
+                if let Some(Ok(sets)) = child(children, b"lhvC")?.map(layer_nal_units) {
+                    config.nal_units.extend(sets);
+                }
+                hevc_config = Some(config);
+                eyes_reversed = stereo_eyes(children).ok().flatten();
             }
             if let Some(auxi) = child(children, b"auxi")? {
                 let (_, mut r) = full_box(auxi)?;
@@ -535,12 +546,27 @@ fn parse_track(
         hevc_config,
         av1_config,
         auxiliary_type,
+        eyes_reversed,
         samples,
         references,
         edits,
         repeat_edits,
         presented_duration,
     })
+}
+
+/// [`Track::eyes_reversed`], from the boxes of a sample entry.
+fn stereo_eyes(children: &[u8]) -> Result<Option<bool>, Error> {
+    let mut content = children;
+    for kind in [b"vexu", b"eyes", b"stri"] {
+        match child(content, kind)? {
+            Some(inner) => content = inner,
+            None => return Ok(None),
+        }
+    }
+    // has_left_eye_view, has_right_eye_view, has_additional_views and eye_views_reversed.
+    let flags = full_box(content)?.1.u8()?;
+    Ok((flags & 3 == 3).then_some(flags & 8 != 0))
 }
 
 /// The edit list of an `edts` box, with segment durations converted from the movie's
@@ -600,6 +626,7 @@ mod tests {
             hevc_config: None,
             av1_config: None,
             auxiliary_type: None,
+            eyes_reversed: None,
             samples: offsets
                 .iter()
                 .map(|&composition_offset| Sample {
