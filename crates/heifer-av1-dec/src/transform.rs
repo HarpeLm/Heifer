@@ -1286,7 +1286,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
 #[inline(always)]
 fn add_residual<const N: usize, S: Sample>(px: &mut [S; N], v: &[i16; N], max: i16) {
     let sum: [i16; N] = std::array::from_fn(|k| {
-        // Only values that give the largest or the smallest sample saturate.
+        // What saturates is past the largest sample of 8 bits, and past [`narrow_sum`] for others.
         px[k].to_i16().saturating_add(v[k].saturating_add(8) >> 4)
     });
     for (px, sum) in px.iter_mut().zip(sum) {
