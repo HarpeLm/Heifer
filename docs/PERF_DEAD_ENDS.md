@@ -315,6 +315,13 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | `add_products` avec moins de masques, `store_columns` par trois `zip` ou par `black_box` (x86-64) | code plus long | LLVM perd `pmaddwd` ou les paires | |
 | Sortir de `Parser` le prédicteur de palette et les drapeaux de SCC (2026-12-30) | 0 instruction gagnée sur x86-64 : `residual_coding` en fait toujours 1 % de plus qu'avant SCC | son code n'a pas changé : le compilateur range autrement ses registres | le compilateur change |
 
+### Vidéos (images P et B)
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Blocs sans filtre ni poids copiés directement depuis la référence | 1,00 sur 3 vidéos (0,99 à 1,006) | ils passaient déjà par deux boucles vectorisées très courtes | des vidéos presque immobiles |
+| Moyenne des prédictions par paquets de 8 (`as_chunks`) au lieu d'une boucle sur la ligne | 1,005, 1,03 et 1,018 sur 3 vidéos | non cherchée | |
+
 ## HEIC, encodeur
 
 | Essai | Effet | Pourquoi | À refaire si |
