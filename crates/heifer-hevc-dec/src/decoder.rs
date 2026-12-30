@@ -12,6 +12,7 @@ use crate::recon::{Reconstructor, ReconstructorBuffers};
 use crate::refs::{RefPic, slice_lists};
 use crate::scan::tiles_fit;
 use crate::sei::{PictureHash, parse_picture_hash};
+use crate::sequence::SequenceDecoder;
 use crate::slice::{SliceHeader, SliceType};
 use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
 use crate::wavefront;
@@ -284,7 +285,7 @@ pub fn decode_picture_into<'w>(
 
 /// Like [`decode_picture_into`], decoding 8-bit pictures directly into `u8` planes and returning
 /// a borrowed [`DecodedFrameView`] with its conformance [`CropWindow`] instead of copying out
-/// cropped planes.
+/// cropped planes. Those whose colour planes are coded apart, which are rare, come in `u16`.
 pub fn decode_picture_view_into<'w>(
     stream: &[u8],
     options: DecodeOptions,
@@ -473,6 +474,10 @@ fn decode_units_with_workspace<'n>(
                 ));
             }
         }
+        if sps.separate_colour_plane_flag {
+            let units = nals.iter().map(|(escaped, _)| *escaped);
+            return decode_colour_planes(base_sets, units, options, ws);
+        }
         let (pic, recon_state) = state.get_or_insert_with(|| {
             let mut pic = Picture::from_unset(sps, pps, std::mem::take(&mut ws.pic));
             pic.cancel = ws.cancel.clone();
@@ -590,6 +595,30 @@ fn decode_units_with_workspace<'n>(
             })
         }
     }
+}
+
+/// Decodes a picture whose colour planes are coded apart: the first of a sequence.
+fn decode_colour_planes<'n>(
+    base_sets: Option<&ParameterSets>,
+    units: impl Iterator<Item = &'n [u8]>,
+    options: DecodeOptions,
+    ws: &mut DecodeWorkspace,
+) -> Result<DecodeMeta, Error> {
+    let mut slices = 0;
+    let picture = units.take_while(|nal| {
+        let slice = NalHeader::parse(nal).is_ok_and(|h| h.unit_type.is_slice());
+        slices += usize::from(slice);
+        !(slice && slices > 1 && nal.get(2).is_some_and(|b| b & 0x80 != 0))
+    });
+    let mut decoder = SequenceDecoder::new(options);
+    decoder.cancel = ws.cancel.clone();
+    ws.recon.frame = decoder.decode_units(base_sets, picture)?;
+    Ok(DecodeMeta {
+        is_u8: false,
+        crop: ws.recon.frame.full_window(),
+        has_crop: false,
+        check: decoder.last_hash_check(),
+    })
 }
 
 #[cfg(test)]
