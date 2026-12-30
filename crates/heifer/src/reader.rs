@@ -36,8 +36,8 @@ use crate::{
     metadata::item_metadata,
     preview::decode_preview_from_file_controlled,
     sequence::{
-        TrackConfig, TrackDecoder, alpha_track, check_track_size, decode_sample_frame, frame_image,
-        main_track, new_sequence_decoder,
+        TrackConfig, TrackDecoder, alpha_track, check_track_size, decode_sample_frame_or_skip,
+        frame_image, main_track, new_sequence_decoder, skipped, start_of,
     },
 };
 
@@ -637,7 +637,7 @@ impl<R: Read + Seek> SequenceReader<R> {
             let frames = png::Frames::new(bytes, options, control)?;
             return Ok(Self(Frames::Png(frames.ok_or_else(no_sequence)?)));
         }
-        let frames = open_track_reader(reader, 0, options, control.cloned())?;
+        let frames = open_track_reader(reader, options, control.cloned())?;
         Ok(Self(Frames::Track(Box::new(frames))))
     }
 
@@ -688,7 +688,8 @@ struct TrackReader<R> {
     order: Vec<usize>,
     rank: Vec<usize>,
     shown: usize,
-    pending: Vec<(usize, Image)>,
+    /// Decoded frames waiting for their turn, `None` for one skipped.
+    pending: Vec<(usize, Option<Image>)>,
     pending_pixels: u64,
     max_pixels: u64,
     threads: usize,
@@ -696,6 +697,8 @@ struct TrackReader<R> {
 }
 
 impl<R: Read + Seek> TrackReader<R> {
+    /// Decodes the next sample; converts it to an image when `convert`. There is none for a
+    /// picture to skip, whose references come before the start of decoding.
     fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, ReadError> {
         if let Some(c) = &self.control {
             c.check()?;
@@ -707,47 +710,32 @@ impl<R: Read + Seek> TrackReader<R> {
             return Err(Error::Invalid("edit list decodes frames again too often").into());
         }
         let data = read_sample_from_reader(&mut self.reader, self.end, &self.track, index)?;
-        let frame = decode_sample_frame(
-            &self.config,
-            &mut self.decoder,
-            &data,
-            index,
-            self.max_pixels,
-        )?;
-        let alpha_frame = match &mut self.alpha {
-            Some((alpha_track, alpha_cfg, alpha_dec)) => {
-                let alpha_data =
-                    read_sample_from_reader(&mut self.reader, self.end, alpha_track, index)?;
-                Some(decode_sample_frame(
-                    alpha_cfg,
-                    alpha_dec,
-                    &alpha_data,
-                    index,
-                    self.max_pixels,
-                )?)
+        let mut pictures =
+            decode_sample_frame_or_skip(&self.config, &mut self.decoder, &data, index, false)?;
+        if let Some((alpha_track, alpha_cfg, alpha_dec)) = &mut self.alpha {
+            let alpha_data =
+                read_sample_from_reader(&mut self.reader, self.end, alpha_track, index)?;
+            let alpha =
+                decode_sample_frame_or_skip(alpha_cfg, alpha_dec, &alpha_data, index, false)?;
+            if let Some(pictures) = &mut pictures {
+                pictures.alpha = Some(alpha.ok_or_else(skipped)?.main);
             }
-            None => None,
-        };
-        if convert {
-            Ok(Some(frame_image(
-                &frame,
-                alpha_frame.as_ref(),
-                &self.track,
-                self.threads,
-            )?))
+        }
+        if let Some(pictures) = pictures.filter(|_| convert) {
+            Ok(Some(frame_image(&pictures, &self.track, self.threads)?))
         } else {
             Ok(None)
         }
     }
 
+    /// Restarts decoding at the keyframe from which `sample` can be decoded, then decodes up to
+    /// it, so that `sample` is decoded next.
     fn rewind(&mut self, sample: usize) -> Result<(), ReadError> {
-        let is_sync = |track: &Track, i: usize| track.samples[i].sync;
-        let start = (0..=sample)
-            .rev()
-            .find(|&i| {
-                is_sync(&self.track, i) && self.alpha.as_ref().is_none_or(|(t, _, _)| is_sync(t, i))
-            })
-            .ok_or(Error::Invalid("no keyframe before the frame"))?;
+        let data = read_sample_from_reader(&mut self.reader, self.end, &self.track, sample)?;
+        let start = start_of(&self.track, &data, sample, |i| {
+            let alpha = self.alpha.as_ref();
+            self.track.samples[i].sync && alpha.is_none_or(|(t, _, _)| t.samples[i].sync)
+        })?;
         self.decoder = new_sequence_decoder(
             &self.config,
             self.max_pixels,
@@ -770,6 +758,60 @@ impl<R: Read + Seek> TrackReader<R> {
         }
         Ok(())
     }
+
+    /// The next frame in display order, `None` inside when it had to be skipped.
+    fn next_shown(&mut self) -> Option<Result<Option<Image>, ReadError>> {
+        let wanted = *self.order.get(self.shown)?;
+        let image = self.decode_until(wanted);
+        self.shown += 1;
+        match &image {
+            Ok(_) => {
+                if let Some(c) = &self.control {
+                    c.report(self.shown, self.order.len());
+                }
+            }
+            // Stop after an error.
+            Err(_) => self.shown = self.order.len(),
+        }
+        Some(image)
+    }
+
+    /// Decodes in decoding order until the sample `wanted` is ready.
+    fn decode_until(&mut self, wanted: usize) -> Result<Option<Image>, ReadError> {
+        let ready = self.pending.iter().any(|(i, _)| *i == wanted);
+        if !ready && wanted < self.next {
+            // Shown again (edit list): decode it again, from its keyframe.
+            self.rewind(wanted)?;
+        }
+        loop {
+            if let Some(pos) = self.pending.iter().position(|(i, _)| *i == wanted) {
+                let (_, image) = self.pending.swap_remove(pos);
+                self.pending_pixels -= image.as_ref().map_or(0, pixels);
+                return Ok(image);
+            }
+            let sample = self.next;
+            let Some(&rank) = self.rank.get(sample) else {
+                return Err(Error::Invalid("frame missing from the decoding order").into());
+            };
+            // Keep it only if it is shown later in this pass.
+            let keep = sample == wanted || (rank != usize::MAX && rank > self.rank[wanted]);
+            let image = self.decode_next(keep)?;
+            if !keep {
+                continue;
+            }
+            self.pending_pixels += image.as_ref().map_or(0, pixels);
+            self.pending.push((sample, image));
+            // As for a file in memory.
+            if self.pending_pixels > self.max_pixels.saturating_mul(4) || self.pending.len() > 4096
+            {
+                return Err(Error::Invalid("too many frames held to reorder for display").into());
+            }
+        }
+    }
+}
+
+fn pixels(image: &Image) -> u64 {
+    u64::from(image.width) * u64::from(image.height)
 }
 
 impl<R: Read + Seek> Iterator for TrackReader<R> {
@@ -777,55 +819,16 @@ impl<R: Read + Seek> Iterator for TrackReader<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let wanted = *self.order.get(self.shown)?;
-            if let Some(pos) = self.pending.iter().position(|(i, _)| *i == wanted) {
-                let (_, image) = self.pending.swap_remove(pos);
-                self.pending_pixels -= u64::from(image.width) * u64::from(image.height);
-                self.shown += 1;
-                if let Some(c) = &self.control {
-                    c.report(self.shown, self.order.len());
-                }
-                return Some(Ok(image));
+            // The first pictures of a sequence cut out of a longer one can lack their references.
+            if let Some(image) = self.next_shown()?.transpose() {
+                return Some(image);
             }
-            if self.next >= self.track.samples.len() || self.rank[wanted] < self.rank[self.next] {
-                if let Err(e) = self.rewind(wanted) {
-                    self.shown = self.order.len();
-                    return Some(Err(e));
-                }
-            }
-            let sample = self.next;
-            let image = match self.decode_next(self.rank[sample] != usize::MAX) {
-                Ok(Some(img)) => img,
-                Ok(None) => continue,
-                Err(e) => {
-                    self.shown = self.order.len();
-                    return Some(Err(e));
-                }
-            };
-            if sample == wanted {
-                self.shown += 1;
-                if let Some(c) = &self.control {
-                    c.report(self.shown, self.order.len());
-                }
-                return Some(Ok(image));
-            }
-            let pixels = u64::from(image.width) * u64::from(image.height);
-            if self.pending_pixels + pixels > self.max_pixels {
-                self.shown = self.order.len();
-                return Some(Err(Error::LimitExceeded(
-                    "reorder buffer exceeds size limit",
-                )
-                .into()));
-            }
-            self.pending_pixels += pixels;
-            self.pending.push((sample, image));
         }
     }
 }
 
 fn open_track_reader<R: Read + Seek>(
     mut reader: R,
-    start_sample: usize,
     options: &Options,
     control: Option<DecodeControl>,
 ) -> Result<TrackReader<R>, ReadError> {
@@ -851,21 +854,8 @@ fn open_track_reader<R: Read + Seek>(
         Some(alpha_track) => {
             check_track_size(&alpha_track, max_pixels)?;
             let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
-            let mut alpha_dec =
+            let alpha_dec =
                 new_sequence_decoder(&alpha_cfg, max_pixels, threads, control.as_ref())?;
-            if start_sample > 0 && !alpha_track.samples[start_sample].sync {
-                let alpha_start = alpha_track.samples[..=start_sample]
-                    .iter()
-                    .rposition(|s| s.sync)
-                    .ok_or(Error::Invalid("no keyframe before the alpha frame"))?;
-                for i in alpha_start..start_sample {
-                    if let Some(c) = &control {
-                        c.check()?;
-                    }
-                    let data = read_sample_from_reader(&mut reader, end, &alpha_track, i)?;
-                    decode_sample_frame(&alpha_cfg, &mut alpha_dec, &data, i, max_pixels)?;
-                }
-            }
             Some((alpha_track, alpha_cfg, alpha_dec))
         }
         None => None,
@@ -877,7 +867,7 @@ fn open_track_reader<R: Read + Seek>(
         config,
         decoder,
         alpha,
-        next: start_sample,
+        next: 0,
         decoded: 0,
         order,
         rank,
@@ -961,19 +951,15 @@ fn decode_sequence_reader_frame_inner<R: Read + Seek>(
         let frame = png::decode_frame(&bytes, index, options, control.as_ref())?;
         return Ok(frame.ok_or_else(no_sequence)?);
     }
-    let mut seq = open_track_reader(reader, 0, options, control)?;
+    let mut seq = open_track_reader(reader, options, control)?;
     let target = *seq
         .order
         .get(index)
         .ok_or(Error::Invalid("frame index out of range"))?;
-    let start = seq.track.samples[..=target]
-        .iter()
-        .rposition(|s| s.sync)
-        .ok_or(Error::Invalid("no keyframe before the frame"))?;
-    seq.next = start;
+    seq.rewind(target)?;
     seq.shown = index;
-    seq.next()
-        .unwrap_or_else(|| Err(Error::Invalid("frame missing from sequence").into()))
+    let frame = seq.next_shown().transpose()?.flatten();
+    Ok(frame.ok_or_else(skipped)?)
 }
 
 /// Like [`read_info_reader`], requiring a primary still image item and skipping `moov`.
