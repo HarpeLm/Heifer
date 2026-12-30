@@ -3,7 +3,7 @@
 Pure-Rust reader and writer for the ISOBMFF container used by HEIF/HEIC images (ISO/IEC 14496-12
 and ISO/IEC 23008-12): boxes, items, properties, references, grids and metadata. No C, no `unsafe`.
 
-Part of [Heifer](https://github.com/HarpeLm/Heifer). To decode images, use the
+Part of [Heifer](https://github.com/memsafe-codecs/Heifer). To decode images, use the
 [`heifer`](https://crates.io/crates/heifer) crate.
 
 ```rust
