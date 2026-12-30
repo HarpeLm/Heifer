@@ -10,7 +10,7 @@
 use crate::control::ControlExt as _;
 use heifer_isobmff::{HeifFile, ItemId};
 
-use super::{HdrImage, Linearizer, Transfer};
+use super::{HdrImage, Linearizer, Transfer, between, bilinear, linear_rows};
 use crate::{
     DecodeControl, Error, Options, Region, Sample, decode_item_controlled, decode_item_with,
     decode_region_item,
@@ -103,9 +103,9 @@ fn decode_with<S: Sample>(
         map,
         gain.metadata,
         max_headroom,
-        primaries,
-        transfer,
+        (primaries, transfer),
         full_region,
+        options.threads(),
     )
     .map(Some)
 }
@@ -372,9 +372,9 @@ fn apply<S: Sample>(
     map: crate::Image,
     metadata: Metadata,
     max_headroom: f32,
-    primaries: u16,
-    transfer: Transfer,
+    (primaries, transfer): (u16, Transfer),
     region: Option<(u32, u32, u32, u32)>,
+    threads: usize,
 ) -> Result<HdrImage, Error> {
     if base.width == 0 || base.height == 0 || map.width == 0 || map.height == 0 {
         return Err(Error::Invalid("ISO 21496-1 image or gain map size is zero"));
@@ -398,38 +398,48 @@ fn apply<S: Sample>(
     let map_max = f32::from(map.max_value());
     let linearizer = Linearizer::new(transfer, base.max_value());
     let (x0, y0, full_w, full_h) = region.unwrap_or((0, 0, base.width, base.height));
-    let mut data = Vec::with_capacity(base.width as usize * base.height as usize * 3);
-    for (index, pixel) in base.data.chunks_exact(4).enumerate() {
-        let (x, y) = (index as u32 % base.width, index as u32 / base.width);
-        let source = linearizer.apply([pixel[0], pixel[1], pixel[2]].map(S::to_u16));
-        let mut working = if metadata.use_base_color_space {
-            source
-        } else {
-            convert_primaries(source, primaries, true)?
-        };
-        if gain_weight != 0.0 {
-            for (channel, output) in working.iter_mut().enumerate() {
-                let map_channel = if metadata.multichannel { channel } else { 0 };
-                let map_sample =
-                    sample_map(&map, x0 + x, y0 + y, full_w, full_h, map_channel) / map_max;
-                let log_gain = metadata.min[channel]
-                    + (metadata.max[channel] - metadata.min[channel])
-                        * map_sample.powf(1.0 / metadata.gamma[channel]);
-                *output = (*output + metadata.base_offset[channel])
-                    * 2.0_f32.powf(log_gain * gain_weight)
-                    - metadata.alternate_offset[channel];
+    let columns: Vec<_> = (0..base.width)
+        .map(|x| between(x0 + x, full_w, map.width))
+        .collect();
+    let data = linear_rows((base.width, base.height), threads, |y, out| {
+        let start = y as usize * base.width as usize * 4;
+        let pixels = &base.data[start..start + base.width as usize * 4];
+        let row = between(y0 + y, full_h, map.height);
+        let out = out.chunks_exact_mut(3).zip(&columns);
+        for (pixel, (out, &column)) in pixels.chunks_exact(4).zip(out) {
+            let source = linearizer.apply([pixel[0], pixel[1], pixel[2]].map(S::to_u16));
+            let mut working = if metadata.use_base_color_space {
+                source
+            } else {
+                convert_primaries(source, primaries, true)?
+            };
+            if gain_weight != 0.0 {
+                for (channel, output) in working.iter_mut().enumerate() {
+                    let map_channel = if metadata.multichannel { channel } else { 0 };
+                    let at = |x: u32, y: u32| {
+                        f32::from(map.data[(y * map.width + x) as usize * 4 + map_channel])
+                    };
+                    let map_sample = bilinear(at, column, row) / map_max;
+                    let log_gain = metadata.min[channel]
+                        + (metadata.max[channel] - metadata.min[channel])
+                            * map_sample.powf(1.0 / metadata.gamma[channel]);
+                    *output = (*output + metadata.base_offset[channel])
+                        * 2.0_f32.powf(log_gain * gain_weight)
+                        - metadata.alternate_offset[channel];
+                }
             }
+            if !metadata.use_base_color_space {
+                working = convert_primaries(working, primaries, false)?;
+            }
+            if !working.iter().all(|value| value.is_finite()) {
+                return Err(Error::Invalid(
+                    "ISO 21496-1 gain-map output is out of range",
+                ));
+            }
+            out.copy_from_slice(&working);
         }
-        if !metadata.use_base_color_space {
-            working = convert_primaries(working, primaries, false)?;
-        }
-        if !working.iter().all(|value| value.is_finite()) {
-            return Err(Error::Invalid(
-                "ISO 21496-1 gain-map output is out of range",
-            ));
-        }
-        data.extend_from_slice(&working);
-    }
+        Ok(())
+    })?;
     Ok(HdrImage {
         width: base.width,
         height: base.height,
@@ -437,29 +447,6 @@ fn apply<S: Sample>(
         gain_map_failed: false,
         data,
     })
-}
-
-/// A gain map channel at image position (`x`, `y`), with bilinear interpolation.
-fn sample_map(
-    image: &crate::Image,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    channel: usize,
-) -> f32 {
-    let coord = |p: u32, out: u32, size: u32| {
-        let position =
-            ((p as f32 + 0.5) * size as f32 / out as f32 - 0.5).clamp(0.0, (size - 1) as f32);
-        let first = position as u32;
-        (first, (first + 1).min(size - 1), position - first as f32)
-    };
-    let (x0, x1, fx) = coord(x, width, image.width);
-    let (y0, y1, fy) = coord(y, height, image.height);
-    let at = |x: u32, y: u32| image.data[(y * image.width + x) as usize * 4 + channel] as f32;
-    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-    let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
-    top * (1.0 - fy) + bottom * fy
 }
 
 /// Converts linear RGB between the image primaries (nclx code) and sRGB/BT.709 primaries, the
@@ -665,15 +652,15 @@ mod tests {
             map.clone(),
             metadata,
             4.0,
-            1,
-            Transfer::Sdr,
+            (1, Transfer::Sdr),
             None,
+            2,
         )
         .unwrap();
         assert!((hdr.data[0] - srgb_to_linear(128.0 / 255.0) * 4.0).abs() < 1e-5);
         assert_eq!(hdr.headroom, 4.0);
 
-        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr, None).unwrap();
+        let sdr = apply(base, map, metadata, 1.0, (1, Transfer::Sdr), None, 2).unwrap();
         assert!((sdr.data[0] - srgb_to_linear(128.0 / 255.0)).abs() < 1e-6);
         assert_eq!(sdr.headroom, 1.0);
     }
@@ -688,7 +675,7 @@ mod tests {
         metadata.min = [2.0; 3];
         metadata.max = [2.0; 3];
 
-        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr, None).unwrap();
+        let sdr = apply(base, map, metadata, 1.0, (1, Transfer::Sdr), None, 2).unwrap();
         assert!((sdr.data[0] - srgb_to_linear(128.0 / 255.0) / 4.0).abs() < 1e-6);
         assert_eq!(sdr.headroom, 1.0);
     }
@@ -702,7 +689,7 @@ mod tests {
         metadata.alternate_headroom = 1.0;
         metadata.max = [0.0, 1.0, 2.0];
 
-        let hdr = apply(base, map, metadata, 2.0, 1, Transfer::Sdr, None).unwrap();
+        let hdr = apply(base, map, metadata, 2.0, (1, Transfer::Sdr), None, 2).unwrap();
         assert!((hdr.data[0] - 1.0).abs() < 1e-6);
         assert!((hdr.data[1] - 2.0_f32.powf(128.0 / 255.0)).abs() < 1e-5);
         assert!((hdr.data[2] - 4.0).abs() < 1e-5);
