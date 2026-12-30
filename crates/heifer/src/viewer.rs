@@ -174,7 +174,7 @@ impl Viewer {
         if missing.is_empty() {
             let part = self.cache.parts.values().next();
             let has_alpha = part.map_or(self.info.has_alpha, |(_, image)| alpha_of(image));
-            return Ok(canvas.finish(has_alpha, threads));
+            return Ok(canvas.finish(has_alpha));
         }
 
         let file = format::heif(&self.bytes)?;
@@ -232,7 +232,7 @@ impl Viewer {
             .2?;
         control.check()?;
         damage.report(total)?;
-        Ok(canvas.finish(has_alpha.into_inner(), threads))
+        Ok(canvas.finish(has_alpha.into_inner()))
     }
 }
 
