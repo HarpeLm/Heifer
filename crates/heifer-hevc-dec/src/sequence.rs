@@ -7,13 +7,14 @@
 //! supported, with short- and long-term reference pictures. Multi-view (MV-HEVC) access units
 //! are decoded with [`SequenceDecoder::decode_layers`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
-use crate::params::{HrdParameters, ParameterSets, TimingInfo, VpsExtension};
+use crate::params::{HrdParameters, ParameterSets, Sps, TimingInfo, VpsExtension};
 use crate::recon::{Frame, Reconstructor};
 use crate::refs::{PocState, RefPic, slice_lists};
 use crate::scan::tiles_fit;
@@ -48,8 +49,38 @@ struct DecodedPicture {
     frame: Frame,
     /// Its motion, for temporal motion vector prediction.
     motion: MotionField,
+    /// Cb and Cr when the colour planes are coded apart: `frame` is then the luma alone.
+    other_planes: Vec<(Frame, MotionField)>,
     /// Marked as used for long-term reference.
     long_term: bool,
+}
+
+impl DecodedPicture {
+    /// What pictures predict from: the picture, or its `colour_plane_id` coded apart.
+    fn reference(&self, colour_plane_id: u8) -> Option<(&Frame, &MotionField)> {
+        match colour_plane_id {
+            0 => Some((&self.frame, &self.motion)),
+            c => self
+                .other_planes
+                .get(usize::from(c) - 1)
+                .map(|p| (&p.0, &p.1)),
+        }
+    }
+
+    /// The picture with all its colours.
+    fn whole(&self) -> Cow<'_, Frame> {
+        let [(cb, _), (cr, _)] = &self.other_planes[..] else {
+            return Cow::Borrowed(&self.frame);
+        };
+        let mut whole = self.frame.clone();
+        whole.chroma_format = 3;
+        for (c, plane) in [(1, cb), (2, cr)] {
+            whole.widths[c] = plane.widths[0];
+            whole.heights[c] = plane.heights[0];
+            whole.planes[c].clone_from(&plane.planes[0]);
+        }
+        Cow::Owned(whole)
+    }
 }
 
 /// Per-layer DPB and POC state for non-base layers (`nuh_layer_id > 0`).
@@ -91,7 +122,7 @@ pub struct SequenceDecoder {
     pending_layers: Vec<(i32, u32, Vec<LayerFrame>)>,
     /// Facts about the last decoded picture, for output in display order.
     last: LastPicture,
-    cancel: Cancel,
+    pub(crate) cancel: Cancel,
 }
 
 /// The last decoded picture: its POC, whether it started a new coded video sequence, whether
@@ -179,7 +210,7 @@ impl SequenceDecoder {
         }
     }
 
-    fn base_sps(&self) -> Option<&crate::params::Sps> {
+    fn base_sps(&self) -> Option<&Sps> {
         if let Some(id) = self.active_base_sps
             && let Some(sps) = self.sets.sps[usize::from(id)].as_ref()
         {
@@ -405,7 +436,16 @@ impl SequenceDecoder {
             sps.log2_max_pic_order_cnt_lsb,
         )?;
 
-        let (frame, motion) = self.decode_slices(units, nals, poc, 0, &self.dpb, &[])?;
+        let picture = self.decode_slices(
+            units,
+            nals,
+            sps.separate_colour_plane_flag,
+            poc,
+            0,
+            &self.dpb,
+            &[],
+        )?;
+        let frame = picture.whole();
         self.last_hash_check = verify_layer_hash(
             nals,
             0,
@@ -415,7 +455,7 @@ impl SequenceDecoder {
             self.options.skip_loop_filters,
         )?;
         let cropped = if sps.conf_win_offsets == [0; 4] {
-            frame.clone()
+            frame.into_owned()
         } else {
             frame.cropped(sps)
         };
@@ -432,12 +472,7 @@ impl SequenceDecoder {
                 (sps.max_num_reorder_pics).saturating_add(sps.max_latency_increase_plus1 - 1)
             }),
         };
-        self.dpb.push(DecodedPicture {
-            poc,
-            frame,
-            motion,
-            long_term: false,
-        });
+        self.dpb.push(picture);
         if nals
             .iter()
             .any(|n| n.header.unit_type == NalUnitType::Other(36))
@@ -536,6 +571,7 @@ impl SequenceDecoder {
                 .is_some_and(|v| v.frame_field_info_present_flag);
             let log2_max_poc_lsb = sps.log2_max_pic_order_cnt_lsb;
             let conf_win = sps.conf_win_offsets;
+            let planes_apart = sps.separate_colour_plane_flag;
             let chroma_fmt = sps.chroma_format_idc;
             let bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
             let coded_size = (
@@ -605,10 +641,10 @@ impl SequenceDecoder {
                 .map(|(_, in_il0, pic)| (in_il0, pic))
                 .collect();
 
-            let (frame, motion) = {
+            let stored = {
                 if layer_id == 0 {
                     update_dpb(&mut self.dpb, new_sequence, &header, poc, log2_max_poc_lsb)?;
-                    self.decode_slices(&units, &nals, poc, 0, &self.dpb, &il_slice)?
+                    self.decode_slices(&units, &nals, planes_apart, poc, 0, &self.dpb, &il_slice)?
                 } else {
                     let pos = self.ensure_extra_layer(layer_id);
                     update_dpb(
@@ -621,6 +657,7 @@ impl SequenceDecoder {
                     self.decode_slices(
                         &units,
                         &nals,
+                        planes_apart,
                         poc,
                         layer_id,
                         &self.extra_layers[pos].1.dpb,
@@ -628,6 +665,7 @@ impl SequenceDecoder {
                     )?
                 }
             };
+            let frame = stored.whole();
             let verified = verify_layer_hash(
                 &nals,
                 layer_id,
@@ -640,13 +678,13 @@ impl SequenceDecoder {
                 self.last_hash_check = verified;
             }
 
-            let (_, sps_ro) = self
+            let (_, sps) = self
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let cropped = if conf_win == [0; 4] {
-                frame.clone()
+                frame.into_owned()
             } else {
-                frame.cropped(sps_ro)
+                frame.cropped(sps)
             };
             if layer_id == 0 || last_from.is_none() {
                 last_from = Some(LastPicture {
@@ -656,21 +694,14 @@ impl SequenceDecoder {
                         && new_sequence
                         && (nal_type == 21 || header.no_output_of_prior_pics_flag),
                     output,
-                    max_num_reorder: sps_ro.max_num_reorder_pics as usize,
-                    max_dec_pic_buffering: sps_ro.max_dec_pic_buffering as usize,
-                    max_latency: (sps_ro.max_latency_increase_plus1 != 0).then(|| {
-                        sps_ro
-                            .max_num_reorder_pics
-                            .saturating_add(sps_ro.max_latency_increase_plus1 - 1)
+                    max_num_reorder: sps.max_num_reorder_pics as usize,
+                    max_dec_pic_buffering: sps.max_dec_pic_buffering as usize,
+                    max_latency: (sps.max_latency_increase_plus1 != 0).then(|| {
+                        sps.max_num_reorder_pics
+                            .saturating_add(sps.max_latency_increase_plus1 - 1)
                     }),
                 });
             }
-            let stored = DecodedPicture {
-                poc,
-                frame,
-                motion,
-                long_term: false,
-            };
             au_decoded.push((layer_id, stored.clone()));
             if layer_id == 0 {
                 self.dpb.push(stored);
@@ -917,12 +948,43 @@ impl SequenceDecoder {
     }
 
     /// Decodes the slices of `layer_id` in the current picture, whose POC is `poc`.
+    #[allow(clippy::too_many_arguments)] // what tells a picture of a layer from the others
     fn decode_slices(
+        &self,
+        units: &[&[u8]],
+        nals: &[NalUnit<'_>],
+        planes_apart: bool,
+        poc: i32,
+        layer_id: u8,
+        dpb: &[DecodedPicture],
+        il_refs: &[(bool, &DecodedPicture)],
+    ) -> Result<DecodedPicture, Error> {
+        let plane = |id| self.decode_plane(units, nals, poc, layer_id, id, dpb, il_refs);
+        let (frame, motion) = plane(0)?;
+        Ok(DecodedPicture {
+            poc,
+            frame,
+            motion,
+            // Each colour plane coded apart is a monochrome picture (§8.1.1).
+            other_planes: if planes_apart {
+                vec![plane(1)?, plane(2)?]
+            } else {
+                Vec::new()
+            },
+            long_term: false,
+        })
+    }
+
+    /// Decodes the slices of [`decode_slices`](Self::decode_slices) of one `colour_plane_id`, 0 if
+    /// the colour planes are not coded apart.
+    #[allow(clippy::too_many_arguments)] // those of `decode_slices` and the plane
+    fn decode_plane(
         &self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
         poc: i32,
         layer_id: u8,
+        colour_plane_id: u8,
         dpb: &[DecodedPicture],
         il_refs: &[(bool, &DecodedPicture)],
     ) -> Result<(Frame, MotionField), Error> {
@@ -935,8 +997,14 @@ impl SequenceDecoder {
                 long_term: p.long_term,
             })
             .collect();
-        let all_pics: Vec<&DecodedPicture> =
-            dpb.iter().chain(il_refs.iter().map(|(_, p)| *p)).collect();
+        let all_pics: Vec<(&Frame, &MotionField)> = dpb
+            .iter()
+            .chain(il_refs.iter().map(|(_, p)| *p))
+            .map(|p| p.reference(colour_plane_id))
+            .collect::<Option<_>>()
+            .ok_or(Error::Invalid(
+                "reference picture without separate colour planes",
+            ))?;
         let mut il0: Vec<RefPic> = Vec::new();
         let mut il1: Vec<RefPic> = Vec::new();
         for (i, &(in_il0, _)) in il_refs.iter().enumerate() {
@@ -959,10 +1027,16 @@ impl SequenceDecoder {
                 continue;
             }
             let first_in_pic = nal.rbsp.first().is_some_and(|b| b & 0x80 != 0);
-            if first_in_pic && state.is_some() {
+            if first_in_pic && previous.is_some() {
                 return Err(Error::Invalid("access unit holds more than one picture"));
             }
             let header = SliceHeader::parse(&nal.rbsp, &nal.header, &self.sets, previous.as_ref())?;
+            if header.colour_plane_id != colour_plane_id {
+                if !header.dependent_slice_segment_flag {
+                    previous = Some(header);
+                }
+                continue;
+            }
             let (pps, sps) = self
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
@@ -1012,7 +1086,7 @@ impl SequenceDecoder {
                             // The deblocking filter tells reference pictures apart by POC, which
                             // all layers of an access unit share. Inter-layer ones are long-term,
                             // whose POC is not used for anything else.
-                            let picture = all_pics.get(r.slot).map(|p| &p.frame);
+                            let picture = all_pics.get(r.slot).map(|p| p.0);
                             let id = match r.slot.checked_sub(dpb.len()) {
                                 Some(layer) if picture.is_some() => i32::MIN + layer as i32,
                                 _ => r.poc,
@@ -1032,10 +1106,10 @@ impl SequenceDecoder {
                 let r = lists[from]
                     .get(usize::from(header.collocated_ref_idx))
                     .ok_or(Error::Invalid("collocated_ref_idx out of range"))?;
-                let picture = all_pics
+                let (_, motion) = all_pics
                     .get(r.slot)
                     .ok_or(Error::Invalid("the collocated picture is the current one"))?;
-                col = Some(&picture.motion);
+                col = Some(*motion);
             }
             let refs = SliceRefs {
                 poc,
