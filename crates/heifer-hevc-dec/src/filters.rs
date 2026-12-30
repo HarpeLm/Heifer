@@ -55,6 +55,9 @@ pub struct FilterInfo {
     /// Samples that must not be modified by filters (PCM with loop filter disabled, or
     /// transquant bypass).
     pub no_filter: Vec<bool>,
+    /// The unit belongs to a coding unit in palette mode, whose samples the deblocking filter
+    /// leaves alone, unlike SAO. Empty without any.
+    pub(crate) palette: Vec<bool>,
     /// Index into `slices` of the slice covering each unit (in decoding order).
     pub slice: Vec<u16>,
     /// Parameters of each slice, in decoding order.
@@ -69,6 +72,7 @@ impl FilterInfo {
         self.w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
         self.h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
         self.motion.clear();
+        self.palette.clear();
         self.slices.clear();
     }
 
@@ -83,6 +87,12 @@ impl FilterInfo {
         reset_grid(&mut self.no_filter, n);
         reset_grid(&mut self.slice, n);
         reset_grid(&mut self.sao, ctbs);
+    }
+
+    /// Whether the deblocking filter keeps the samples of a unit.
+    #[inline]
+    fn is_kept(&self, unit: usize) -> bool {
+        self.no_filter.get(unit) == Some(&true) || self.palette.get(unit) == Some(&true)
     }
 
     fn at(&self, x: u32, y: u32) -> usize {
@@ -404,7 +414,7 @@ impl<T: PlaneSample> FilteredRows<T> {
                         widths[c],
                         ctx,
                         thresholds,
-                        has_no_filter,
+                        has_no_filter || !ctx.info.palette.is_empty(),
                         true,
                     );
                 }
@@ -453,7 +463,7 @@ pub(crate) fn deblock<T: PlaneSample>(
     if ctx.info.slices.len() == 1 && ctx.info.slices[0].deblocking_disabled {
         return;
     }
-    let has_no_filter = ctx.info.no_filter.iter().any(|&v| v);
+    let has_no_filter = ctx.info.no_filter.iter().any(|&v| v) || !ctx.info.palette.is_empty();
     // A picture can have a slice per block: those of the same offsets share their thresholds.
     let mut by_offsets = BTreeMap::new();
     for slice in &ctx.info.slices {
@@ -639,8 +649,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
         thresholds[slice].luma[usize::from(bs == 2)][mean_qp(info.qp_y[ip], info.qp_y[iq])]
     };
     // Whether samples before and after the edge at a unit keep their values.
-    let kept =
-        |iq: usize| [iq - back, iq].map(|i| info.no_filter.get(i).copied().unwrap_or_default());
+    let kept = |iq: usize| [iq - back, iq].map(|i| info.is_kept(i));
 
     // Two segments at a time along the edges of the 8×8 grid.
     let (y_start, first_place) = if VERTICAL {
@@ -1250,7 +1259,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
                 for (k, back) in [back, 0].into_iter().enumerate() {
                     for (j, limit) in tc[count][k].iter_mut().enumerate() {
                         let u = j * units / 4;
-                        if of(u) && info.no_filter[iq + u * next - back] {
+                        if of(u) && info.is_kept(iq + u * next - back) {
                             *limit = 0;
                         }
                     }
