@@ -3,10 +3,10 @@
 use crate::*;
 #[cfg(feature = "avif")]
 use av1::sequence_info;
+#[cfg(feature = "avif")]
+use color::frame_view_to_rgba_sized_with_transfer;
 use color::{
-    ColorParams, ColorScratch, effective_rgb_depth, frame_view_to_rgba_into_with_scratch,
-    frame_view_to_rgba_sized_with_transfer, frame_view_to_rgba_strided_with_scratch,
-    view_to_rgba_rows,
+    ColorParams, ColorScratch, effective_rgb_depth, view_to_rgba_bands, view_to_rgba_rows,
 };
 #[cfg(feature = "heic")]
 use heifer_hevc_dec::{nal::split_annex_b, params::ParameterSets};
@@ -15,8 +15,8 @@ use heifer_isobmff::hevc_nal_units;
 #[cfg(feature = "heic")]
 use heifer_isobmff::hevc_sample_nal_units;
 use hevc::{
-    CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, SequenceDecoder,
-    decode_units_view_into,
+    CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, SequenceDecoder, TakeRows,
+    decode_units_by_rows, decode_units_view_into,
 };
 #[cfg(feature = "heic")]
 use hevc::{
@@ -1026,7 +1026,7 @@ fn has_alpha_aux(
 /// [`MAX_DERIVED_VISITS`] items, decode more than three times `max_pixels` or read more than
 /// twice the file. `MAX_DEPTH` bounds only the depth: a `dimg` list may name one item 65535
 /// times, at every level. Returns the pixels decoded.
-fn check_derived_graph(
+pub(crate) fn check_derived_graph(
     file: &HeifFile<'_>,
     id: ItemId,
     max_pixels: u64,
@@ -1111,7 +1111,7 @@ fn alpha_planes(file: &HeifFile<'_>) -> HashMap<ItemId, ItemId> {
 
 /// What decoding an image takes, its inputs included.
 #[derive(Clone, Copy, Default)]
-struct Cost {
+pub(crate) struct Cost {
     /// Items visited.
     visits: u64,
     /// Pixels decoded.
@@ -1291,7 +1291,7 @@ pub(crate) fn item_has_alpha_inner(
     }
 }
 
-fn hvc1_info_cached(
+pub(crate) fn hvc1_info_cached(
     file: &HeifFile<'_>,
     id: ItemId,
     cache: Option<&HevcConfigCache>,
@@ -3095,90 +3095,31 @@ fn decode_hvc1<S: Sample>(
     within: InGrid<'_>,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
     let max_pixels = options.max_canvas_for::<S>();
-    let (info_w, info_h, info_bd, _) = hvc1_info_cached(file, id, within.hevc_cache)?;
-    check_size(info_w, info_h, max_pixels)?;
-    let hevc_options = |id| -> Result<_, Error> {
-        Ok(DecodeOptions::new()
-            .with_max_pixels(coded_pixels_cached(
-                file,
-                id,
-                max_pixels,
-                within.hevc_cache,
-                control,
-            )?)
-            .with_max_threads(options.threads()))
-    };
     let mut workspace = DecodeWorkspace::default();
-    if let Some(control) = control {
-        workspace.set_cancel(control.cancel_flag());
-    }
-    let predicted;
-    let (mut image, size) = {
-        let view = match file.referenced_items(id, b"pred") {
-            [] => decode_hevc_item_cached(
-                file,
-                id,
-                hevc_options(id)?,
-                &mut workspace,
-                within.hevc_cache,
-                control,
-            )?,
-            refs => {
-                predicted = decode_predicted(
-                    file,
-                    refs,
-                    id,
-                    hevc_options(id)?,
-                    control,
-                    within.hevc_cache,
-                )?;
-                let crop = CropWindow::full(predicted.widths, predicted.heights);
-                DecodedFrameView::U16(&predicted, crop)
-            }
-        };
-        if let Some(control) = control {
-            control.check()?;
-        }
-        // `ispe` is authoritative; HEVC may code a slightly larger picture.
-        let (width, height) = match file.image_size(id)? {
-            Some((w, h)) => (w.min(view.width()), h.min(view.height())),
-            None => (view.width(), view.height()),
-        };
-        let (params, transfer) =
-            color_params_view(file, id, &view, within.colour, within.hevc_cache)?;
-        let [luma, chroma, ..] = view.bit_depth();
-        let bit_depth = effective_rgb_depth(luma.max(chroma), params.matrix);
-        // Parameter sets in the data of the item, where they are not allowed, can contradict it.
-        if (width, height, bit_depth) != (info_w, info_h, info_bd) {
-            return Err(Error::Invalid(
-                "HEVC bitstream dimensions or bit depth do not match container header",
-            ));
-        }
-        let (end_x, end_y) = match within.visible {
-            Some((w, h)) => (w.min(width), h.min(height)),
-            None => aperture_end(file, id, width, height)?,
-        };
-        let image = frame_view_to_rgba_sized_with_transfer(
-            &view,
-            params,
-            transfer,
-            end_x,
-            end_y,
-            options.threads(),
-            control,
-            within.alpha,
-        );
-        if let Some(control) = control {
-            control.check()?;
-        }
-        (image, (width, height))
-    };
+    let (mut image, size) = decode_hvc1_rows(
+        file,
+        id,
+        options,
+        max_pixels,
+        &mut workspace,
+        control,
+        within,
+        |(width, height), bit_depth| {
+            Ok(Image::<S>::filled_samples(
+                width,
+                height,
+                S::depth(bit_depth),
+                [S::default(); 4],
+            ))
+        },
+        |image, part| part.convert_on(image, options.threads(), control, within.alpha),
+    )?;
 
     if let Some(alpha) = direct_alpha_item_cached(file, id, within.hevc_cache)? {
         let view = decode_hevc_item_cached(
             file,
             alpha,
-            hevc_options(alpha)?,
+            hvc1_options(file, alpha, options, max_pixels, control, within)?,
             &mut workspace,
             within.hevc_cache,
             control,
@@ -3190,6 +3131,110 @@ fn decode_hvc1<S: Sample>(
         }
     }
     Ok((image, size))
+}
+
+fn hvc1_options(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    options: &Options,
+    max_pixels: u64,
+    control: Option<&DecodeControl>,
+    within: InGrid<'_>,
+) -> Result<DecodeOptions, Error> {
+    let max_pixels = coded_pixels_cached(file, id, max_pixels, within.hevc_cache, control)?;
+    Ok(DecodeOptions::new()
+        .with_max_pixels(max_pixels)
+        .with_max_threads(options.threads()))
+}
+
+/// Decodes an `hvc1` item without its alpha plane, and gives its rows from the top down to `take`,
+/// with what `start` makes of the size up to its [`aperture_end`] and of its bit depth. Gives that
+/// back, and the whole size.
+#[allow(clippy::too_many_arguments)] // As many as an image and who takes it have.
+pub(crate) fn decode_hvc1_rows<T: Send + Sync>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    options: &Options,
+    max_pixels: u64,
+    workspace: &mut DecodeWorkspace,
+    control: Option<&DecodeControl>,
+    within: InGrid<'_>,
+    start: impl FnOnce((u32, u32), u8) -> Result<T, Error> + Send + Sync,
+    mut take: impl FnMut(&mut T, &TileRows<'_, '_>) + Send + Sync,
+) -> Result<(T, (u32, u32)), Error> {
+    let (info_w, info_h, info_bd, _) = hvc1_info_cached(file, id, within.hevc_cache)?;
+    check_size(info_w, info_h, max_pixels)?;
+    if let Some(control) = control {
+        workspace.set_cancel(control.cancel_flag());
+    }
+    // From the first rows, which come with the size of the picture.
+    let mut started: Option<Result<_, Error>> = None;
+    let mut start = Some(start);
+    let mut begin = |view: &DecodedFrameView<'_>| {
+        // `ispe` is authoritative; HEVC may code a slightly larger picture.
+        let (width, height) = match file.image_size(id)? {
+            Some((w, h)) => (w.min(view.width()), h.min(view.height())),
+            None => (view.width(), view.height()),
+        };
+        let (params, transfer) =
+            color_params_view(file, id, view, within.colour, within.hevc_cache)?;
+        let [luma, chroma, ..] = view.bit_depth();
+        let bit_depth = effective_rgb_depth(luma.max(chroma), params.matrix);
+        // Parameter sets in the data of the item, where they are not allowed, can contradict it.
+        if (width, height, bit_depth) != (info_w, info_h, info_bd) {
+            return Err(Error::Invalid(
+                "HEVC bitstream dimensions or bit depth do not match container header",
+            ));
+        }
+        let end = match within.visible {
+            Some((w, h)) => (w.min(width), h.min(height)),
+            None => aperture_end(file, id, width, height)?,
+        };
+        let start = start.take().expect("only the first rows begin");
+        Ok((start(end, bit_depth)?, params, transfer))
+    };
+    let mut taken = 0;
+    let mut rows = |view: &DecodedFrameView<'_>, count: u32| {
+        let Ok((to, params, transfer)) = started.get_or_insert_with(|| begin(view)) else {
+            return false;
+        };
+        let part = TileRows {
+            view,
+            params: *params,
+            transfer: *transfer,
+            rows: taken..taken + count as usize,
+        };
+        take(to, &part);
+        taken = part.rows.end;
+        true
+    };
+    let result = match file.referenced_items(id, b"pred") {
+        [] => decode_hevc_item_by_rows(
+            file,
+            id,
+            hvc1_options(file, id, options, max_pixels, control, within)?,
+            workspace,
+            within.hevc_cache,
+            control,
+            &mut rows,
+        ),
+        refs => {
+            let options = hvc1_options(file, id, options, max_pixels, control, within)?;
+            let frame = decode_predicted(file, refs, id, options, control, within.hevc_cache)?;
+            let crop = CropWindow::full(frame.widths, frame.heights);
+            rows(&DecodedFrameView::U16(&frame, crop), crop.heights[0]);
+            Ok(())
+        }
+    };
+    if let Some(control) = control {
+        control.check()?;
+    }
+    let to = match started {
+        Some(started) => started?.0,
+        None => return Err(result.err().unwrap_or(Error::Invalid("no picture"))),
+    };
+    result?;
+    Ok((to, (info_w, info_h)))
 }
 
 /// Decodes an `av01` item (AVIF), with its alpha plane if any, like [`decode_hvc1`].
@@ -3409,6 +3454,39 @@ fn decode_hevc_item_cached<'w>(
     #[cfg(not(feature = "heic"))]
     let _ = (cache, control);
     decode_hevc_item(file, id, options, workspace)
+}
+
+/// Like [`decode_hevc_item_cached`], giving the picture to `rows` from the top down, some of it
+/// before the rest is decoded: see [`decode_units_by_rows`].
+fn decode_hevc_item_by_rows(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    options: DecodeOptions,
+    workspace: &mut DecodeWorkspace,
+    cache: Option<&HevcConfigCache>,
+    control: Option<&DecodeControl>,
+    rows: &mut TakeRows<'_>,
+) -> Result<(), Error> {
+    #[cfg(feature = "heic")]
+    if let Some(cache) = cache {
+        match cache.get_with_config(file, id, control)? {
+            CacheLookup::Hit(config, cached) if cached.sets.is_some() => {
+                let data = file.item_data(id)?;
+                let units = hevc_sample_nal_units(config.nal_length_size, &data)?;
+                let sets = cached.sets.as_deref();
+                return Ok(decode_units_by_rows(sets, units, options, workspace, rows)?);
+            }
+            CacheLookup::Failed(err) => return Err(err.into()),
+            _ => {}
+        }
+    }
+    #[cfg(not(feature = "heic"))]
+    let _ = (cache, control);
+    let missing = heifer_isobmff::Error::MissingBox(FourCC(*b"hvcC"));
+    let config = file.hevc_config(id)?.ok_or(missing)?;
+    let data = file.item_data(id)?;
+    let units = hevc_nal_units(config, &data)?;
+    Ok(decode_units_by_rows(None, units, options, workspace, rows)?)
 }
 
 fn decode_hevc_item<'w>(
@@ -3719,15 +3797,13 @@ impl<S> Default for GridWorkspace<S> {
 
 /// Converts the `w × h` pixels at `(tx0, ty0)` of a tile and writes them with `xform` applied into
 /// `dst_rows`, the row segments of the final image that the tile owns. Chroma is interpolated
-/// inside the first `visible` columns and rows of the tile.
+/// inside the first `visible` columns and rows of the tile. Those of them that are in `part` are.
 ///
 /// Rows go through a small buffer, so that they are still in the first cache when they become
 /// columns.
 #[allow(clippy::too_many_arguments)]
 fn convert_tile_transformed<S: Sample>(
-    view: &DecodedFrameView<'_>,
-    params: ColorParams,
-    transfer: Option<u16>,
+    part: &TileRows<'_, '_>,
     (tx0, ty0): (usize, usize),
     (w, h): (usize, usize),
     visible: (usize, usize),
@@ -3743,21 +3819,12 @@ fn convert_tile_transformed<S: Sample>(
     let src_h = (ty0 + h + 2).min(visible.1);
     let stride = src_w * 4;
     buffer.resize(stride * BAND, S::default());
-    for y in (0..h).step_by(BAND) {
-        let rows = BAND.min(h - y);
+    let [start, end] = [part.rows.start, part.rows.end].map(|row| row.saturating_sub(ty0).min(h));
+    for y in (start..end).step_by(BAND) {
+        let rows = BAND.min(end - y);
         let band = &mut buffer[..stride * rows];
         let out = band.chunks_exact_mut(stride);
-        view_to_rgba_rows(
-            view,
-            params,
-            transfer,
-            out,
-            ty0 + y,
-            src_w,
-            src_h,
-            color,
-            alpha_plane,
-        );
+        part.convert(out, ty0 + y, (src_w, src_h), color, alpha_plane);
         // Where the band goes among the rows of the tile, or columns once swapped.
         let at = if xform.flip_y { h - y - rows } else { y };
         copy_transformed(band, stride, (tx0, w), dst_rows, at, xform);
@@ -3821,8 +3888,68 @@ fn copy_transformed<S: Sample>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_plain_tile<'w>(
+/// Rows of a plain tile that are ready to be converted.
+pub(crate) struct TileRows<'v, 'f> {
+    /// What the tile has from the first of these rows on.
+    view: &'v DecodedFrameView<'f>,
+    pub(crate) params: ColorParams,
+    pub(crate) transfer: Option<u16>,
+    /// Where they are in the tile.
+    pub(crate) rows: std::ops::Range<usize>,
+}
+
+impl TileRows<'_, '_> {
+    /// Converts the rows from `first` on, which is one of [`rows`](Self::rows), into `out`. The
+    /// tile counts as `width × height` pixels.
+    pub(crate) fn convert<'o, S: Sample + 'o>(
+        &self,
+        out: impl Iterator<Item = &'o mut [S]>,
+        first: usize,
+        (width, height): (usize, usize),
+        scratch: &mut ColorScratch,
+        alpha_plane: bool,
+    ) {
+        let above = self.rows.start;
+        view_to_rgba_rows(
+            self.view,
+            self.params,
+            self.transfer,
+            out.take(self.rows.end - first),
+            first - above,
+            width,
+            height.saturating_sub(above),
+            scratch,
+            alpha_plane,
+        );
+    }
+
+    /// Converts the rows into their place in `image`.
+    fn convert_on<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        threads: usize,
+        control: Option<&DecodeControl>,
+        alpha_plane: bool,
+    ) {
+        let (width, height) = (image.width as usize, image.height as usize);
+        let [start, end] = [self.rows.start, self.rows.end].map(|row| row.min(height));
+        view_to_rgba_bands(
+            self.view,
+            self.params,
+            self.transfer,
+            &mut image.data[start * width * 4..end * width * 4],
+            (width, height - start),
+            threads,
+            control,
+            alpha_plane,
+        );
+    }
+}
+
+/// Decodes a tile and gives its rows from the top down to `take`, some of them before the rest is
+/// decoded: an error may come after some, unless `whole`.
+#[allow(clippy::too_many_arguments)] // As many as a tile and its grid have.
+pub(crate) fn decode_plain_tile(
     file: &HeifFile<'_>,
     tile_id: ItemId,
     tw: u32,
@@ -3831,14 +3958,52 @@ pub(crate) fn decode_plain_tile<'w>(
     sample_depth: fn(u8) -> u8,
     colour: Option<(ItemId, ColorParams)>,
     mut hevc_options: DecodeOptions,
-    ws: &'w mut TileDecodeWorkspace,
+    ws: &mut TileDecodeWorkspace,
     cache: &HevcConfigCache,
     control: Option<&DecodeControl>,
-) -> Result<(DecodedFrameView<'w>, ColorParams, Option<u16>), Error> {
+    whole: bool,
+    take: &mut (dyn FnMut(&TileRows<'_, '_>) + Send + Sync),
+) -> Result<(), Error> {
     hevc_options.max_pixels =
         coded_pixels_cached(file, tile_id, hevc_options.max_pixels, Some(cache), control)?;
+    let colours = |view: &DecodedFrameView<'_>| {
+        let (params, transfer) = color_params_view(file, tile_id, view, colour, Some(cache))?;
+        if file
+            .image_size(tile_id)?
+            .is_some_and(|size| size != (tw, th))
+            || view.width() < tw
+            || view.height() < th
+            || sample_depth(effective_rgb_depth(
+                view.bit_depth()[0].max(view.bit_depth()[1]),
+                params.matrix,
+            )) != bit_depth
+        {
+            return Err(Error::Invalid(
+                "grid tiles have different sizes or bit depths",
+            ));
+        }
+        Ok((params, transfer))
+    };
+    // From the first rows, which come with the size of the tile.
+    let mut known = None;
+    let mut taken = 0;
+    let mut rows = |view: &DecodedFrameView<'_>, count: u32| {
+        let known = known.get_or_insert_with(|| colours(view));
+        let Ok((params, transfer)) = *known else {
+            return false;
+        };
+        let end = taken + count as usize;
+        take(&TileRows {
+            view,
+            params,
+            transfer,
+            rows: taken..end,
+        });
+        taken = end;
+        true
+    };
     #[cfg(feature = "avif")]
-    let view = if file.item(tile_id)?.item_type.0 == *b"av01" {
+    if file.item(tile_id)?.item_type.0 == *b"av01" {
         // Grid tiles are decoded in parallel already.
         let options = Options::new()
             .with_max_pixels(hevc_options.max_pixels)
@@ -3849,42 +4014,21 @@ pub(crate) fn decode_plain_tile<'w>(
             &options,
             hevc_options.max_pixels,
         )?);
-        frame.as_view()
-    } else {
-        decode_hevc_item_cached(
-            file,
-            tile_id,
-            hevc_options,
-            &mut ws.hevc,
-            Some(cache),
-            control,
-        )?
-    };
-    #[cfg(not(feature = "avif"))]
-    let view = decode_hevc_item_cached(
-        file,
-        tile_id,
-        hevc_options,
-        &mut ws.hevc,
-        Some(cache),
-        control,
-    )?;
-    let (params, transfer) = color_params_view(file, tile_id, &view, colour, Some(cache))?;
-    if file
-        .image_size(tile_id)?
-        .is_some_and(|size| size != (tw, th))
-        || view.width() < tw
-        || view.height() < th
-        || sample_depth(effective_rgb_depth(
-            view.bit_depth()[0].max(view.bit_depth()[1]),
-            params.matrix,
-        )) != bit_depth
-    {
-        return Err(Error::Invalid(
-            "grid tiles have different sizes or bit depths",
-        ));
+        let view = frame.as_view();
+        rows(&view, view.height());
+        return known.map_or(Ok(()), |known| known.map(drop));
     }
-    Ok((view, params, transfer))
+    let (hevc, cache) = (&mut ws.hevc, Some(cache));
+    let result = if whole {
+        decode_hevc_item_cached(file, tile_id, hevc_options, hevc, cache, control).map(|view| {
+            rows(&view, view.height());
+        })
+    } else {
+        decode_hevc_item_by_rows(file, tile_id, hevc_options, hevc, cache, control, &mut rows)
+    };
+    // Rows that were refused stopped the decoder.
+    known.map_or(Ok(()), |known| known.map(drop))?;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4115,7 +4259,12 @@ fn decode_grid_controlled<S: Sample>(
                         copy_transformed(rows, stride, (job.tx0, job.w), &mut out, 0, xform);
                         return Ok(());
                     }
-                    let (view, params, transfer) = decode_plain_tile(
+                    let mut rows = segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
+                    let out = &mut rows[..];
+                    let untouched = xform.is_identity()
+                        && (job.tx0, job.ty0) == (0, 0)
+                        && (job.w, job.h) == (job.vis_w, job.vis_h);
+                    decode_plain_tile(
                         file,
                         job.tile_id,
                         tw,
@@ -4127,37 +4276,28 @@ fn decode_grid_controlled<S: Sample>(
                         &mut ws.decode,
                         cache,
                         control,
+                        false,
+                        &mut |part| {
+                            if untouched {
+                                let first = part.rows.start;
+                                let out = out.iter_mut().skip(first).map(|row| &mut **row);
+                                let size = (job.w, job.h);
+                                part.convert(out, first, size, &mut ws.color, alpha_plane);
+                            } else {
+                                convert_tile_transformed(
+                                    part,
+                                    (job.tx0, job.ty0),
+                                    (job.w, job.h),
+                                    (job.vis_w, job.vis_h),
+                                    out,
+                                    xform,
+                                    &mut ws.color,
+                                    &mut ws.tile_rgba,
+                                    alpha_plane,
+                                );
+                            }
+                        },
                     )?;
-                    let mut out = segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
-                    if xform.is_identity()
-                        && (job.tx0, job.ty0) == (0, 0)
-                        && (job.w, job.h) == (job.vis_w, job.vis_h)
-                    {
-                        frame_view_to_rgba_into_with_scratch(
-                            &view,
-                            params,
-                            transfer,
-                            &mut out,
-                            job.w,
-                            job.h,
-                            &mut ws.color,
-                            alpha_plane,
-                        );
-                    } else {
-                        convert_tile_transformed(
-                            &view,
-                            params,
-                            transfer,
-                            (job.tx0, job.ty0),
-                            (job.w, job.h),
-                            (job.vis_w, job.vis_h),
-                            &mut out,
-                            xform,
-                            &mut ws.color,
-                            &mut ws.tile_rgba,
-                            alpha_plane,
-                        );
-                    }
                     Ok(())
                 })()
                 .or_else(|e| accept_damage(e, &segments[job.slot]));
@@ -4240,7 +4380,7 @@ fn decode_grid_controlled<S: Sample>(
                 }
                 continue;
             }
-            let (view, params, transfer) = decode_plain_tile(
+            decode_plain_tile(
                 file,
                 tile_id,
                 tw,
@@ -4252,20 +4392,15 @@ fn decode_grid_controlled<S: Sample>(
                 &mut ws.decode,
                 cache,
                 control,
+                false,
+                &mut |part| {
+                    let first = part.rows.start;
+                    let out = canvas.data.chunks_exact_mut(stride);
+                    let out = out.skip(y0 as usize + first);
+                    let out = out.map(|row| &mut row[x0 as usize * 4..]);
+                    part.convert(out, first, (w, h), &mut ws.color, alpha_plane);
+                },
             )?;
-            frame_view_to_rgba_strided_with_scratch(
-                &view,
-                params,
-                transfer,
-                &mut canvas.data,
-                stride,
-                x0 as usize,
-                y0 as usize,
-                w,
-                h,
-                &mut ws.color,
-                alpha_plane,
-            );
             if let Some(c) = control {
                 c.report(i + 1, total);
             }
@@ -4310,7 +4445,9 @@ fn decode_grid_controlled<S: Sample>(
         // Workers have a workspace when the tiles are plain.
         if let Some(ws) = ws {
             let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
-            let (view, params, transfer) = decode_plain_tile(
+            let mut rows = segments[i].lock().unwrap_or_else(|e| e.into_inner());
+            let out = &mut rows[..];
+            decode_plain_tile(
                 file,
                 tiles[i],
                 tw,
@@ -4322,18 +4459,14 @@ fn decode_grid_controlled<S: Sample>(
                 &mut ws.decode,
                 cache,
                 control,
+                false,
+                &mut |part| {
+                    let first = part.rows.start;
+                    let out = out.iter_mut().skip(first).map(|row| &mut **row);
+                    part.convert(out, first, (w, h), &mut ws.color, alpha_plane);
+                },
             )?;
-            let mut out = segments[i].lock().unwrap_or_else(|e| e.into_inner());
-            frame_view_to_rgba_into_with_scratch(
-                &view,
-                params,
-                transfer,
-                &mut out,
-                w,
-                h,
-                &mut ws.color,
-                alpha_plane,
-            );
+            drop(rows);
             return Ok(());
         }
         let tile = decode_tile(tiles[i], (w, h), &tile_options)?;
