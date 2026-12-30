@@ -655,6 +655,8 @@ pub(crate) struct Pictures {
 }
 
 impl Pictures {
+    // Only the video decoders make them.
+    #[cfg_attr(not(any(feature = "heic", feature = "avif")), allow(dead_code))]
     pub(crate) fn new(main: NativeFrame) -> Self {
         Self {
             main,
