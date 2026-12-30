@@ -88,6 +88,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Mélange ligne par ligne par fermeture | +0,6 à +3,2 % | | |
 | Copie à part pour les échantillons entiers | 1,000 | | |
 | Bords des références réécrits | 1,003 | | |
+| Bords des références : côtés gauche et droit remplis par morceaux entiers (`as_chunks_mut`, `fill`) | 1,000 sur 3 vidéos | seule la copie de l'intérieur sous cette forme gagne : 0,997 sur 6 vidéos, gardée le 30 décembre 2026 | |
 | Filtre vertical au demi-pixel qui additionne les lignes symétriques | 0,997 | dans le bruit, pour une cinquantaine de lignes | |
 | Copie de blocs entiers avec `chunks_exact` ou `first_chunk` | 0,995 à 1,001 | chaque ligne devient un `memcpy`, ou rien ne change | |
 | Bord répété par une copie de l'intérieur et un remplissage | dans le bruit, 1,023 sur un extrait | | |
@@ -171,6 +172,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Filtrer juste derrière le décodage, une rangée de superblocs à la fois (1 thread) | 1,009 | non cherchée : le cache du M5 contient sans doute déjà l'image | x86-64 ou 4K |
 | x86-64, poids en additions choisis par un masque d'octets | photos 1,08, vidéos 1,21 | LLVM passe un filtre en scalaire : 40 317 instructions au lieu de 2 495 | fait le 29 décembre 2026 avec un choix par `min` |
 | M5, voisins de même poids additionnés avant la multiplication, et masque des blocs, seuls | 0,998 sur 5 vidéos | CDEF ne prend que 1,5 % du temps d'une vidéo | gardé le 29 décembre 2026 avec d'autres changements (contextes en masques, tampons réutilisés) : 0,990 ensemble |
+| M5, filtre primaire ou mixte avec une seule somme signée | vidéos -0,4 à +5,9 %, photo à qualité 20 +4,9 à +10,5 % (trois fins différentes) | LLVM repasse en scalaire ou en 32 bits pour l'arrondi final ; dans le filtre mixte, il défait la boucle | la même forme est gardée pour les blocs qui n'ont que le secondaire : -0,3 à -1,0 % (30 décembre 2026) |
+| M5, poids multipliés dans la somme signée du filtre primaire, `min` et `max` dans leur boucle | +19 à +193 % | code scalaire | |
+| Le même, `min` et `max` dans la boucle des voisins | +2,3 % sur `h2`, +7,3 % sur la photo | 157 instructions au lieu de 152 | |
 
 ### Restauration
 
