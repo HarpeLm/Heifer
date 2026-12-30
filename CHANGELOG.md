@@ -23,6 +23,8 @@
 
 **Fixed**
 
+- **Highlights of iPhone photos (`heifer`)**: `decode_hdr` stopped at 4 times the SDR white, where macOS 27 goes up to 8. It now does the same (`APPLE_MAX_HEADROOM` is 8), reads the headroom that photos since iOS 17 store next to their gain map, and so keeps the highlights of those whose EXIF was removed.
+- **Regions of HDR photos in sRGB (`heifer`)**: a region of a PQ or HLG photo that does not tell its peak luminance came out lighter than the same part of the whole image, since the peak was that of the pixels decoded. It is now 1,000 cd/m² for both.
 - **Animations that FFmpeg writes to loop forever (`heifer-isobmff`)**: the largest duration that a version 1 track header can hold was read as a number of repetitions, up to 262,144 pictures for a file of a few. It now means no end, and `decode_sequence` gives each picture once.
 - **QuickTime files of Apple devices (`heifer-isobmff`)**: those whose list of boxes ends with a zero, as QuickTime allows, were refused as cut short.
 - **Videos whose groups of pictures are open (`heifer`)**: decoding one frame shown just before a keyframe failed or gave the next one, and so did a video that starts with such frames. The frame is now decoded from the keyframe before, and a video that starts with them skips them, as players do.
