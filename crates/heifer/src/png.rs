@@ -183,6 +183,7 @@ pub(crate) fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error>
         start_delay: 0.0,
         repeats_forever: animation.plays == 0,
         loop_count: animation.plays.try_into().unwrap_or(u16::MAX),
+        views: vec![None],
     }))
 }
 
