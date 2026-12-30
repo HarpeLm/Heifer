@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**Added**
+
+- **Spatial videos (`heifer`)**: `decode_sequence_views` gives both views of the MV-HEVC videos of iPhones and Apple Vision Pro, and `SequenceInfo::views` tells which eye each one is for. `decode_sequence` still gives the first view.
+- **Transparency of Apple videos (`heifer`)**: frames of `hevc_alpha.mov` files, whose alpha plane is a second layer of the video, now have it. They came out opaque.
+- `heifer-hevc-dec` tells what the layers of a stream hold (`SequenceDecoder::alpha_layer`, `view_layers`, `alpha_channel_info` and `stereo_view_ids`), and `heifer-isobmff` which view is for which eye (`Track::eyes_reversed`).
+
 **Changed**
 
 - **Faster AVIF encoding (`heifer-av1-enc`)**: `Medium`, the default, takes less time for lossy still pictures, on 13 photos of 3 to 39 megapixels 37% less on one thread and 32% on ten, and 22 to 34% fewer instructions on textures, drawings, icons and screenshots: no block is cut in two halves any more, and it tries fewer chroma modes and transform sizes. At equal quality, files are on average 1.5% larger in 4:2:0 and 1.9% in 4:4:4: they are now 7.4% smaller than those of `avifenc -s 6` at equal SSIM, 3.8% on photos. On these photos and an Apple M5, it takes 0.84 times as long as libheif with its default settings (libaom, speed 6) on one thread and as long on ten, where it took 1.3 and 1.4 times as long. Everything else gives the same files as before, in less time: about 9% less for `Fast` on one thread.
@@ -16,6 +22,11 @@
 **Fixed**
 
 - **Animations that FFmpeg writes to loop forever (`heifer-isobmff`)**: the largest duration that a version 1 track header can hold was read as a number of repetitions, up to 262,144 pictures for a file of a few. It now means no end, and `decode_sequence` gives each picture once.
+- **QuickTime files of Apple devices (`heifer-isobmff`)**: those whose list of boxes ends with a zero, as QuickTime allows, were refused as cut short.
+- **Videos whose groups of pictures are open (`heifer`)**: decoding one frame shown just before a keyframe failed or gave the next one, and so did a video that starts with such frames. The frame is now decoded from the keyframe before, and a video that starts with them skips them, as players do.
+- **Reordered frames from a reader (`heifer`)**: `decode_sequence_reader` decoded a group of pictures again for each frame shown out of decoding order, and gave up on long groups. It now decodes each frame once.
+- **Base layer of 3D-HEVC streams (`heifer-hevc-dec`)**: it is a plain HEVC stream, but was refused.
+- **SHVC streams whose layers differ in size (`heifer-hevc-dec`)**: `decode_layers` could give wrong pictures for the upper layer. It now refuses them as not supported.
 
 ## 1.12.1 - 2026-12-29
 
