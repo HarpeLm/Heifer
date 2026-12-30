@@ -3073,7 +3073,28 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S
                 }
             }
         }
-        if SEC {
+        if SEC && !PRI {
+            // One signed sum: 8 bits hold it, at most 12 × 4.
+            let (strength, adj, weights) = sec;
+            let mut sum = [0u8; CDEF_LANES];
+            for (around, weight) in around.iter().zip(weights) {
+                let (plus, minus) = (weight as u8, weight.wrapping_neg() as u8);
+                for sides in &around[1..] {
+                    for p in [load(sides[0]), load(sides[1])] {
+                        for j in 0..CDEF_LANES {
+                            let far = p[j].abs_diff(v[j]);
+                            let near = far.min(strength.saturating_sub(far >> adj)).to_u16() as u8;
+                            let weight = if p[j] > v[j] { plus } else { minus };
+                            sum[j] = sum[j].wrapping_add(near.wrapping_mul(weight));
+                        }
+                    }
+                }
+            }
+            for j in 0..CDEF_LANES {
+                more[j] = F::from_i16((sum[j] as i8).max(0).into());
+                less[j] = F::from_i16((sum[j] as i8).wrapping_neg().max(0).into());
+            }
+        } else if SEC {
             // Secondary tap weights are always `[2, 1]` (`CDEF_SEC_TAPS`): sum the 4 taps at distance 0
             // and double once, then add the 4 taps at distance 1 directly with no multiplies.
             let (strength, adj, _) = sec;
