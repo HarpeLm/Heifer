@@ -11,7 +11,7 @@ You usually switch for one of these reasons:
   It cross-compiles and builds for `wasm32-unknown-unknown` and `musl` out of the box.
 - **Safety and limits**: `heifer` uses `#![forbid(unsafe_code)]`, checks sizes before allocating,
   and protects against crafted derived-image cycles.
-- **Correctness**: bit-exact on the 205 HEVC conformance streams, and identical to
+- **Correctness**: bit-exact on the 220 HEVC conformance streams, and identical to
   `dav1d` on all 210 `av1-avif` items (with film grain and quantizer matrices).
 
 The two APIs are shaped differently, so the switch is a rewrite of the call sites, not a
