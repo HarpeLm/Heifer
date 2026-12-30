@@ -132,7 +132,7 @@ jobs:
       - run: cargo test --release -p heifer-hevc-dec --test generated
         env:
           RUSTFLAGS: --cfg fuzzing
-  # Official ITU-T H.265.1 HEVC conformance suite (205 streams, 1T and 4T, display order, SEI
+  # Official ITU-T H.265.1 HEVC conformance suite (220 streams, 1T and 4T, display order, SEI
   # hashes and reference YUV MD5s) on every system, and once with the overflow checks of a debug
   # build. Cached so downloads only happen when the list changes.
   conformance:
