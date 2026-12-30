@@ -1,6 +1,6 @@
 # Publishes the heifer-js npm package with trusted publishing (OIDC): no npm token is stored.
 # npm must trust this workflow on the package settings page (GitHub Actions, repository
-# HarpeLm/Heifer, workflow "publish-npm.yml", environment "npm", allow `npm publish`).
+# memsafe-codecs/Heifer, workflow "publish-npm.yml", environment "npm", allow `npm publish`).
 name: Publish heifer-js
 
 on:
