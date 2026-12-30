@@ -133,9 +133,21 @@ fn hlg_is_tone_mapped_to_srgb() {
     assert!(peak >= 250, "{peak}");
 }
 
+/// The peak came from the brightest pixel decoded, so a region without it was lighter.
+#[test]
+fn an_hdr_region_looks_like_that_part_of_the_image() {
+    for transfer in [16, 18] {
+        let bytes = encode_bands([0, 100, 170, 255], transfer);
+        let whole = decode_srgb(&bytes).unwrap();
+        let region = heifer::Region::new(0, 0, 24, whole.height);
+        let part = heifer::decode_region_srgb(&bytes, region).unwrap();
+        assert_eq!(part.data, whole.crop(0, 0, 24, whole.height).data);
+    }
+}
+
 #[test]
 fn dim_pq_is_only_converted() {
-    // Nothing above the reference white: no highlight compression.
+    // Below half the reference white: no highlight compression.
     let bytes = encode_bands([0, 60, 100, 140], 16);
     let [_, _, dark, _] = band_values(&decode_srgb(&bytes).unwrap());
     let expected = (linear_to_srgb(pq_to_linear(100.0 / 255.0)) * 255.0).round() as u16;
