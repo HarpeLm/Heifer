@@ -18,15 +18,14 @@ Items are ordered by user impact.
 - Decoding: HEVC still images (including `extended_precision_processing_flag` and 14–16-bit inter),
   AV1 still images and sequences (`decoder` + `FrameParser` + §7.16 superres), grids, overlays,
   alpha planes, depth maps, gain maps, uncompressed images (`unci`, incl. CMYK), `.heics`/`.avis`
-  sequences (205 HEVC conformance bitstreams match their MD5, MV-HEVC ones included).
+  sequences (220 HEVC conformance bitstreams match their MD5, MV-HEVC ones included).
 - Encoding: HEIC (`4:2:0`, `4:2:2`, `4:4:4`, lossless, alpha, grids, HDR `tmap`/`clli`/`mdcv`,
   `.heics`) and AVIF (`4:2:0`, `4:2:2`, `4:4:4`, lossless GBR, 8/10/12-bit, alpha, RDO
   partitions/modes/transforms, deblocking/CDEF/Wiener+SGR, HDR `tmap`, `.avis` B-frame GOP pyramids
   with multi-ref/compound prediction).
-- Conformance: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC
-  bitstreams, all views included. Videos of Apple devices: transparency and both views. Not
-  supported: screen content
-  coding (SCC), SHVC, 3D-HEVC and `separate_colour_plane_flag`.
+- Conformance: every picture of the 220 official HEVC version 1, Range Extensions, MV-HEVC
+  and Screen Content Coding bitstreams, all views included. Videos of Apple devices: transparency
+  and both views. Not supported: SHVC and 3D-HEVC, but its base view.
 
 ## Done
 
