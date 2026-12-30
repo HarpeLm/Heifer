@@ -277,6 +277,49 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
     frame_view_to_rgba_sized_with_transfer(view, params, None, width, height, threads, None, false)
 }
 
+/// Converts rows of an image of `w × h` pixels, the first ones, into `out`, which holds as many as
+/// are to be. Leaves those that are not converted yet once `control` is cancelled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn view_to_rgba_bands<S: Sample>(
+    view: &DecodedFrameView<'_>,
+    params: ColorParams,
+    transfer: Option<u16>,
+    out: &mut [S],
+    (w, h): (usize, usize),
+    threads: usize,
+    control: Option<&DecodeControl>,
+    monochrome_range: bool,
+) {
+    let stride = (w * 4).max(1);
+    // One band of rows per thread, for images large enough to be worth starting threads.
+    let threads = threads.clamp(1, (out.len() >> 20).max(1));
+    let band = (out.len() / stride).div_ceil(threads).max(1);
+    let convert = |i: usize, rows: &mut [S]| {
+        view_to_rgba_rows(
+            view,
+            params,
+            transfer,
+            rows.chunks_exact_mut(stride)
+                .take_while(|_| !control.is_some_and(DecodeControl::is_cancelled)),
+            i * band,
+            w,
+            h,
+            &mut ColorScratch::default(),
+            monochrome_range,
+        );
+    };
+    let mut bands = out.chunks_mut(band * stride).enumerate();
+    let first = bands.next();
+    std::thread::scope(|s| {
+        for (i, rows) in bands {
+            s.spawn(move || convert(i, rows));
+        }
+        if let Some((i, rows)) = first {
+            convert(i, rows);
+        }
+    });
+}
+
 /// Leaves the rows that are not converted yet once `control` is cancelled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
@@ -291,34 +334,16 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
 ) -> Image<S> {
     let (w, h) = (width.min(view.width()), height.min(view.height()));
     let mut data = vec![S::default(); w as usize * h as usize * 4];
-    let stride = (w as usize * 4).max(1);
-    // One band of rows per thread, for images large enough to be worth starting threads.
-    let threads = threads.clamp(1, (data.len() >> 20).max(1));
-    let band = (h as usize).div_ceil(threads).max(1);
-    let convert = |i: usize, rows: &mut [S]| {
-        view_to_rgba_rows(
-            view,
-            params,
-            transfer,
-            rows.chunks_exact_mut(stride)
-                .take_while(|_| !control.is_some_and(DecodeControl::is_cancelled)),
-            i * band,
-            w as usize,
-            h as usize,
-            &mut ColorScratch::default(),
-            monochrome_range,
-        );
-    };
-    let mut bands = data.chunks_mut(band * stride).enumerate();
-    let first = bands.next();
-    std::thread::scope(|s| {
-        for (i, rows) in bands {
-            s.spawn(move || convert(i, rows));
-        }
-        if let Some((i, rows)) = first {
-            convert(i, rows);
-        }
-    });
+    view_to_rgba_bands(
+        view,
+        params,
+        transfer,
+        &mut data,
+        (w as usize, h as usize),
+        threads,
+        control,
+        monochrome_range,
+    );
     let bd = view.bit_depth();
     Image::new(
         w,
@@ -345,41 +370,6 @@ pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
         params,
         transfer,
         out.iter_mut().map(|row| &mut **row),
-        0,
-        width,
-        height,
-        scratch,
-        monochrome_range,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
-    view: &DecodedFrameView<'_>,
-    params: ColorParams,
-    transfer: Option<u16>,
-    canvas: &mut [S],
-    canvas_stride: usize,
-    x0: usize,
-    y0: usize,
-    width: usize,
-    height: usize,
-    scratch: &mut ColorScratch,
-    monochrome_range: bool,
-) {
-    if width == 0 || height == 0 || canvas_stride == 0 {
-        return;
-    }
-    let rows = canvas
-        .chunks_exact_mut(canvas_stride)
-        .skip(y0)
-        .take(height)
-        .map(|row| &mut row[x0 * 4..]);
-    view_to_rgba_rows(
-        view,
-        params,
-        transfer,
-        rows,
         0,
         width,
         height,
@@ -1147,14 +1137,13 @@ mod tests {
             let stride = canvas_w * 4;
             let mut canvas = vec![0u8; stride * canvas_h];
             let mut scratch = ColorScratch::default();
-            frame_view_to_rgba_strided_with_scratch(
+            let rows = canvas.chunks_exact_mut(stride).skip(2);
+            view_to_rgba_rows(
                 &v8,
                 params,
                 None,
-                &mut canvas,
-                stride,
-                3,
-                2,
+                rows.map(|row| &mut row[3 * 4..]),
+                0,
                 out_w as usize,
                 out_h as usize,
                 &mut scratch,
