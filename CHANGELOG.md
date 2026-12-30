@@ -7,6 +7,8 @@
 - **Spatial videos (`heifer`)**: `decode_sequence_views` gives both views of the MV-HEVC videos of iPhones and Apple Vision Pro, and `SequenceInfo::views` tells which eye each one is for. `decode_sequence` still gives the first view.
 - **Transparency of Apple videos (`heifer`)**: frames of `hevc_alpha.mov` files, whose alpha plane is a second layer of the video, now have it. They came out opaque.
 - `heifer-hevc-dec` tells what the layers of a stream hold (`SequenceDecoder::alpha_layer`, `view_layers`, `alpha_channel_info` and `stereo_view_ids`), and `heifer-isobmff` which view is for which eye (`Track::eyes_reversed`).
+- **Screen Content Coding (`heifer-hevc-dec`)**: pictures and videos made with these tools of HEVC for screenshots (palettes, copies of blocks of the same picture, the adaptive colour transform and vectors of whole pixels) are now decoded, in every format and up to 16 bits. The 15 official streams match their MD5.
+- **Colour planes coded apart (`heifer-hevc-dec`)**: 4:4:4 streams with `separate_colour_plane_flag` are now decoded. 8-bit ones come in `u16` samples.
 
 **Changed**
 
