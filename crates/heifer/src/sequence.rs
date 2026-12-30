@@ -7,15 +7,16 @@
 //! Frames are numbered in display order. With B frames, a file stores them in another
 //! (decoding) order, given by the composition offsets of the track (`ctts`).
 //!
-//! Auxiliary `auxl` alpha tracks are composited automatically when present. Multi-layer HEVC
-//! tracks without an `auxl` track (such as Apple `hevc_alpha.mov` or MV-HEVC videos) currently
-//! decode their base layer opaque through this facade; full multi-view decoding of MV-HEVC
-//! streams is exposed by `heifer_hevc_dec`.
+//! The frames have the transparency of the sequence, stored in another track (`auxl`) or in another
+//! layer of the same one, as in the HEVC videos with alpha of Apple devices.
+//!
+//! A stereo video (MV-HEVC, such as the spatial videos of Apple devices) has two views.
+//! [`decode_sequence`] gives the first one, and [`decode_sequence_views`] both.
 
 use crate::control::ControlExt as _;
 #[cfg(not(feature = "heic"))]
 use crate::hevc::decode_error;
-use crate::hevc::{DecodeOptions, SequenceDecoder};
+use crate::hevc::{DecodeOptions, SequenceDecoder, decode_sample, layers_of};
 use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
@@ -35,6 +36,16 @@ pub struct FrameInfo {
     /// Whether the frame decodes on its own (a sync sample). For WebP and PNG, whether it is the first
     /// one or replaces the whole canvas.
     pub keyframe: bool,
+}
+
+/// The eye that sees a view of a stereo video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Eye {
+    /// The left eye.
+    Left,
+    /// The right eye.
+    Right,
 }
 
 /// The main image sequence of a file.
@@ -59,6 +70,9 @@ pub struct SequenceInfo {
     /// `EncodeOptions::loop_count` takes it. Only WebP and PNG give other values than 0
     /// and 1.
     pub loop_count: u16,
+    /// The images that [`decode_sequence_views`] gives for each frame, by the eye that sees them,
+    /// if known. There is only one, `None`, but in stereo and other multi-view videos.
+    pub views: Vec<Option<Eye>>,
 }
 
 impl SequenceInfo {
@@ -147,7 +161,7 @@ pub(crate) fn sequence_summary(
             )));
         }
     };
-    let has_alpha = alpha_track(bytes, &track)?.is_some();
+    let has_alpha = alpha_track(bytes, &track)?.is_some() || layers_of(&track).alpha;
     Ok(Some(SequenceSummary {
         width: track.width,
         height: track.height,
@@ -192,6 +206,7 @@ pub fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error> {
         start_delay: track.start_delay() as f64 / scale,
         repeats_forever: track.repeats_forever(),
         loop_count: u16::from(!track.repeats_forever()),
+        views: layers_of(&track).views,
     }))
 }
 
@@ -210,7 +225,46 @@ pub fn decode_sequence_with_options<'a>(
     bytes: &'a [u8],
     options: &Options,
 ) -> Result<SequenceFrames<'a>, Error> {
-    SequenceFrames::open(bytes, options, None)
+    SequenceFrames::open(bytes, options, None, false)
+}
+
+/// Decodes every frame of the main sequence, in display order, with all its views: the images of a
+/// frame are in the order of [`SequenceInfo::views`]. A stereo video has two, other files one.
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let bytes = std::fs::read("spatial.mov")?;
+/// if let Some(info) = heifer::read_sequence(&bytes)?
+///     && let Some(left) = info.views.iter().position(|eye| *eye == Some(heifer::Eye::Left))
+/// {
+///     for images in heifer::decode_sequence_views(&bytes)? {
+///         println!("{} pixels wide", images?[left].width);
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn decode_sequence_views(bytes: &[u8]) -> Result<SequenceViews<'_>, Error> {
+    decode_sequence_views_with_options(bytes, &Options::default())
+}
+
+/// Like [`decode_sequence_views`], with decoding options.
+pub fn decode_sequence_views_with_options<'a>(
+    bytes: &'a [u8],
+    options: &Options,
+) -> Result<SequenceViews<'a>, Error> {
+    SequenceFrames::open(bytes, options, None, true).map(SequenceViews)
+}
+
+/// Like [`decode_sequence_views_with_options`], with a [`DecodeControl`] for cancellation and
+/// progress.
+pub fn decode_sequence_views_with_control<'a>(
+    bytes: &'a [u8],
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<SequenceViews<'a>, Error> {
+    control.check()?;
+    SequenceFrames::open(bytes, options, Some(control), true).map(SequenceViews)
 }
 
 /// Like [`decode_sequence_with_options`], with a [`DecodeControl`] for cancellation and progress.
@@ -220,7 +274,7 @@ pub fn decode_sequence_with_control<'a>(
     control: &DecodeControl,
 ) -> Result<SequenceFrames<'a>, Error> {
     control.check()?;
-    SequenceFrames::open(bytes, options, Some(control))
+    SequenceFrames::open(bytes, options, Some(control), false)
 }
 
 /// Like [`decode_sequence_with_options`], taking ownership of the file.
@@ -229,7 +283,7 @@ pub(crate) fn decode_sequence_owned(
     bytes: Vec<u8>,
     options: &Options,
 ) -> Result<SequenceFrames<'static>, Error> {
-    SequenceFrames::open(bytes, options, None)
+    SequenceFrames::open(bytes, options, None, false)
 }
 
 /// Decodes frame `index` (in display order) of the main sequence, from the keyframe before
@@ -278,11 +332,8 @@ fn decode_sequence_frame_impl(
         .presentation()
         .get(index)
         .ok_or(Error::Invalid("frame index out of range"))?;
-    let start = track.samples[..=sample]
-        .iter()
-        .rposition(|s| s.sync)
-        .ok_or(Error::Invalid("no keyframe before the frame"))?;
-    let mut frames = TrackFrames::new(bytes, track, start, options, control.clone())?;
+    let mut frames = TrackFrames::new(bytes, track, false, options, control.clone(), false)?;
+    let start = frames.restart(sample)?;
     frames.last = sample;
     let total = sample - start + 1;
     for step in start..sample {
@@ -291,9 +342,8 @@ fn decode_sequence_frame_impl(
             c.report(step - start + 1, total);
         }
     }
-    let img = frames
-        .decode_next(true)?
-        .ok_or(Error::Invalid("frame index out of range"))?;
+    let img = frames.decode_next(true)?.into_iter().next();
+    let img = img.ok_or_else(skipped)?;
     if let Some(c) = &control {
         c.report(total, total);
     }
@@ -316,15 +366,11 @@ fn closed_gops(track: &Track, bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>
             return None;
         }
         for index in 0..track.samples.len() {
-            let mut data = track.sample_data(bytes, index).ok()?;
+            let data = track.sample_data(bytes, index).ok()?;
             let mut first_picture_type = None;
-            while data.len() > len_size {
-                let (len, rest) = data.split_at(len_size);
-                let len = len
-                    .iter()
-                    .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
-                let nal = rest.get(..len)?;
-                let nal_type = nal.first().map(|b| (b >> 1) & 0x3f);
+            for nal in nal_units(data, len_size) {
+                let nal = nal?;
+                let nal_type = nal_type(nal);
                 if matches!(nal_type, Some(8 | 9)) {
                     return None;
                 }
@@ -336,7 +382,6 @@ fn closed_gops(track: &Track, bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>
                 if first_picture_type.is_none() && nal_type.is_some_and(|t| t < 32) {
                     first_picture_type = nal_type;
                 }
-                data = &rest[len..];
             }
             // A sync sample flagged by the container that is not a random access picture (types
             // 16 to 23) may depend on the samples before it: decoding it with a fresh decoder, as
@@ -422,6 +467,7 @@ impl<'a> SequenceFrames<'a> {
         bytes: impl Into<std::borrow::Cow<'a, [u8]>>,
         options: &Options,
         control: Option<&DecodeControl>,
+        views: bool,
     ) -> Result<Self, Error> {
         let bytes = bytes.into();
         #[cfg(feature = "webp")]
@@ -435,7 +481,7 @@ impl<'a> SequenceFrames<'a> {
             return Ok(Self(Frames::Png(frames)));
         }
         let track = main_track(&bytes)?.ok_or(NO_SEQUENCE)?;
-        let frames = TrackFrames::new(bytes, track, 0, options, control.cloned())?;
+        let frames = TrackFrames::new(bytes, track, true, options, control.cloned(), views)?;
         Ok(Self(Frames::Track(Box::new(frames))))
     }
 
@@ -472,12 +518,52 @@ impl std::fmt::Debug for SequenceFrames<'_> {
     }
 }
 
+/// The frames of an image sequence, decoded one by one with all their views (see
+/// [`decode_sequence_views`]).
+pub struct SequenceViews<'a>(SequenceFrames<'a>);
+
+impl SequenceViews<'_> {
+    /// Number of frames of the sequence.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the sequence has no frame.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SequenceViews<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SequenceViews").field(&self.0).finish()
+    }
+}
+
+impl Iterator for SequenceViews<'_> {
+    type Item = Result<Vec<Image>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0.0 {
+            Frames::Track(frames) => frames.next(),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => frames.next().map(|image| image.map(|i| vec![i])),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => frames.next().map(|image| image.map(|i| vec![i])),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
 impl Iterator for SequenceFrames<'_> {
     type Item = Result<Image, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.0 {
-            Frames::Track(frames) => frames.next(),
+            Frames::Track(frames) => frames.next().map(|images| images.map(first)),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => frames.next(),
             #[cfg(feature = "png")]
@@ -516,12 +602,14 @@ struct TrackFrames<'a> {
     rank: Vec<usize>,
     /// Next frame to return, in display order.
     shown: usize,
-    /// Decoded frames waiting for their turn: sample index and image.
-    pending: Vec<(usize, Image)>,
+    /// Decoded frames waiting for their turn: sample index and image of each view.
+    pending: Vec<(usize, Vec<Image>)>,
     /// Pixels of the frames in `pending`.
     pending_pixels: u64,
     /// Groups of pictures decoded on other threads, when the sequence allows it.
     parallel: Option<Parallel>,
+    /// Decode all views, and not only the first one.
+    views: bool,
     /// `Options::max_pixels`, for the group-of-pictures threads.
     max_pixels: u64,
     /// `Options::threads()`, used on sequential decode & rewind.
@@ -536,11 +624,52 @@ struct TrackFrames<'a> {
 /// budget, e.g. five groups of 30 frames of 4:2:0 1080p.
 const PARALLEL_BUDGET_BYTES: u64 = 1 << 30;
 
-/// A frame sent back by a group-of-pictures thread: its sample index and decoded plane(s).
-type DecodedFrame = (usize, Result<(NativeFrame, Option<NativeFrame>), Error>);
+/// What the layers of an HEVC track hold.
+pub(crate) struct Layers {
+    /// One of them is the alpha plane of the base layer.
+    pub alpha: bool,
+    /// See [`SequenceInfo::views`].
+    pub views: Vec<Option<Eye>>,
+}
 
-/// A frame in decoding order, with its sample index, converted to an image.
-type Decoded = (usize, Result<Image, Error>);
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            alpha: false,
+            views: vec![None],
+        }
+    }
+}
+
+/// The pictures decoded for a frame.
+pub(crate) struct Pictures {
+    /// The base layer.
+    pub main: NativeFrame,
+    /// Its alpha plane, from another layer or track.
+    pub alpha: Option<NativeFrame>,
+    /// Whether its colours are already multiplied by alpha.
+    pub premultiplied: bool,
+    /// The other views.
+    #[cfg_attr(not(feature = "heic"), allow(dead_code))] // Only HEVC has views.
+    pub views: Vec<NativeFrame>,
+}
+
+impl Pictures {
+    pub(crate) fn new(main: NativeFrame) -> Self {
+        Self {
+            main,
+            alpha: None,
+            premultiplied: false,
+            views: Vec::new(),
+        }
+    }
+}
+
+/// A frame sent back by a group-of-pictures thread: its sample index and decoded pictures.
+type DecodedFrame = (usize, Result<Pictures, Error>);
+
+/// A frame in decoding order, with its sample index, converted to an image for each view.
+type Decoded = (usize, Result<Vec<Image>, Error>);
 
 /// Closed groups of pictures decoded on worker threads, each sending its frames back in
 /// decoding order. At most `running_max` groups are decoded at once, so that their frames,
@@ -553,6 +682,8 @@ struct Parallel {
     running_max: usize,
     /// Threads of each group: more than one when there are fewer groups than threads.
     group_threads: usize,
+    /// Decode all views.
+    views: bool,
 }
 
 #[derive(Clone)]
@@ -591,6 +722,7 @@ struct GroupJob {
     samples: Vec<Vec<u8>>,
     /// Auxiliary alpha track config and samples for the same group, if present.
     alpha: Option<(TrackConfig, Vec<Vec<u8>>)>,
+    views: bool,
     first: usize,
     max_pixels: u64,
     threads: usize,
@@ -639,13 +771,60 @@ pub(crate) fn decode_sample_frame(
     decoder: &mut TrackDecoder,
     data: &[u8],
     index: usize,
-    max_pixels: u64,
-) -> Result<NativeFrame, Error> {
-    decode_sample_frame_or_skip(config, decoder, data, index, max_pixels)?.ok_or(
-        Error::Unsupported(
-            "RASL picture after a random access point (its references are missing)".into(),
-        ),
+    views: bool,
+) -> Result<Pictures, Error> {
+    decode_sample_frame_or_skip(config, decoder, data, index, views)?.ok_or_else(skipped)
+}
+
+/// The error for a frame that cannot be decoded, because the sequence starts after its references.
+pub(crate) fn skipped() -> Error {
+    Error::Unsupported(
+        "RASL picture after a random access point (its references are missing)".into(),
     )
+}
+
+/// The keyframe from which `sample` can be decoded, among those `is_sync` tells. It is the one
+/// before the last for a RASL picture (NAL unit types 8 and 9), which refers to the group before
+/// its own.
+pub(crate) fn start_of(
+    track: &Track,
+    data: &[u8],
+    sample: usize,
+    is_sync: impl Fn(usize) -> bool,
+) -> Result<usize, Error> {
+    let mut starts = (0..=sample).rev().filter(|&i| is_sync(i));
+    let last = starts
+        .next()
+        .ok_or(Error::Invalid("no keyframe before the frame"))?;
+    let rasl = track.hevc_config.as_ref().is_some_and(|config| {
+        let mut nals = nal_units(data, usize::from(config.nal_length_size));
+        nals.any(|nal| nal.is_some_and(|nal| matches!(nal_type(nal), Some(8 | 9))))
+    });
+    Ok(if rasl {
+        starts.next().unwrap_or(last)
+    } else {
+        last
+    })
+}
+
+/// The NAL units of an HEVC sample, `None` for one cut short, which ends the list.
+fn nal_units(mut data: &[u8], len_size: usize) -> impl Iterator<Item = Option<&[u8]>> {
+    std::iter::from_fn(move || {
+        let (len, rest) = data.split_at_checked(len_size)?;
+        if rest.is_empty() || len_size == 0 {
+            return None;
+        }
+        let len = len
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+        let nal = rest.get(..len);
+        data = nal.map_or(&[], |_| &rest[len..]);
+        Some(nal)
+    })
+}
+
+fn nal_type(nal: &[u8]) -> Option<u8> {
+    nal.first().map(|b| (b >> 1) & 0x3f)
 }
 
 pub(crate) fn decode_sample_frame_or_skip(
@@ -653,24 +832,22 @@ pub(crate) fn decode_sample_frame_or_skip(
     decoder: &mut TrackDecoder,
     data: &[u8],
     index: usize,
-    max_pixels: u64,
-) -> Result<Option<NativeFrame>, Error> {
+    views: bool,
+) -> Result<Option<Pictures>, Error> {
     match (config, decoder) {
         (TrackConfig::Hevc(cfg), TrackDecoder::Hevc(dec)) => {
-            let _ = max_pixels;
             // Parameter sets come from hvcC: the sample holds the picture's NAL units only.
             let mut picture_config = cfg.clone();
             picture_config.nal_units.clear();
             let stream = hevc_annex_b(&picture_config, data)?;
-            let frame = dec.decode_or_skip(&stream);
-            let frame = frame.map_err(|e| decode_error(e, index))?;
-            Ok(frame.map(NativeFrame::U16))
+            decode_sample(dec, &stream, views).map_err(|e| decode_error(e, index))
         }
         #[cfg(feature = "avif")]
         (TrackConfig::Av1(_), TrackDecoder::Av1(decoder)) => {
-            Ok(Some(decoder.decode(data)?.ok_or(Error::Invalid(
+            let frame = decoder.decode(data)?.ok_or(Error::Invalid(
                 "AV1 sequence sample produced no shown frame",
-            ))?))
+            ))?;
+            Ok(Some(Pictures::new(frame)))
         }
         #[cfg(feature = "avif")]
         _ => unreachable!("decoder kind always matches track config"),
@@ -719,32 +896,33 @@ impl GroupJob {
                 return;
             }
             let index = self.first + k;
-            let frame = match &mut decoder {
+            let mut pictures = match &mut decoder {
                 Ok(dec) => {
                     decode_samples_ahead(dec, self.samples[k..].iter().map(Vec::as_slice));
-                    decode_sample_frame(&self.config, dec, data, index, self.max_pixels)
+                    decode_sample_frame(&self.config, dec, data, index, self.views)
                 }
                 Err(e) => Err(decode_setup_error(e)),
             };
-            let alpha_frame = match (&frame, &self.alpha, &mut alpha_decoder) {
-                (Ok(_), Some((cfg, samples)), Some(Ok(dec))) => {
-                    decode_samples_ahead(dec, samples[k..].iter().map(Vec::as_slice));
-                    match decode_sample_frame(cfg, dec, &samples[k], index, self.max_pixels) {
-                        Ok(a) => Some(a),
-                        Err(e) => {
-                            let _ = tx.send((index, Err(e)));
-                            return;
-                        }
+            if let (Ok(pictures), Some((cfg, samples)), Some(dec)) =
+                (&mut pictures, &self.alpha, &mut alpha_decoder)
+            {
+                let alpha = match dec {
+                    Ok(dec) => {
+                        decode_samples_ahead(dec, samples[k..].iter().map(Vec::as_slice));
+                        decode_sample_frame(cfg, dec, &samples[k], index, false)
+                    }
+                    Err(e) => Err(decode_setup_error(e)),
+                };
+                match alpha {
+                    Ok(alpha) => pictures.alpha = Some(alpha.main),
+                    Err(e) => {
+                        let _ = tx.send((index, Err(e)));
+                        return;
                     }
                 }
-                (Ok(_), Some(_), Some(Err(e))) => {
-                    let _ = tx.send((index, Err(decode_setup_error(e))));
-                    return;
-                }
-                _ => None,
-            };
-            let failed = frame.is_err();
-            if tx.send((index, frame.map(|f| (f, alpha_frame)))).is_err() || failed {
+            }
+            let failed = pictures.is_err();
+            if tx.send((index, pictures)).is_err() || failed {
                 return;
             }
         }
@@ -764,7 +942,13 @@ fn decode_setup_error(e: &Error) -> Error {
 impl Parallel {
     /// The decoded frames of the sequence in decoding order, from worker threads, or `None`
     /// when the sequence cannot be split or one thread would do.
-    fn new(track: &Track, alpha: Option<&Track>, bytes: &[u8], options: &Options) -> Option<Self> {
+    fn new(
+        track: &Track,
+        alpha: Option<&Track>,
+        bytes: &[u8],
+        options: &Options,
+        views: bool,
+    ) -> Option<Self> {
         let threads = options.threads();
         let groups = closed_gops(track, bytes)?;
         if let Some(alpha) = alpha
@@ -794,7 +978,10 @@ impl Parallel {
             };
             2 * picture_pixels(track) * (4 + chroma_quarters) / 4
         };
-        let frame_bytes = picture_bytes(track) + alpha.map_or(0, picture_bytes);
+        let layers = layers_of(track);
+        // An alpha layer has no chroma.
+        let pictures = if views { layers.views.len() } else { 1 } + usize::from(layers.alpha);
+        let frame_bytes = picture_bytes(track) * pictures as u64 + alpha.map_or(0, picture_bytes);
         let parallel_budget = if options.max_memory_bytes == 0 {
             PARALLEL_BUDGET_BYTES
         } else {
@@ -810,6 +997,7 @@ impl Parallel {
             todo: groups.into(),
             running: std::collections::VecDeque::new(),
             running_max,
+            views,
         })
     }
 
@@ -848,6 +1036,7 @@ impl Parallel {
                 config: TrackConfig::from_track(track, "sequence")?,
                 samples,
                 alpha: alpha_job,
+                views: self.views,
                 first: range.start,
                 max_pixels,
                 threads: self.group_threads,
@@ -899,14 +1088,45 @@ fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
     }
 }
 
-/// The image of a decoded frame of `track`, at its display size, with optional alpha plane,
-/// converted on up to `threads` threads.
+/// The images of a decoded frame of `track`, one for each view, converted on up to `threads`
+/// threads.
+fn frame_images(pictures: &Pictures, track: &Track, threads: usize) -> Result<Vec<Image>, Error> {
+    let mut images = vec![frame_image(pictures, track, threads)?];
+    for view in &pictures.views {
+        images.push(picture_image(view, track, threads)?);
+    }
+    Ok(images)
+}
+
+/// The image of the first view, which there always is.
+fn first(mut images: Vec<Image>) -> Image {
+    images.swap_remove(0)
+}
+
+fn pixels(images: &[Image]) -> u64 {
+    let pixels = |image: &Image| u64::from(image.width) * u64::from(image.height);
+    images.iter().map(pixels).sum()
+}
+
+/// The image of the first view of a decoded frame of `track`, with its alpha plane if any.
 pub(crate) fn frame_image(
-    frame: &NativeFrame,
-    alpha: Option<&NativeFrame>,
+    pictures: &Pictures,
     track: &Track,
     threads: usize,
 ) -> Result<Image, Error> {
+    let mut image = picture_image(&pictures.main, track, threads)?;
+    if let Some(alpha) = &pictures.alpha {
+        let alpha = alpha.as_view();
+        crate::attach_alpha_view(&mut image, &alpha, alpha.full_range())?;
+        if pictures.premultiplied || track.references.iter().any(|(kind, _)| kind.0 == *b"prem") {
+            crate::unpremultiply(&mut image);
+        }
+    }
+    Ok(image)
+}
+
+/// The image of a decoded picture of `track`, at its display size.
+fn picture_image(frame: &NativeFrame, track: &Track, threads: usize) -> Result<Image, Error> {
     let frame = frame.as_view();
     // The track size is the display size; HEVC may code a slightly larger picture.
     let size = |track: u32, coded: u32| if track == 0 { coded } else { track.min(coded) };
@@ -916,24 +1136,19 @@ pub(crate) fn frame_image(
     if frame.chroma_format() != 0 {
         crate::check_matrix(params.matrix)?;
     }
-    let mut image = frame_view_to_rgba_sized(&frame, params, width, height, threads);
-    if let Some(alpha) = alpha {
-        let alpha = alpha.as_view();
-        crate::attach_alpha_view(&mut image, &alpha, alpha.full_range())?;
-        if track.references.iter().any(|(kind, _)| kind.0 == *b"prem") {
-            crate::unpremultiply(&mut image);
-        }
-    }
-    Ok(image)
+    Ok(frame_view_to_rgba_sized(
+        &frame, params, width, height, threads,
+    ))
 }
 
 impl<'a> TrackFrames<'a> {
     fn new(
         bytes: impl Into<std::borrow::Cow<'a, [u8]>>,
         track: Track,
-        start: usize,
+        whole: bool,
         options: &Options,
         control: Option<DecodeControl>,
+        views: bool,
     ) -> Result<Self, Error> {
         if let Some(c) = &control {
             c.check()?;
@@ -952,8 +1167,8 @@ impl<'a> TrackFrames<'a> {
         }
         // Several groups of pictures at once, when decoding the whole sequence and the frames
         // are shown in decoding's direction (an edit list may show a sample again).
-        let parallel = if start == 0 && order.windows(2).all(|w| rank[w[0]] < rank[w[1]]) {
-            Parallel::new(&track, alpha_track.as_ref(), &bytes, options)
+        let parallel = if whole && order.windows(2).all(|w| rank[w[0]] < rank[w[1]]) {
+            Parallel::new(&track, alpha_track.as_ref(), &bytes, options, views)
         } else {
             None
         };
@@ -961,27 +1176,8 @@ impl<'a> TrackFrames<'a> {
             Some(alpha_track) => {
                 check_track_size(&alpha_track, max_pixels)?;
                 let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
-                let mut alpha_dec =
+                let alpha_dec =
                     new_sequence_decoder(&alpha_cfg, max_pixels, threads, control.as_ref())?;
-                if start > 0 && !alpha_track.samples[start].sync {
-                    let alpha_start = alpha_track.samples[..=start]
-                        .iter()
-                        .rposition(|s| s.sync)
-                        .ok_or(Error::Invalid("no keyframe before the alpha frame"))?;
-                    for i in alpha_start..start {
-                        if let Some(c) = &control {
-                            c.check()?;
-                        }
-                        let data = alpha_track.sample_data(&bytes, i)?;
-                        let _ = decode_sample_frame_or_skip(
-                            &alpha_cfg,
-                            &mut alpha_dec,
-                            data,
-                            i,
-                            max_pixels,
-                        )?;
-                    }
-                }
                 Some((alpha_track, alpha_dec))
             }
             None => None,
@@ -989,6 +1185,7 @@ impl<'a> TrackFrames<'a> {
         let last = track.samples.len().saturating_sub(1);
         Ok(Self {
             parallel,
+            views,
             max_pixels,
             threads,
             control,
@@ -998,7 +1195,7 @@ impl<'a> TrackFrames<'a> {
             track,
             decoder,
             alpha,
-            next: start,
+            next: 0,
             last,
             decoded: 0,
             shown: 0,
@@ -1010,13 +1207,19 @@ impl<'a> TrackFrames<'a> {
     /// Restarts decoding at the keyframe before `sample` (one for its alpha plane too), then
     /// decodes up to it, so that `sample` is decoded next.
     fn rewind(&mut self, sample: usize) -> Result<(), Error> {
-        let is_sync = |track: &Track, i: usize| track.samples[i].sync;
-        let start = (0..=sample)
-            .rev()
-            .find(|&i| {
-                is_sync(&self.track, i) && self.alpha.as_ref().is_none_or(|(t, _)| is_sync(t, i))
-            })
-            .ok_or(Error::Invalid("no keyframe before the frame"))?;
+        for _ in self.restart(sample)?..sample {
+            self.decode_next(false)?;
+        }
+        Ok(())
+    }
+
+    /// Restarts decoding at the keyframe from which `sample` can be decoded, and returns it.
+    fn restart(&mut self, sample: usize) -> Result<usize, Error> {
+        let data = self.track.sample_data(&self.bytes, sample)?;
+        let start = start_of(&self.track, data, sample, |i| {
+            let alpha = self.alpha.as_ref();
+            self.track.samples[i].sync && alpha.is_none_or(|(t, _)| t.samples[i].sync)
+        })?;
         let alpha = self
             .alpha
             .as_mut()
@@ -1033,14 +1236,12 @@ impl<'a> TrackFrames<'a> {
         self.pending.clear();
         self.pending_pixels = 0;
         self.next = start;
-        for _ in start..sample {
-            self.decode_next(false)?;
-        }
-        Ok(())
+        Ok(start)
     }
 
-    /// Decodes the next sample; converts it to an image when `convert`.
-    fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, Error> {
+    /// Decodes the next sample; converts it to images when `convert`. There is none for a picture
+    /// to skip, whose references come before the start of decoding.
+    fn decode_next(&mut self, convert: bool) -> Result<Vec<Image>, Error> {
         if let Some(c) = &self.control {
             c.check()?;
         }
@@ -1057,8 +1258,8 @@ impl<'a> TrackFrames<'a> {
             &mut self.decoder,
             samples(&self.track, &self.bytes, index, self.last),
         );
-        let Some(frame) =
-            decode_sample_frame_or_skip(&config, &mut self.decoder, data, index, self.max_pixels)?
+        let Some(mut pictures) =
+            decode_sample_frame_or_skip(&config, &mut self.decoder, data, index, self.views)?
         else {
             if let Some((alpha_track, alpha_dec)) = &mut self.alpha {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
@@ -1067,43 +1268,25 @@ impl<'a> TrackFrames<'a> {
                     alpha_dec,
                     samples(alpha_track, &self.bytes, index, self.last),
                 );
-                let _ = decode_sample_frame_or_skip(
-                    &alpha_cfg,
-                    alpha_dec,
-                    alpha_data,
-                    index,
-                    self.max_pixels,
-                )?;
+                let _ =
+                    decode_sample_frame_or_skip(&alpha_cfg, alpha_dec, alpha_data, index, false)?;
             }
-            return self.decode_next(convert);
+            return Ok(Vec::new());
         };
-        let alpha_frame = match &mut self.alpha {
-            Some((alpha_track, alpha_dec)) => {
-                let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
-                let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
-                decode_samples_ahead(
-                    alpha_dec,
-                    samples(alpha_track, &self.bytes, index, self.last),
-                );
-                Some(decode_sample_frame(
-                    &alpha_cfg,
-                    alpha_dec,
-                    alpha_data,
-                    index,
-                    self.max_pixels,
-                )?)
-            }
-            None => None,
-        };
+        if let Some((alpha_track, alpha_dec)) = &mut self.alpha {
+            let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
+            let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
+            decode_samples_ahead(
+                alpha_dec,
+                samples(alpha_track, &self.bytes, index, self.last),
+            );
+            let alpha = decode_sample_frame(&alpha_cfg, alpha_dec, alpha_data, index, false)?;
+            pictures.alpha = Some(alpha.main);
+        }
         if convert {
-            Ok(Some(frame_image(
-                &frame,
-                alpha_frame.as_ref(),
-                &self.track,
-                self.threads,
-            )?))
+            frame_images(&pictures, &self.track, self.threads)
         } else {
-            Ok(None)
+            Ok(Vec::new())
         }
     }
 
@@ -1126,21 +1309,18 @@ impl<'a> TrackFrames<'a> {
             )?;
             return Some((
                 index,
-                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), &self.track, self.threads)),
+                result.and_then(|p| frame_images(&p, &self.track, self.threads)),
             ));
         }
         if self.next >= self.track.samples.len() {
             return None;
         }
         let index = self.next;
-        Some((index, self.decode_next(true).map(|i| i.expect("converted"))))
+        Some((index, self.decode_next(true)))
     }
-}
 
-impl Iterator for TrackFrames<'_> {
-    type Item = Result<Image, Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// The next frame in display order, without images when it had to be skipped.
+    fn next_shown(&mut self) -> Option<Result<Vec<Image>, Error>> {
         let &sample = self.order.get(self.shown)?;
         if let Some(c) = &self.control
             && let Err(e) = c.check()
@@ -1160,22 +1340,22 @@ impl Iterator for TrackFrames<'_> {
         // Decode in decoding order until the frame shown next is ready.
         loop {
             if let Some(k) = self.pending.iter().position(|(i, _)| *i == sample) {
-                let image = self.pending.swap_remove(k).1;
-                self.pending_pixels -= u64::from(image.width) * u64::from(image.height);
+                let images = self.pending.swap_remove(k).1;
+                self.pending_pixels -= pixels(&images);
                 if let Some(c) = &self.control {
                     c.report(self.shown, self.order.len());
                 }
-                return Some(Ok(image));
+                return Some(Ok(images));
             }
             match self.next_decoded() {
                 None => return Some(Err(Error::Invalid("frame missing from the decoding order"))),
                 // Keep it only if it is shown later in this pass: not a frame left out by the
                 // edit list or by `ctts`, nor one shown again later after a rewind.
-                Some((index, Ok(image))) => {
+                Some((index, Ok(images))) => {
                     let rank = self.rank[index];
                     if index == sample || (rank != usize::MAX && rank > self.rank[sample]) {
-                        self.pending_pixels += u64::from(image.width) * u64::from(image.height);
-                        self.pending.push((index, image));
+                        self.pending_pixels += pixels(&images);
+                        self.pending.push((index, images));
                         // `ctts` can put the last frame first: every other one would be held,
                         // and each lookup in `pending` would scan them all.
                         if self.pending_pixels > self.max_pixels.saturating_mul(4)
@@ -1193,6 +1373,20 @@ impl Iterator for TrackFrames<'_> {
                     self.shown = self.order.len();
                     return Some(Err(e));
                 }
+            }
+        }
+    }
+}
+
+impl Iterator for TrackFrames<'_> {
+    type Item = Result<Vec<Image>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let images = self.next_shown()?;
+            // The first pictures of a sequence cut out of a longer one can lack their references.
+            if !images.as_ref().is_ok_and(Vec::is_empty) {
+                return Some(images);
             }
         }
     }
@@ -1270,10 +1464,11 @@ mod tests {
         .unwrap();
         let t = main_track(&bytes).unwrap().unwrap();
         let options = |n| Options::new().with_max_threads(n);
-        assert!(Parallel::new(&t, None, &bytes, &options(2)).is_some());
+        assert!(Parallel::new(&t, None, &bytes, &options(2), false).is_some());
         // One thread, or a single frame decoded from its keyframe: sequential.
-        assert!(Parallel::new(&t, None, &bytes, &options(1)).is_none());
-        let frames = TrackFrames::new(bytes.as_slice(), t, 5, &options(4), None).unwrap();
+        assert!(Parallel::new(&t, None, &bytes, &options(1), false).is_none());
+        let frames =
+            TrackFrames::new(bytes.as_slice(), t, false, &options(4), None, false).unwrap();
         assert!(frames.parallel.is_none());
         for name in [
             "sea1_animation.heic",
@@ -1304,13 +1499,14 @@ mod tests {
             let frames = TrackFrames::new(
                 bytes.as_slice(),
                 track,
-                0,
+                true,
                 &Options::new().with_max_threads(4),
                 None,
+                false,
             )
             .unwrap();
             let parallel = frames.parallel.is_some();
-            let images: Vec<Image> = frames.collect::<Result<_, _>>().unwrap();
+            let images: Vec<Vec<Image>> = frames.collect::<Result<_, _>>().unwrap();
             (images, parallel)
         };
         let (all, _) = decode(plain.clone());
@@ -1332,8 +1528,35 @@ mod tests {
         edited.edits = vec![ahead, again];
         let (images, parallel) = decode(edited);
         assert!(!parallel);
-        let expected: Vec<Image> = [10, 11, 12, 13, 2, 3].map(|k| all[k].clone()).into();
+        let expected: Vec<Vec<Image>> = [10, 11, 12, 13, 2, 3].map(|k| all[k].clone()).into();
         assert_eq!(images, expected);
+    }
+
+    /// The first pictures shown after a keyframe can refer to those before it: a video cut there
+    /// lacks them, and starts with the keyframe.
+    #[test]
+    fn a_video_cut_at_an_open_group_skips_what_it_cannot_show() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/mv_hevc.mov");
+        let bytes = std::fs::read(path).unwrap();
+        let plain = main_track(&bytes).unwrap().unwrap();
+        let start = plain.samples.iter().rposition(|s| s.sync).unwrap();
+        let options = Options::new().with_max_threads(4);
+        let decode = |track: Track| {
+            let frames = TrackFrames::new(&bytes[..], track, true, &options, None, true).unwrap();
+            frames.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let all = decode(plain.clone());
+        let mut cut = plain;
+        cut.samples.drain(..start);
+        cut.edits.clear();
+        let shown = cut.samples.len();
+        let images = decode(cut.clone());
+        assert!(images.len() < shown && !images.is_empty());
+        assert_eq!(images, all[all.len() - images.len()..]);
+        let mut frames = TrackFrames::new(&bytes[..], cut, false, &options, None, true).unwrap();
+        frames.restart(1).unwrap();
+        frames.decode_next(false).unwrap();
+        assert!(frames.decode_next(true).unwrap().is_empty());
     }
 
     #[test]
@@ -1361,7 +1584,8 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
         let bytes = std::fs::read(path).unwrap();
         let options = Options::new().with_max_threads(1);
-        let mut frames = TrackFrames::new(&bytes[..], test_track(), 0, &options, None).unwrap();
+        let mut frames =
+            TrackFrames::new(&bytes[..], test_track(), true, &options, None, false).unwrap();
         assert!(frames.next().unwrap().is_ok());
         frames.decoded = 1 << 17;
         assert!(frames.any(|frame| frame.is_err()));
@@ -1382,8 +1606,10 @@ mod tests {
                 .map(|kind| (FourCC(*kind), vec![alpha.id]));
             track.references.extend(references);
             let options = Options::new().with_max_threads(threads);
-            let frames = TrackFrames::new(&bytes[..], track, 0, &options, None).unwrap();
-            frames.map(Result::unwrap).collect::<Vec<_>>()
+            let frames = TrackFrames::new(&bytes[..], track, true, &options, None, false).unwrap();
+            frames
+                .map(|images| first(images.unwrap()))
+                .collect::<Vec<_>>()
         };
         for threads in [1, 4] {
             let (stored, divided) = (decode(&[], threads), decode(&[*b"prem"], threads));
