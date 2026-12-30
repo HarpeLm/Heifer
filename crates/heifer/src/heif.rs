@@ -3723,7 +3723,7 @@ impl GridTransform {
 
 /// The transforms of an image of `size` as one crop, if any, then one turn: a file can ask for
 /// hundreds of them, which would each copy the image.
-fn fold_transforms<'a>(
+pub(crate) fn fold_transforms<'a>(
     size: (u32, u32),
     transforms: impl Iterator<Item = &'a Property>,
 ) -> Result<(Option<Crop>, GridTransform), Error> {
