@@ -146,9 +146,18 @@ impl SequenceDecoder {
     pub fn decode(&mut self, _stream: &[u8]) -> Result<Frame, Error> {
         Err(Error)
     }
-    pub fn decode_or_skip(&mut self, _stream: &[u8]) -> Result<Option<Frame>, Error> {
-        Err(Error)
-    }
+}
+
+pub fn layers_of(_track: &heifer_isobmff::track::Track) -> crate::sequence::Layers {
+    Default::default()
+}
+
+pub fn decode_sample(
+    _decoder: &mut SequenceDecoder,
+    _stream: &[u8],
+    _views: bool,
+) -> Result<Option<crate::sequence::Pictures>, Error> {
+    Err(Error)
 }
 
 pub fn decode_error(e: Error, _index: usize) -> crate::Error {
