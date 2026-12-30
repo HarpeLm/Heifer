@@ -12,7 +12,7 @@ use heifer_isobmff::{HeifFile, ItemId};
 
 use super::{HdrImage, Linearizer, Transfer};
 use crate::{
-    DecodeControl, Error, Options, Region, decode_item_controlled, decode_item_with,
+    DecodeControl, Error, Options, Region, Sample, decode_item_controlled, decode_item_with,
     decode_region_item,
 };
 
@@ -52,6 +52,26 @@ pub(super) fn decode_controlled(
     let Ok(Some(gain)) = find(file) else {
         return Ok(None);
     };
+    let decode = if super::has_8_bits(file, gain.base) {
+        decode_with::<u8>
+    } else {
+        decode_with::<u16>
+    };
+    decode(file, options, max_headroom, region, control, gain, failed)
+}
+
+/// Decodes the base image of `gain`, whose samples fit in `S`, and applies the gain map.
+fn decode_with<S: Sample>(
+    file: &HeifFile<'_>,
+    options: &Options,
+    max_headroom: f32,
+    region: Option<Region>,
+    control: Option<&DecodeControl>,
+    gain: GainMap,
+    failed: &mut bool,
+) -> Result<Option<HdrImage>, Error> {
+    let map_options = &super::beside_linear::<u16>(options);
+    let options = &super::beside_linear::<S>(options);
     let (primaries, transfer) = match crate::nclx(file, gain.base)? {
         Some((primaries, transfer)) => (primaries, Transfer::from_nclx(Some(transfer))),
         None => (1, Transfer::from_nclx(None)),
@@ -67,10 +87,10 @@ pub(super) fn decode_controlled(
         None
     };
     let base = match region {
-        Some(r) => decode_region_item::<u16>(file, gain.base, r, options, control)?,
+        Some(r) => decode_region_item::<S>(file, gain.base, r, options, control)?,
         None => decode_item_controlled(file, gain.base, 0, options, control)?,
     };
-    let map = decode_item_controlled(file, gain.map, 0, options, control);
+    let map = decode_item_controlled(file, gain.map, 0, map_options, control);
     let Some(map) = super::optional(map, failed)? else {
         return Ok(None);
     };
@@ -347,8 +367,8 @@ impl Reader<'_> {
 
 /// Applies the gain map to the base image, towards the alternate rendition, as far as
 /// `max_headroom` allows. `primaries` and `transfer` are those of the base image.
-fn apply(
-    base: crate::Image,
+fn apply<S: Sample>(
+    base: crate::Image<S>,
     map: crate::Image,
     metadata: Metadata,
     max_headroom: f32,
@@ -381,7 +401,7 @@ fn apply(
     let mut data = Vec::with_capacity(base.width as usize * base.height as usize * 3);
     for (index, pixel) in base.data.chunks_exact(4).enumerate() {
         let (x, y) = (index as u32 % base.width, index as u32 / base.width);
-        let source = linearizer.apply([pixel[0], pixel[1], pixel[2]]);
+        let source = linearizer.apply([pixel[0], pixel[1], pixel[2]].map(S::to_u16));
         let mut working = if metadata.use_base_color_space {
             source
         } else {
@@ -636,7 +656,7 @@ mod tests {
 
     #[test]
     fn applies_iso_gain_map_with_display_headroom_limit() {
-        let base = crate::Image::new(1, 1, 8, false, vec![128, 128, 128, 255]);
+        let base = crate::Image::new(1, 1, 8, false, vec![128_u8, 128, 128, 255]);
         let map = crate::Image::new(1, 1, 8, false, vec![255, 255, 255, 255]);
         let metadata = parse_metadata(&tmap_payload()).unwrap();
 
@@ -660,7 +680,7 @@ mod tests {
 
     #[test]
     fn applies_backward_iso_gain_map_from_hdr_base_to_sdr() {
-        let base = crate::Image::new(1, 1, 8, false, vec![128, 128, 128, 255]);
+        let base = crate::Image::new(1, 1, 8, false, vec![128_u8, 128, 128, 255]);
         let map = crate::Image::new(1, 1, 8, false, vec![255, 255, 255, 255]);
         let mut metadata = parse_metadata(&tmap_payload()).unwrap();
         metadata.base_headroom = 2.0;
@@ -675,7 +695,7 @@ mod tests {
 
     #[test]
     fn applies_per_channel_iso_gain_values() {
-        let base = crate::Image::new(1, 1, 8, false, vec![255, 255, 255, 255]);
+        let base = crate::Image::new(1, 1, 8, false, vec![255_u8, 255, 255, 255]);
         let map = crate::Image::new(1, 1, 8, false, vec![0, 128, 255, 255]);
         let mut metadata = parse_metadata(&tmap_payload()).unwrap();
         metadata.multichannel = true;
