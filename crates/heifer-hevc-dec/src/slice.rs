@@ -325,7 +325,10 @@ impl SliceHeader {
             };
             let pic_output_flag = !pps.output_flag_present_flag || r.flag()?;
             let colour_plane_id = if sps.separate_colour_plane_flag {
-                r.bits(2)? as u8
+                match r.bits(2)? as u8 {
+                    3 => return Err(Error::Invalid("colour_plane_id out of range")),
+                    id => id,
+                }
             } else {
                 0
             };
