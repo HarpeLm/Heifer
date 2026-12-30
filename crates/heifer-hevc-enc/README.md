@@ -10,7 +10,7 @@ WebAssembly. The pictures are reconstructed with the code of
 [`heifer-hevc-dec`](https://crates.io/crates/heifer-hevc-dec), so the decoder reproduces them
 exactly.
 
-Part of [Heifer](https://github.com/HarpeLm/Heifer). To write HEIC files, use the
+Part of [Heifer](https://github.com/memsafe-codecs/Heifer). To write HEIC files, use the
 [`heifer`](https://crates.io/crates/heifer) crate.
 
 ```rust
