@@ -239,7 +239,7 @@ mod tests {
             );
             for l in 0..2 {
                 let block = (2, 2, w, h);
-                let plane = &planes[l];
+                let plane = &&planes[l][..];
                 predict_from_plane(
                     plane, SIZE, bit_depth, c, block, mv[l], sub, &mut rows, &mut p[l],
                 );
