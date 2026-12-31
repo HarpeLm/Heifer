@@ -227,6 +227,10 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
 | `row_terms` en une passe (`color-02`) ; boucle 4:4:4 fusionnée (`color-03`) | -0,4 %, +2,2 % à 10 threads ; dans le bruit | | |
+| Produit de la luminance en 16 bits dans la boucle par ligne (2026-12-31) | M5 0 | | |
+| Lignes converties par blocs de 16 ou 32 pixels, sur M5 (2026-12-31) | +11 à +36 % | LLVM vectorise mieux la boucle entière pour ARM | gardé sur x86-64 sans AVX2 : -5 à -7 % sur la lecture entière |
+| Couleurs agrandies par groupes de 4, par blocs, ou en deux boucles (milieux, puis mélange) (2026-12-31) | M5 +3 à +9 %, +43 à +58 %, +2 à +4 % | sur x86-64, LLVM n'écrit plus de vecteurs dans les deux premiers cas, et des vecteurs de 2 valeurs dans la boucle actuelle | une forme que LLVM lit par 4 valeurs sur SSE2 : 6 % du temps y passe |
+| Image de sortie effacée par petits groupes de lignes, juste avant de les écrire, sur 1 thread (2026-12-31) | Linux -3 %, M5 0 à +1 % | macOS donne de la mémoire déjà effacée | 30 lignes de plus, non gardé |
 
 ## AV1, encodeur
 
@@ -327,6 +331,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Blocs de 4 et 2 colonnes par groupes de lignes, pour remplir des vecteurs de 8 (2026-12-31) | trois fois plus lent sur ces boucles | les valeurs sont rassemblées une par une | |
 | Coefficients des filtres d'interpolation passés par référence, au lieu d'un registre (2026-12-31) | -10 à -20 % sur les boucles seules, mais 0 sur les vidéos (M5) ; filtres à 4 coefficients +100 % | en 8 coefficients, les boucles pèsent trop peu ; en 4, LLVM ne vectorise plus | |
 | Poids explicites lus dans la table pour chaque plan, au lieu d'une copie par bloc (2026-12-31) | +0,3 à +1,5 % | non cherchée | |
+| Mémoire des images dont plus rien ne dépend donnée aux suivantes, sur x86-64 (2026-12-31) | 0 | non cherchée ; sur M5, -0,1 à -0,8 % | gardé pour M5 |
 
 ## HEIC, encodeur
 
