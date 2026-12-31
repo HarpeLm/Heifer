@@ -192,3 +192,55 @@ fn pictures_of_8_bits_come_in_8_bits() {
         }
     }
 }
+
+/// The lines around each row, and the row below, are those of the whole picture.
+#[test]
+fn lines_are_lent_where_they_were_decoded() {
+    let line = |view: &DecodedFrameView<'_>, c: usize, y: u32| -> Vec<u16> {
+        fn cut<T: Copy + Into<u16>>(plane: &[T], stride: u32, x: u32, y: u32, w: u32) -> Vec<u16> {
+            let line = &plane[(y * stride + x) as usize..][..w as usize];
+            line.iter().map(|&v| v.into()).collect()
+        }
+        let crop = view.crop();
+        let (x, y, w) = (crop.x[c], crop.y[c] + y, crop.widths[c]);
+        match view {
+            DecodedFrameView::U8(frame, _) => cut(&frame.planes[c], frame.widths[c], x, y, w),
+            DecodedFrameView::U16(frame, _) => cut(&frame.planes[c], frame.widths[c], x, y, w),
+        }
+    };
+    let mut rest: &[u8] = include_bytes!("../tests/data/generated.bin");
+    let (mut lent, mut wide, mut cropped) = (0, 0, 0);
+    while let Some((length, tail)) = rest.split_first_chunk() {
+        let (stream, tail) = tail[8..].split_at(u32::from_be_bytes(*length) as usize);
+        rest = tail;
+        let mut decoder = SequenceDecoder::new(HASHED.with_max_threads(4));
+        for unit in access_units(stream) {
+            decoder.decode_ahead(unit);
+            let Ok(Some(picture)) = decoder.decode_native_or_skip(unit) else {
+                continue;
+            };
+            let (crop, whole) = (picture.crop(), picture.view());
+            cropped += usize::from(crop.y[0] > 0);
+            wide += usize::from(matches!(whole, DecodedFrameView::U16(..)));
+            for row in 0..crop.heights[0] {
+                let (view, first, end) = picture.view_at(row);
+                assert!(first <= row && row < end);
+                assert_eq!(view.height(), crop.heights[0] - first);
+                lent += usize::from(first > 0);
+                for c in (0..3).filter(|&c| crop.widths[c] > 0) {
+                    let sub = crop.heights[0].div_ceil(crop.heights[c]);
+                    assert_eq!(first % sub, 0);
+                    for y in [row / sub, row / sub + 1] {
+                        if y < crop.heights[c] {
+                            assert_eq!(line(&view, c, y - first / sub), line(&whole, c, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        lent > 0 && wide > 0 && cropped > 0,
+        "{lent} {wide} {cropped}"
+    );
+}
