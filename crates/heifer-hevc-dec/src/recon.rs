@@ -111,11 +111,12 @@ sum!(i32, |v, residual, max| T::from_clamped(v + residual, max));
 /// Values of a block of [`Reconstructor::predict_samples`]: the prediction, then its neighbours.
 const PREDICTED: usize = 32 * 32 + 2 * (4 * 32 + 1);
 
-/// The prediction of a block, made by an encoder or by the decoder.
+/// The prediction of a block, made by an encoder or by the decoder, or already in the picture.
 #[derive(Clone, Copy)]
 enum Prediction<'a> {
     Wide(&'a [i32]),
     Narrow(&'a [u16]),
+    InPicture,
 }
 
 /// Sample storage abstraction shared between 8-bit (`u8`) and wide (`u16`) decoded pictures.
@@ -2042,6 +2043,38 @@ fn store_block_of<const N: usize, T: PlaneSample, V: Sum, R: Residual>(
     }
 }
 
+/// Adds a residual to the `n`×`n` prediction at the start of `block`, whose rows are `stride`
+/// samples apart.
+fn add_block<T: PlaneSample>(n: usize, block: &mut [T], stride: usize, residual: &[i32], max: i32) {
+    match n {
+        4 => add_block_of::<4, T, _>(block, stride, residual, max),
+        8 => add_block_of::<8, T, _>(block, stride, residual, max),
+        16 => add_block_of::<16, T, _>(block, stride, residual, max),
+        _ => add_block_of::<32, T, _>(block, stride, residual, max),
+    }
+}
+
+/// [`add_block`] for one size, which the compiler vectorizes.
+fn add_block_of<const N: usize, T: PlaneSample, R: Residual>(
+    block: &mut [T],
+    stride: usize,
+    residual: &[R],
+    max: i32,
+) {
+    for (y, r) in residual.as_chunks::<N>().0[..N].iter().enumerate() {
+        let row = &mut block[y * stride..][..N];
+        if max < 1 << 15 {
+            for x in 0..N {
+                row[x] = T::from_sum(row[x].to_i32() as u16, r[x].into(), max);
+            }
+        } else {
+            for x in 0..N {
+                row[x] = row[x].to_i32().add_residual(r[x].into(), max);
+            }
+        }
+    }
+}
+
 /// Reference samples of an intra-predicted block, from
 /// [`Reconstructor::intra_references`].
 #[derive(Debug, Clone)]
@@ -3904,11 +3937,13 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         self.predict_with(c, n, tb.intra_mode, bypass, refs, smoothed, pred);
     }
 
-    /// Predicts an intra block of at most 10 bits and adds its residual, in 16 bits: beyond, the
-    /// samples are the smallest or the largest anyway.
+    /// Predicts a block of at most 10 bits, unless it is an inter one, already predicted, and adds
+    /// its residual, in 16 bits: beyond, the samples are the smallest or the largest anyway.
     fn transformed_block<const N: usize>(&mut self, tb: &TransformBlock<'_>, d: &[i32], max: i32) {
         let mut predicted = std::mem::take(&mut self.predicted);
-        self.predict_samples(tb, &mut predicted);
+        if !tb.inter {
+            self.predict_samples(tb, &mut predicted);
+        }
         let mut residual = [[0i16; N]; N];
         let out = residual.as_flattened_mut();
         let c = usize::from(tb.c_idx);
@@ -3916,7 +3951,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let [cols, rows] =
             [tb.coeff_bounds.0, tb.coeff_bounds.1].map(|n| usize::from(n).clamp(1, N));
         match N {
-            4 if c == 0 => inverse_2d::<4, false, _>(&DST4, d, &mut [0; 16], 4, 4, shift, out),
+            4 if c == 0 && !tb.inter => {
+                inverse_2d::<4, false, _>(&DST4, d, &mut [0; 16], 4, 4, shift, out);
+            }
             4 => inverse_2d::<4, true, _>(&DCT4, d, &mut [0; 16], rows, cols, shift, out),
             8 => inverse_2d::<8, true, _>(&DCT8, d, &mut [], rows, cols, shift, out),
             16 => inverse_2d::<16, true, _>(&DCT16, d, &mut [], rows, cols, shift, out),
@@ -3925,13 +3962,12 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let stride = self.frame.widths()[c] as usize;
         let start = (tb.y as usize - self.first[c]) * stride + tb.x as usize;
         let block = &mut self.frame.plane_mut(c)[start..];
-        store_block_of::<N, _, _, _>(
-            block,
-            stride,
-            &predicted,
-            Some(residual.as_flattened()),
-            max,
-        );
+        let residual = residual.as_flattened();
+        if tb.inter {
+            add_block_of::<N, _, _>(block, stride, residual, max);
+        } else {
+            store_block_of::<N, _, _, _>(block, stride, &predicted, Some(residual), max);
+        }
         self.predicted = predicted;
     }
 
@@ -3965,17 +4001,14 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 }
             }
             if c == 0 {
-                if !(tb.inter && self.pps.constrained_intra_pred_flag) {
-                    self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
-                }
-                self.mark_edges(tb.x, tb.y, n as u32, n as u32);
+                self.mark_block(tb);
             }
             return;
         }
         if let Some(coeffs) = tb.coeffs
             && cfg!(target_arch = "x86_64")
             && prediction.is_none()
-            && !(tb.inter || ccp || tb.transform_skip)
+            && !(ccp || tb.transform_skip)
             && tb.scaled
             && max < 1 << 10
         {
@@ -3986,8 +4019,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 _ => self.transformed_block::<32>(tb, coeffs, max),
             }
             if c == 0 {
-                self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
-                self.mark_edges(tb.x, tb.y, n as u32, n as u32);
+                self.mark_block(tb);
+                self.mark_coded(tb);
             }
             return;
         }
@@ -3999,18 +4032,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let residual = &mut residual[..n * n];
         let prediction = match prediction {
             Some(p) => Prediction::Wide(&p[..n * n]),
-            None if tb.inter => {
-                // Motion compensation already wrote the prediction into the picture.
-                let stride = self.frame.widths()[c] as usize;
-                let plane = self.frame.plane(c);
-                for (y, row) in pred[..n * n].chunks_exact_mut(n).enumerate() {
-                    let start = (tb.y as usize + y) * stride + tb.x as usize;
-                    for (o, &v) in row.iter_mut().zip(&plane[start..start + n]) {
-                        *o = v.to_i32();
-                    }
-                }
-                Prediction::Wide(pred)
-            }
+            None if tb.inter => Prediction::InPicture,
             None if max < 1 << 10 => {
                 self.predict_samples(tb, &mut predicted);
                 Prediction::Narrow(&predicted)
@@ -4029,16 +4051,23 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         match prediction {
             Prediction::Wide(p) => store_block(n, block, stride, p, Some(residual), max),
             Prediction::Narrow(p) => store_block(n, block, stride, p, Some(residual), max),
+            Prediction::InPicture => add_block(n, block, stride, residual, max),
         }
         (self.scratch, self.predicted) = (scratch, predicted);
         if c == 0 {
-            // With constrained intra prediction, inter samples are never intra references.
-            if !(tb.inter && self.pps.constrained_intra_pred_flag) {
-                self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
-            }
-            self.mark_edges(tb.x, tb.y, n as u32, n as u32);
+            self.mark_block(tb);
             self.mark_coded(tb);
         }
+    }
+
+    /// Marks a luma transform block for intra prediction and the deblocking filter.
+    fn mark_block(&mut self, tb: &TransformBlock<'_>) {
+        let n = 1 << tb.log2_size;
+        // With constrained intra prediction, inter samples are never intra references.
+        if !(tb.inter && self.pps.constrained_intra_pred_flag) {
+            self.mark_decoded(tb.x, tb.y, n, n);
+        }
+        self.mark_edges(tb.x, tb.y, n, n);
     }
 
     /// Marks a luma transform block that has coefficients. The edges of intra blocks are filtered
