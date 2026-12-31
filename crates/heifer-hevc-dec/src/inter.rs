@@ -637,12 +637,14 @@ pub(crate) trait Prediction: Copy + Default {
 pub(crate) trait Goal {
     /// [`Prediction::interpolate`] to it.
     fn interpolate<const TAPS: usize, T: PlaneSample>(
-        self,
+        &mut self,
         src: &[T],
         stride: usize,
         fraction: Fraction,
         filters: &[[i32; TAPS]],
     );
+    /// The next rows go after `count` rows of `w` samples.
+    fn skip(&mut self, count: usize, w: usize);
 }
 
 /// The block is kept, to be weighted afterwards.
@@ -654,13 +656,18 @@ pub(crate) struct Kept<'a, P> {
 impl<P: Prediction> Goal for Kept<'_, P> {
     #[inline]
     fn interpolate<const TAPS: usize, T: PlaneSample>(
-        self,
+        &mut self,
         src: &[T],
         stride: usize,
         fraction: Fraction,
         filters: &[[i32; TAPS]],
     ) {
         P::interpolate(src, stride, fraction, filters, self.rows, self.out);
+    }
+
+    #[inline]
+    fn skip(&mut self, count: usize, w: usize) {
+        self.out = &mut std::mem::take(&mut self.out)[count * w..];
     }
 }
 
@@ -784,15 +791,16 @@ fn filter<const TAPS: usize, T: Copy>(
 
 /// The samples of a component of a reference picture.
 pub(crate) trait Lines<T> {
-    /// The samples from line `y` on, if `count` lines follow each other in memory.
-    fn from(&self, y: usize, count: usize, stride: usize) -> Option<&[T]>;
+    /// The samples from line `y` on, and how many of the `count` lines asked for follow each other in
+    /// memory: all of them, or more than the filters read for a sample.
+    fn from(&self, y: usize, count: usize, stride: usize) -> (&[T], usize);
     fn line(&self, y: usize, stride: usize) -> &[T];
 }
 
 impl<T> Lines<T> for &[T] {
     #[inline]
-    fn from(&self, y: usize, _count: usize, stride: usize) -> Option<&[T]> {
-        Some(&self[y * stride..])
+    fn from(&self, y: usize, count: usize, stride: usize) -> (&[T], usize) {
+        (&self[y * stride..], count)
     }
 
     #[inline]
@@ -810,17 +818,18 @@ fn clamped_area<T: PlaneSample>(
     width: usize,
     area: &mut [T],
 ) {
-    let (max_x, max_y) = (stride as i64 - 1, plane_h as i64 - 1);
-    let inside_x = x0 >= 0 && x0 as usize + width <= stride;
+    // The columns of the area before the plane, and those up to its end.
+    let left = (-x0).clamp(0, width as i64) as usize;
+    let right = (stride as i64 - x0).clamp(left as i64, width as i64) as usize;
+    let inside = (x0 + left as i64).clamp(0, stride as i64) as usize;
     for (r, dst) in area.chunks_exact_mut(width).enumerate() {
-        let line = plane.line((y0 + r as i64).clamp(0, max_y) as usize, stride);
-        if inside_x {
-            dst.copy_from_slice(&line[x0 as usize..x0 as usize + width]);
-        } else {
-            for (c, o) in dst.iter_mut().enumerate() {
-                *o = line[(x0 + c as i64).clamp(0, max_x) as usize];
-            }
-        }
+        let line = plane.line(
+            (y0 + r as i64).clamp(0, plane_h as i64 - 1) as usize,
+            stride,
+        );
+        dst[..left].fill(line[0]);
+        dst[left..right].copy_from_slice(&line[inside..][..right - left]);
+        dst[right..].fill(line[stride - 1]);
     }
 }
 
@@ -835,7 +844,7 @@ fn interpolate<const TAPS: usize, T: PlaneSample>(
     (xi, yi): (i64, i64),
     fraction: Fraction,
     filters: &[[i32; TAPS]],
-    goal: impl Goal,
+    mut goal: impl Goal,
 ) {
     let before = (TAPS / 2 - 1) as i64;
     // The block and the filter margins. When they lie inside the plane (most blocks), the plane
@@ -843,11 +852,21 @@ fn interpolate<const TAPS: usize, T: PlaneSample>(
     let (sw, sh) = (fraction.w + TAPS - 1, fraction.h + TAPS - 1);
     let (x0, y0) = (xi - before, yi - before);
     let inside = x0 >= 0 && y0 >= 0 && x0 as usize + sw <= stride && y0 as usize + sh <= plane_h;
-    let src = inside
-        .then(|| plane.from(y0 as usize, sh, stride))
-        .flatten();
-    if let Some(src) = src {
-        goal.interpolate(&src[x0 as usize..], stride, fraction, filters);
+    if inside {
+        let mut fraction = fraction;
+        let mut y = y0 as usize;
+        loop {
+            let left = fraction.h;
+            let (src, lines) = plane.from(y, left + TAPS - 1, stride);
+            fraction.h = lines - (TAPS - 1);
+            goal.interpolate(&src[x0 as usize..], stride, fraction, filters);
+            if fraction.h == left {
+                break;
+            }
+            goal.skip(fraction.h, fraction.w);
+            y += fraction.h;
+            fraction.h = left - fraction.h;
+        }
     } else {
         let (mut small, mut large);
         let area = if sw * sh <= 23 * 23 {
