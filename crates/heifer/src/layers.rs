@@ -1,7 +1,6 @@
 //! HEVC videos made of several layers: the second one holds the transparency of the pictures
 //! (`hevc_alpha.mov` of Apple devices), or what the other eye sees (MV-HEVC, spatial videos).
 
-use heifer_hevc_dec::decoder::DecodedFrame;
 use heifer_hevc_dec::{AlphaChannelInfo, Error, LayerFrame, SequenceDecoder};
 use heifer_isobmff::track::Track;
 
@@ -54,12 +53,7 @@ pub(crate) fn decode_sample(
     };
     if alpha.is_none() && views.len() < 2 {
         let frame = decoder.decode_native_or_skip(stream)?;
-        return Ok(frame.map(|frame| {
-            Pictures::new(match frame {
-                DecodedFrame::U8(frame) => NativeFrame::U8(frame),
-                DecodedFrame::U16(frame) => NativeFrame::U16(frame),
-            })
-        }));
+        return Ok(frame.map(|frame| Pictures::new(NativeFrame::Hevc(frame))));
     }
     let mut layers = decoder.decode_layers(stream)?;
     if layers.is_empty() {
