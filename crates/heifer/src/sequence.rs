@@ -449,6 +449,46 @@ fn picture_pixels(track: &Track) -> u64 {
     hevc.max(av1).max(displayed)
 }
 
+/// Bytes of a picture of a track in 16-bit samples: a luma plane and two chroma planes, a quarter,
+/// half or full size.
+fn picture_bytes(track: &Track) -> u64 {
+    let chroma_quarters = if let Some(c) = &track.hevc_config {
+        match c.chroma_format {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        }
+    } else if let Some(c) = &track.av1_config {
+        match (c.monochrome, c.subsampling_x, c.subsampling_y) {
+            (true, ..) => 0,
+            (_, true, true) => 2,
+            (_, true, false) => 4,
+            _ => 8,
+        }
+    } else {
+        8
+    };
+    2 * picture_pixels(track) * (4 + chroma_quarters) / 4
+}
+
+/// How many pictures of an HEVC track may be decoded at once: 0 when `SequenceDecoder` does not do
+/// it, or when the memory budget has no room for it.
+fn pictures_at_once(track: &Track, alpha: Option<&Track>, options: &Options, views: bool) -> usize {
+    let layers = layers_of(track);
+    let one_layer = !layers.alpha && (!views || layers.views.len() == 1);
+    // The alpha track would have as many threads again.
+    if track.hevc_config.is_none() || alpha.is_some() || !one_layer || options.threads() < 2 {
+        return 0;
+    }
+    match options.max_memory_bytes {
+        0 => usize::MAX,
+        // One by one, pictures take as much memory as 18 of them, and 3 more for each one decoded
+        // with others.
+        bytes => ((bytes / picture_bytes(track)).saturating_sub(18) / 3) as usize,
+    }
+}
+
 const NO_SEQUENCE: Error = Error::Invalid("file has no image sequence");
 
 /// The frames of an image sequence, decoded one by one (see [`decode_sequence`]).
@@ -610,6 +650,8 @@ struct TrackFrames<'a> {
     parallel: Option<Parallel>,
     /// Decode all views, and not only the first one.
     views: bool,
+    /// HEVC pictures decoded at once ([`pictures_at_once`]).
+    at_once: usize,
     /// `Options::max_pixels`, for the group-of-pictures threads.
     max_pixels: u64,
     /// `Options::threads()`, used on sequential decode & rewind.
@@ -838,10 +880,7 @@ pub(crate) fn decode_sample_frame_or_skip(
 ) -> Result<Option<Pictures>, Error> {
     match (config, decoder) {
         (TrackConfig::Hevc(cfg), TrackDecoder::Hevc(dec)) => {
-            // Parameter sets come from hvcC: the sample holds the picture's NAL units only.
-            let mut picture_config = cfg.clone();
-            picture_config.nal_units.clear();
-            let stream = hevc_annex_b(&picture_config, data)?;
+            let stream = hevc_annex_b(&without_sets(cfg), data)?;
             decode_sample(dec, &stream, views).map_err(|e| decode_error(e, index))
         }
         #[cfg(feature = "avif")]
@@ -856,15 +895,44 @@ pub(crate) fn decode_sample_frame_or_skip(
     }
 }
 
+/// Parameter sets come from hvcC: the samples hold the NAL units of the pictures only.
+fn without_sets(config: &heifer_isobmff::boxes::HevcConfig) -> heifer_isobmff::boxes::HevcConfig {
+    let mut config = config.clone();
+    config.nal_units.clear();
+    config
+}
+
 /// Decodes some of the next `samples` at once, when it is faster: decoding them one by one then
-/// takes what is ready.
-fn decode_samples_ahead<'a>(decoder: &mut TrackDecoder, samples: impl Iterator<Item = &'a [u8]>) {
-    #[cfg(feature = "avif")]
-    if let TrackDecoder::Av1(decoder) = decoder {
-        decoder.decode_ahead(samples);
+/// takes what is ready. For HEVC, `at_once` is how many ([`pictures_at_once`]).
+fn decode_samples_ahead<'a>(
+    config: &TrackConfig,
+    decoder: &mut TrackDecoder,
+    samples: impl Iterator<Item = &'a [u8]>,
+    at_once: usize,
+) {
+    match (config, decoder) {
+        (TrackConfig::Hevc(cfg), TrackDecoder::Hevc(decoder)) => {
+            let ready = decoder.pictures_ahead();
+            let mut samples = samples.take(at_once).skip(ready).peekable();
+            let Some(mut data) = samples.next() else {
+                return;
+            };
+            // A picture alone has all the threads for itself.
+            if ready == 0 && samples.peek().is_none() {
+                return;
+            }
+            let config = without_sets(cfg);
+            while hevc_annex_b(&config, data).is_ok_and(|stream| decoder.decode_ahead(&stream))
+                && let Some(next) = samples.next()
+            {
+                data = next;
+            }
+        }
+        #[cfg(feature = "avif")]
+        (TrackConfig::Av1(_), TrackDecoder::Av1(decoder)) => decoder.decode_ahead(samples),
+        #[cfg(feature = "avif")]
+        _ => unreachable!("decoder kind always matches track config"),
     }
-    #[cfg(not(feature = "avif"))]
-    let _ = (decoder, samples);
 }
 
 /// The samples of `track` from `index` to `last`, up to one that cannot be read.
@@ -900,7 +968,8 @@ impl GroupJob {
             let index = self.first + k;
             let mut pictures = match &mut decoder {
                 Ok(dec) => {
-                    decode_samples_ahead(dec, self.samples[k..].iter().map(Vec::as_slice));
+                    let next = self.samples[k..].iter().map(Vec::as_slice);
+                    decode_samples_ahead(&self.config, dec, next, 0);
                     decode_sample_frame(&self.config, dec, data, index, self.views)
                 }
                 Err(e) => Err(decode_setup_error(e)),
@@ -910,7 +979,8 @@ impl GroupJob {
             {
                 let alpha = match dec {
                     Ok(dec) => {
-                        decode_samples_ahead(dec, samples[k..].iter().map(Vec::as_slice));
+                        let next = samples[k..].iter().map(Vec::as_slice);
+                        decode_samples_ahead(cfg, dec, next, 0);
                         decode_sample_frame(cfg, dec, &samples[k], index, false)
                     }
                     Err(e) => Err(decode_setup_error(e)),
@@ -952,6 +1022,13 @@ impl Parallel {
         views: bool,
     ) -> Option<Self> {
         let threads = options.threads();
+        // Decoding pictures at once takes less memory, and less time but for small ones. The decoder
+        // does not do it for the largest ones.
+        if pictures_at_once(track, alpha, options, views) > 0
+            && (1 << 18..=1 << 25).contains(&picture_pixels(track))
+        {
+            return None;
+        }
         let groups = closed_gops(track, bytes)?;
         if let Some(alpha) = alpha
             && closed_gops(alpha, bytes).as_ref() != Some(&groups)
@@ -959,27 +1036,6 @@ impl Parallel {
             return None;
         }
         let longest = groups.iter().map(|g| g.len()).max().unwrap_or(1) as u64;
-        // 16-bit samples: a luma plane and two chroma planes, a quarter, half or full size.
-        let picture_bytes = |track: &Track| {
-            let chroma_quarters = if let Some(c) = &track.hevc_config {
-                match c.chroma_format {
-                    0 => 0,
-                    1 => 2,
-                    2 => 4,
-                    _ => 8,
-                }
-            } else if let Some(c) = &track.av1_config {
-                match (c.monochrome, c.subsampling_x, c.subsampling_y) {
-                    (true, ..) => 0,
-                    (_, true, true) => 2,
-                    (_, true, false) => 4,
-                    _ => 8,
-                }
-            } else {
-                8
-            };
-            2 * picture_pixels(track) * (4 + chroma_quarters) / 4
-        };
         let layers = layers_of(track);
         // An alpha layer has no chroma.
         let pictures = if views { layers.views.len() } else { 1 } + usize::from(layers.alpha);
@@ -1174,6 +1230,7 @@ impl<'a> TrackFrames<'a> {
         } else {
             None
         };
+        let at_once = pictures_at_once(&track, alpha_track.as_ref(), options, views);
         let alpha = match alpha_track {
             Some(alpha_track) => {
                 check_track_size(&alpha_track, max_pixels)?;
@@ -1188,6 +1245,7 @@ impl<'a> TrackFrames<'a> {
         Ok(Self {
             parallel,
             views,
+            at_once,
             max_pixels,
             threads,
             control,
@@ -1257,8 +1315,10 @@ impl<'a> TrackFrames<'a> {
         let config = TrackConfig::from_track(&self.track, "sequence")?;
         let data = self.track.sample_data(&self.bytes, index)?;
         decode_samples_ahead(
+            &config,
             &mut self.decoder,
             samples(&self.track, &self.bytes, index, self.last),
+            self.at_once,
         );
         let Some(mut pictures) =
             decode_sample_frame_or_skip(&config, &mut self.decoder, data, index, self.views)?
@@ -1267,8 +1327,10 @@ impl<'a> TrackFrames<'a> {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
                 let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
                 decode_samples_ahead(
+                    &alpha_cfg,
                     alpha_dec,
                     samples(alpha_track, &self.bytes, index, self.last),
+                    0,
                 );
                 let _ =
                     decode_sample_frame_or_skip(&alpha_cfg, alpha_dec, alpha_data, index, false)?;
@@ -1279,8 +1341,10 @@ impl<'a> TrackFrames<'a> {
             let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
             let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
             decode_samples_ahead(
+                &alpha_cfg,
                 alpha_dec,
                 samples(alpha_track, &self.bytes, index, self.last),
+                0,
             );
             let alpha = decode_sample_frame(&alpha_cfg, alpha_dec, alpha_data, index, false)?;
             pictures.alpha = Some(alpha.main);
@@ -1459,35 +1523,39 @@ mod tests {
     }
 
     #[test]
-    fn parallel_decoding_is_used_when_it_can_be() {
-        let bytes = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/bframes.mp4"),
-        )
-        .unwrap();
-        let t = main_track(&bytes).unwrap().unwrap();
+    fn several_pictures_are_decoded_at_once_when_they_can_be() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
+        let bytes = std::fs::read(path).unwrap();
         let options = |n| Options::new().with_max_threads(n);
-        assert!(Parallel::new(&t, None, &bytes, &options(2), false).is_some());
-        // One thread, or a single frame decoded from its keyframe: sequential.
-        assert!(Parallel::new(&t, None, &bytes, &options(1), false).is_none());
-        let frames =
-            TrackFrames::new(bytes.as_slice(), t, false, &options(4), None, false).unwrap();
-        assert!(frames.parallel.is_none());
-        for name in [
-            "sea1_animation.heic",
-            "candle_animation.heic",
-            "rally_burst.heic",
-        ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures")
-                .join(name);
-            if let Ok(bytes) = std::fs::read(path) {
-                let t = main_track(&bytes).unwrap().unwrap();
-                eprintln!(
-                    "{name}: groups {:?}",
-                    closed_gops(&t, &bytes).map(|g| g.len())
-                );
+        // How many of them once the first one is there.
+        let ahead = |options: Options, last| {
+            let t = main_track(&bytes).unwrap().unwrap();
+            let mut frames = TrackFrames::new(&bytes[..], t, false, &options, None, false).unwrap();
+            frames.last = last;
+            frames.decode_next(true).unwrap();
+            match frames.decoder {
+                TrackDecoder::Hevc(decoder) => decoder.pictures_ahead(),
+                #[cfg(feature = "avif")]
+                TrackDecoder::Av1(_) => unreachable!("an HEVC track"),
             }
-        }
+        };
+        assert!(ahead(options(4), 23) > 2);
+        assert_eq!(ahead(options(1), 23), 0);
+        // None after the only frame to show, and none for a frame alone.
+        assert_eq!(ahead(options(4), 1), 1);
+        assert_eq!(ahead(options(4), 0), 0);
+        // As many as the memory budget has room for: 20 pictures, or 30 for four at once.
+        let picture = picture_bytes(&main_track(&bytes).unwrap().unwrap());
+        let budget = |pictures| options(4).with_max_memory_bytes(pictures * picture);
+        assert_eq!(ahead(budget(20), 23), 0);
+        assert_eq!(ahead(budget(30), 23), 3);
+        // Groups of pictures when these are small.
+        let groups = |width, threads| {
+            let mut t = main_track(&bytes).unwrap().unwrap();
+            t.width = width;
+            Parallel::new(&t, None, &bytes, &options(threads), false).is_some()
+        };
+        assert!(groups(128, 2) && !groups(128, 1) && !groups(1920, 2));
     }
 
     #[test]
@@ -1507,11 +1575,9 @@ mod tests {
                 false,
             )
             .unwrap();
-            let parallel = frames.parallel.is_some();
-            let images: Vec<Vec<Image>> = frames.collect::<Result<_, _>>().unwrap();
-            (images, parallel)
+            frames.collect::<Result<Vec<Vec<Image>>, _>>().unwrap()
         };
-        let (all, _) = decode(plain.clone());
+        let all = decode(plain.clone());
         assert_eq!(all.len(), 24);
         // Edits selecting display frames 10 to 13, then 2 and 3, inside a B-frame group.
         let (times, order) = (plain.composition_times(), plain.display_order());
@@ -1524,12 +1590,9 @@ mod tests {
         again.duration = at(2).abs_diff(at(4));
         let mut edited = plain.clone();
         edited.edits = vec![ahead];
-        let (images, parallel) = decode(edited.clone());
-        assert!(parallel, "frames shown forward still decode in parallel");
-        assert_eq!(images, all[10..14]);
+        assert_eq!(decode(edited.clone()), all[10..14]);
         edited.edits = vec![ahead, again];
-        let (images, parallel) = decode(edited);
-        assert!(!parallel);
+        let images = decode(edited);
         let expected: Vec<Vec<Image>> = [10, 11, 12, 13, 2, 3].map(|k| all[k].clone()).into();
         assert_eq!(images, expected);
     }
