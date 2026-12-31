@@ -210,49 +210,14 @@ fn boundary_strength(
 /// integer sample apart; 0 otherwise.
 #[inline]
 fn motion_strength(p: EdgeMotion, q: EdgeMotion) -> i32 {
-    if p == q && p.refs != [0; 2] {
-        return 0;
-    }
-    let far = |a: [i16; 2], b: [i16; 2]| {
-        (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
-            || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
+    let near = |i: usize, j: usize| {
+        let (a, b) = (p.mv[i], q.mv[j]);
+        let close = |k: usize| (i32::from(a[k]) - i32::from(b[k])).abs() < 4;
+        ((p.refs[i] ^ q.refs[j]) & !LONG_TERM == 0) & close(0) & close(1)
     };
-    // The (picture, vector) pairs of the lists used, without allocating.
-    let vectors = |m: &EdgeMotion| {
-        let mut v = [(0, [0i16; 2]); 2];
-        let mut n = 0;
-        for l in 0..2 {
-            if m.refs[l] != 0 {
-                v[n] = (m.refs[l] & !LONG_TERM, m.mv[l]);
-                n += 1;
-            }
-        }
-        (v, n)
-    };
-    let ((vp, np), (vq, nq)) = (vectors(&p), vectors(&q));
-    match (&vp[..np], &vq[..nq]) {
-        ([a], [b]) => i32::from(a.0 != b.0 || far(a.1, b.1)),
-        ([a0, a1], [b0, b1]) => {
-            let mut pocs_p = [a0.0, a1.0];
-            let mut pocs_q = [b0.0, b1.0];
-            pocs_p.sort_unstable();
-            pocs_q.sort_unstable();
-            if pocs_p != pocs_q {
-                return 1;
-            }
-            if a0.0 != a1.0 {
-                // Two different pictures: compare the vectors pointing at the same one.
-                let (q_same, q_other) = if a0.0 == b0.0 { (b0, b1) } else { (b1, b0) };
-                i32::from(far(a0.1, q_same.1) || far(a1.1, q_other.1))
-            } else {
-                // Both vectors point at the same picture: either pairing may match.
-                i32::from(
-                    (far(a0.1, b0.1) || far(a1.1, b1.1)) && (far(a0.1, b1.1) || far(a1.1, b0.1)),
-                )
-            }
-        }
-        _ => 1,
-    }
+    // Vectors that point to the same picture match, in one order or the other. Those that are not
+    // there are all the same.
+    i32::from(!((near(0, 0) & near(1, 1)) | (near(0, 1) & near(1, 0))))
 }
 
 /// `β′` for Q = 16..=51 (Table 8-12); 0 below 16.
