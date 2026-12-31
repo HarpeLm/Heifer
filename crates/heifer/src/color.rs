@@ -345,6 +345,17 @@ impl NativeFrame {
             Self::Hevc(picture) => picture.view(),
         }
     }
+
+    /// Its number of pixels.
+    pub(crate) fn pixels(&self) -> u64 {
+        let [width, height] = match self {
+            Self::U8(f) => [f.widths[0], f.heights[0]],
+            Self::U16(f) => [f.widths[0], f.heights[0]],
+            #[cfg(feature = "heic")]
+            Self::Hevc(picture) => [picture.crop().widths[0], picture.crop().heights[0]],
+        };
+        u64::from(width) * u64::from(height)
+    }
 }
 
 /// Reusable per-thread row buffers for [`frame_to_rgba_into_with_scratch`].
