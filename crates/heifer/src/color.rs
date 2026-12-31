@@ -346,15 +346,36 @@ impl NativeFrame {
         }
     }
 
+    /// Some lines of it around the row `row`, or all: the row that they start with, and the one after
+    /// the last that can be converted from them.
+    #[cfg_attr(not(feature = "heic"), allow(unused_variables))] // Only HEVC lends some lines.
+    pub(crate) fn view_at(&self, row: u32) -> (DecodedFrameView<'_>, u32, u32) {
+        match self {
+            #[cfg(feature = "heic")]
+            Self::Hevc(picture) => picture.view_at(row),
+            Self::U8(_) | Self::U16(_) => {
+                let view = self.as_view();
+                (view, 0, view.height())
+            }
+        }
+    }
+
     /// Its number of pixels.
     pub(crate) fn pixels(&self) -> u64 {
-        let [width, height] = match self {
-            Self::U8(f) => [f.widths[0], f.heights[0]],
-            Self::U16(f) => [f.widths[0], f.heights[0]],
-            #[cfg(feature = "heic")]
-            Self::Hevc(picture) => [picture.crop().widths[0], picture.crop().heights[0]],
-        };
-        u64::from(width) * u64::from(height)
+        let (view, ..) = self.view_at(0);
+        u64::from(view.width()) * u64::from(view.height())
+    }
+
+    /// Like [`frame_view_to_rgba_sized`].
+    pub(crate) fn to_rgba_sized<S: Sample>(
+        &self,
+        params: ColorParams,
+        width: u32,
+        height: u32,
+        threads: usize,
+    ) -> Image<S> {
+        let view = |row| self.view_at(row);
+        lines_to_rgba(&view, params, None, width, height, threads, None, false)
     }
 }
 
@@ -490,6 +511,31 @@ pub(crate) fn view_to_rgba_bands<S: Sample>(
     params: ColorParams,
     transfer: Option<u16>,
     out: &mut [S],
+    size: (usize, usize),
+    threads: usize,
+    control: Option<&DecodeControl>,
+    monochrome_range: bool,
+) {
+    let view = |_| (*view, 0, view.height());
+    lines_to_rgba_bands(
+        &view,
+        params,
+        transfer,
+        out,
+        size,
+        threads,
+        control,
+        monochrome_range,
+    );
+}
+
+/// Like [`view_to_rgba_bands`], from lines that are not in one piece: see [`NativeFrame::view_at`].
+#[allow(clippy::too_many_arguments)]
+fn lines_to_rgba_bands<'v, S: Sample>(
+    view_at: &(impl Fn(u32) -> (DecodedFrameView<'v>, u32, u32) + Sync),
+    params: ColorParams,
+    transfer: Option<u16>,
+    out: &mut [S],
     (w, h): (usize, usize),
     threads: usize,
     control: Option<&DecodeControl>,
@@ -499,19 +545,28 @@ pub(crate) fn view_to_rgba_bands<S: Sample>(
     // One band of rows per thread, for images large enough to be worth starting threads.
     let threads = threads.clamp(1, (out.len() >> 20).max(1));
     let band = (out.len() / stride).div_ceil(threads).max(1);
-    let convert = |i: usize, rows: &mut [S]| {
-        view_to_rgba_rows(
-            view,
-            params,
-            transfer,
-            rows.chunks_exact_mut(stride)
-                .take_while(|_| !control.is_some_and(DecodeControl::is_cancelled)),
-            i * band,
-            w,
-            h,
-            &mut ColorScratch::default(),
-            monochrome_range,
-        );
+    let convert = |i: usize, mut rows: &mut [S]| {
+        let mut scratch = ColorScratch::default();
+        let mut row = i * band;
+        while row < h && rows.len() >= stride {
+            let (view, first, end) = view_at(row as u32);
+            let (first, end) = (first as usize, end as usize);
+            let count = (rows.len() / stride).min(end - row);
+            let (now, later) = rows.split_at_mut(count * stride);
+            view_to_rgba_rows(
+                &view,
+                params,
+                transfer,
+                now.chunks_exact_mut(stride)
+                    .take_while(|_| !control.is_some_and(DecodeControl::is_cancelled)),
+                row - first,
+                w,
+                h - first,
+                &mut scratch,
+                monochrome_range,
+            );
+            (rows, row) = (later, row + count);
+        }
     };
     let mut bands = out.chunks_mut(band * stride).enumerate();
     let first = bands.next();
@@ -537,10 +592,37 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
     control: Option<&DecodeControl>,
     monochrome_range: bool,
 ) -> Image<S> {
+    let view = |_| (*view, 0, view.height());
+    lines_to_rgba(
+        &view,
+        params,
+        transfer,
+        width,
+        height,
+        threads,
+        control,
+        monochrome_range,
+    )
+}
+
+/// Like [`frame_view_to_rgba_sized_with_transfer`], from lines that are not in one piece: see
+/// [`NativeFrame::view_at`].
+#[allow(clippy::too_many_arguments)]
+fn lines_to_rgba<'v, S: Sample>(
+    view_at: &(impl Fn(u32) -> (DecodedFrameView<'v>, u32, u32) + Sync),
+    params: ColorParams,
+    transfer: Option<u16>,
+    width: u32,
+    height: u32,
+    threads: usize,
+    control: Option<&DecodeControl>,
+    monochrome_range: bool,
+) -> Image<S> {
+    let (view, ..) = view_at(0);
     let (w, h) = (width.min(view.width()), height.min(view.height()));
     let mut data = vec![S::default(); w as usize * h as usize * 4];
-    view_to_rgba_bands(
-        view,
+    lines_to_rgba_bands(
+        view_at,
         params,
         transfer,
         &mut data,
