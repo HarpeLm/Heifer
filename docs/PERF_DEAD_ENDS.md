@@ -334,6 +334,12 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Coefficients des filtres d'interpolation passés par référence, au lieu d'un registre (2026-12-31) | -10 à -20 % sur les boucles seules, mais 0 sur les vidéos (M5) ; filtres à 4 coefficients +100 % | en 8 coefficients, les boucles pèsent trop peu ; en 4, LLVM ne vectorise plus | |
 | Poids explicites lus dans la table pour chaque plan, au lieu d'une copie par bloc (2026-12-31) | +0,3 à +1,5 % | non cherchée | |
 | Mémoire des images dont plus rien ne dépend donnée aux suivantes, sur x86-64 (2026-12-31) | 0 | non cherchée ; sur M5, -0,1 à -0,8 % | gardé pour M5 |
+| M5, 10 bits : filtres d'interpolation en 16 bits au lieu de 32 (2026-12-31) | +12 % en 4K, +26 % en 4:4:4 | `smlal` additionne en 32 bits aussi vite | x86-64 le fait : -24 à -27 % |
+| x86-64, second filtre : valeurs des coefficients égaux additionnées d'avance, puis `pmaddwd` (2026-12-31) | +2 à +4 % | LLVM fait ces additions une par une | fait autrement le même jour : -1 à -4 %, tout en 16 bits |
+| x86-64, 8 bits : échantillons pairs et impairs séparés par un masque, au lieu de `punpcklbw`, dont Intel ne fait qu'un par cycle (2026-12-31) | +2 à +5 % | LLVM défait la séparation ou relit les sommes à cheval sur deux écritures | une façon d'entrelacer deux vecteurs sans passer par la mémoire |
+| x86-64, 8 bits : lignes passées une fois en 16 bits avant le filtre vertical (2026-12-31) | -2, 0 et +0,4 % sur 3 vidéos | non cherchée | |
+| SAO par 16 lignes au lieu d'une rangée de blocs, qui fait 490 Ko en 4K 10 bits (2026-12-31) | x86-64 0, M5 +0,5 % | non cherchée | |
+| Premier et dernier échantillon de chaque ligne de référence lus avant les filtres, pour attendre la mémoire une seule fois (2026-12-31) | x86-64 0 à +2 %, M5 +0,6 à +5 % | le processeur le fait déjà ; filtrer deux fois montre qu'un tiers du temps est de l'attente | une instruction de préchargement sans `unsafe` |
 | Une fonction par filtre de luminance, dont le compilateur connaît les coefficients (2026-12-31) | M5 +7 à +11 % ; x86-64 0 à -0,5 % | sur x86-64, 4 fois moins de multiplications et 20 % d'instructions en moins, qui ne coûtaient rien | |
 | 20 ou 30 images en vol au lieu de 15 pour 10 threads (2026-12-31) | 0, mémoire +20 et +60 % | les threads sont déjà occupés à 8 ou 9 sur 10 | |
 | Lignes finies publiées par 32 au lieu de 64 (2026-12-31) | +2 à +4 % à 10 threads | les filtres en finissent 64 à la fois ; plus de réveils | des CTB de 16 ou 32 |
