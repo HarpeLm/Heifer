@@ -674,9 +674,12 @@ impl SequenceDecoder {
         // The memory of a picture that is no longer a reference serves for this one.
         for picture in pictures {
             if let Some(Content::Whole(planes)) = Arc::into_inner(picture)
-                && let Some((DecodedFrame::U8(frame), _)) = planes.into_iter().next()
+                && let Some((frame, _)) = planes.into_iter().next()
             {
-                buffers.1.frame8 = frame;
+                match frame {
+                    DecodedFrame::U8(frame) => buffers.1.frame8 = frame,
+                    DecodedFrame::U16(frame) => buffers.1.recon.frame = frame,
+                }
             }
         }
         let (slices, dpb) = (self.slices(0), &self.state.dpb);
