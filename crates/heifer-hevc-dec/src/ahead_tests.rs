@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::decoder::DecodedFrame;
+use crate::decoder::DecodedFrameView;
 use crate::nal::access_units;
 use crate::{DecodeOptions, Error, Frame, SequenceDecoder};
 
@@ -185,7 +185,9 @@ fn pictures_of_8_bits_come_in_8_bits() {
         for unit in &units {
             native.decode_ahead(unit);
             let frame = native.decode_native_or_skip(unit).unwrap().unwrap();
-            assert!(matches!(&frame, DecodedFrame::U8(frame) if frame.bit_depth == [8; 2]));
+            assert!(
+                matches!(frame.view(), DecodedFrameView::U8(frame, _) if frame.bit_depth == [8; 2])
+            );
             assert_eq!(frame.into_frame(), wide.decode(unit).unwrap());
         }
     }
