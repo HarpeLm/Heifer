@@ -4,6 +4,7 @@
 use std::ops::{Add, Mul, Shr, Sub};
 use std::panic::AssertUnwindSafe;
 
+use crate::ahead::{AllBands, Publisher, RowsPicture};
 use crate::decoder::picture_threads;
 use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
@@ -459,6 +460,19 @@ impl Frame {
         let mut out = Self::default();
         self.cropped_into(sps, &mut out);
         out
+    }
+
+    /// [`cropped`](Self::cropped), in the same memory when only the last lines go.
+    pub(crate) fn into_cropped(mut self, sps: &Sps) -> Self {
+        let crop = self.crop_window(sps);
+        if crop.widths != self.widths || crop.y != [0; 3] {
+            return self.cropped(sps);
+        }
+        self.heights = crop.heights;
+        for (c, plane) in self.planes.iter_mut().enumerate() {
+            plane.truncate(crop.widths[c] as usize * crop.heights[c] as usize);
+        }
+        self
     }
 
     pub(crate) fn cropped_into(&self, sps: &Sps, out: &mut Self) {
@@ -2002,8 +2016,7 @@ pub struct Reconstructor<'a, F = Frame> {
     /// Information for the in-loop filters.
     pub(crate) filter_info: FilterInfo,
     /// `RefPicList0` and `RefPicList1` of the current slice: each picture and its POC.
-    /// No picture stands for the one being decoded.
-    refs: [Vec<(Option<&'a Frame>, i32, bool)>; 2],
+    refs: [Vec<(Samples<'a>, i32, bool)>; 2],
     /// Explicit weighted prediction of the current slice, per entry of each list.
     weights: [Option<Vec<crate::slice::PredWeight>>; 2],
     /// Luma lines from `frame` to the picture whose row of CTBs it is, and the heights of that
@@ -2027,6 +2040,10 @@ pub struct Reconstructor<'a, F = Frame> {
     pub(crate) follow: bool,
     /// Whether the grids are those of this picture: see [`set_grids`](Self::set_grids).
     is_set: bool,
+    /// Who else reads the picture while it is decoded.
+    pub(crate) publisher: Option<Publisher<'a>>,
+    /// The collocated picture, if it may still be decoded.
+    pub(crate) collocated: Option<&'a RowsPicture>,
     /// Stops the in-loop filters, and the rows of CTBs decoded side by side.
     pub(crate) cancel: Cancel,
     /// Deferred error (the sink interface cannot return errors).
@@ -2050,7 +2067,7 @@ impl Neighbours {
 
 /// The reference pictures of a slice, for the rows of CTBs decoded side by side.
 pub(crate) struct References<'a> {
-    lists: [Vec<(Option<&'a Frame>, i32, bool)>; 2],
+    lists: [Vec<(Samples<'a>, i32, bool)>; 2],
     weights: [Option<Vec<crate::slice::PredWeight>>; 2],
     heights: [u32; 3],
 }
@@ -2062,8 +2079,29 @@ struct InterScratch {
     wide: Vec<i32>,
 }
 
-/// A reference picture (none for the current one), its POC and its explicit weights.
-type UsedReference<'a> = (Option<&'a Frame>, i32, Option<crate::slice::PredWeight>);
+/// The samples of a reference picture.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Samples<'a> {
+    /// The picture being decoded, before the in-loop filters.
+    Current,
+    Whole(&'a Frame),
+    /// A picture that may still be decoded, on another thread.
+    Rows(&'a RowsPicture),
+}
+
+impl Samples<'_> {
+    /// The size of its planes, unless it is the current picture.
+    fn size(&self) -> Option<([u32; 3], [u32; 3])> {
+        match self {
+            Self::Current => None,
+            Self::Whole(frame) => Some((frame.widths, frame.heights)),
+            Self::Rows(picture) => Some((picture.widths, picture.heights)),
+        }
+    }
+}
+
+/// A reference picture, its POC and its explicit weights.
+type UsedReference<'a> = (Samples<'a>, i32, Option<crate::slice::PredWeight>);
 
 /// Reusable backing storage for [`Reconstructor`], avoiding allocations across repeated decodes.
 #[derive(Debug, Default)]
@@ -2074,7 +2112,7 @@ pub struct ReconstructorBuffers {
     scratch: Vec<i32>,
     predicted: Vec<u16>,
     factors: Vec<u8>,
-    filter_info: FilterInfo,
+    pub(crate) filter_info: FilterInfo,
     inter_scratch: InterScratch,
     pub(crate) sao_scratch: Vec<u16>,
 }
@@ -2149,6 +2187,8 @@ fn init_reconstructor<'a, F: ReconFrame>(
         filtered: false,
         follow: false,
         is_set: false,
+        publisher: None,
+        collocated: None,
         cancel: Cancel::default(),
         error: None,
     }
@@ -2186,14 +2226,30 @@ impl<'a> Reconstructor<'a, Frame> {
         recon
     }
 
+    /// Waits for the motion that the blocks of the row of CTBs `ctb_y` are predicted from, which is that
+    /// of the same row: called where each row starts, and each slice.
+    pub(crate) fn wait_for_collocated(&mut self, ctb_y: u32) {
+        let place = self.publisher.as_ref().map(|p| p.place);
+        if let Some(picture) = self.collocated
+            && let Err(e) = picture.wait_for_motion((ctb_y + 1) * self.sps.ctb_size(), place)
+        {
+            self.error.get_or_insert(e);
+        }
+    }
+
+    /// Gives the lines to `publisher` as soon as they are finished.
+    pub(crate) fn publish(&mut self, publisher: Publisher<'a>) {
+        self.publisher = Some(publisher);
+        if let RowFilters::U16(rows) = &mut self.row_filters {
+            rows.soon = true;
+        }
+    }
+
     /// Like [`finish`](Self::finish), also returning the motion of every 4×4 luma block, for
     /// the pictures that use this one as collocated picture.
     pub fn finish_with_motion(self, skip_filters: bool, poc: i32) -> (Frame, inter::MotionField) {
-        let mut buf = self.finish_into_buffers(skip_filters);
-        let (w4, h4) = (buf.filter_info.w4, buf.filter_info.h4);
-        let mut motion = std::mem::take(&mut buf.filter_info.motion);
-        motion.resize(w4 * h4, EdgeMotion::default());
-        (buf.frame, inter::MotionField::from_blocks(w4, motion, poc))
+        let buf = self.finish_into_buffers(skip_filters);
+        (buf.frame, buf.filter_info.into_motion(poc))
     }
 
     /// Applies the in-loop filters (unless `skip_filters`) and returns the decoded picture,
@@ -2233,6 +2289,12 @@ impl<'a> Reconstructor<'a, Frame> {
                 );
             }
             self.frame.planes = planes;
+        }
+        if let Some(publisher) = &mut self.publisher
+            && !self.cancel.is_raised()
+        {
+            publisher.motion(u32::MAX, &self.filter_info.motion);
+            publisher.lines(&self.frame.planes, self.frame.heights);
         }
         ReconstructorBuffers {
             frame: self.frame,
@@ -2471,7 +2533,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             decoded,
         );
         *self.frame.planes_mut() = planes;
-        self.give_rows(rows.lines(heights, self.sps), decoded);
+        self.give_rows(rows.lines(), decoded);
     }
 
     /// What is left to show of the picture, in its planes: all of it, but for the rows given.
@@ -2635,6 +2697,21 @@ impl<'a, F> Reconstructor<'a, F> {
     pub fn set_references(
         &mut self,
         lists: [Vec<(Option<&'a Frame>, i32, bool)>; 2],
+        weights: [Option<Vec<crate::slice::PredWeight>>; 2],
+    ) {
+        let samples = |frame: Option<_>| frame.map_or(Samples::Current, Samples::Whole);
+        let lists = lists.map(|list| {
+            let list = list.into_iter();
+            list.map(|(frame, poc, lt)| (samples(frame), poc, lt))
+                .collect()
+        });
+        self.set_reference_samples(lists, weights);
+    }
+
+    /// [`set_references`](Self::set_references) from pictures of any kind.
+    pub(crate) fn set_reference_samples(
+        &mut self,
+        lists: [Vec<(Samples<'a>, i32, bool)>; 2],
         weights: [Option<Vec<crate::slice::PredWeight>>; 2],
     ) {
         self.refs = lists;
@@ -3951,20 +4028,41 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let stride = self.frame.widths()[c] as usize;
         for ((used, out), &mv) in used.iter().zip(&mut out).zip(&pu.motion.mv) {
             match used {
-                Some((Some(reference), _, _)) => {
+                Some((Samples::Rows(reference), _, _)) => {
                     let y = pu.y.wrapping_add_signed(self.y_offset);
-                    let plane = &reference.planes[c];
+                    let size = (stride, reference.heights[c] as usize);
+                    let block = (pu.x, y, pu.w, pu.h);
+                    let depth = reference.bit_depth[usize::from(c > 0)];
+                    match reference.bands() {
+                        AllBands::Narrow(bands) => {
+                            let from = &reference.plane(bands, c);
+                            inter::predict_from_plane(
+                                from, size, depth, c, block, mv, sub, rows, out,
+                            );
+                        }
+                        AllBands::Wide(bands) => {
+                            let from = &reference.plane(bands, c);
+                            inter::predict_from_plane(
+                                from, size, depth, c, block, mv, sub, rows, out,
+                            );
+                        }
+                    }
+                }
+                Some((Samples::Whole(reference), _, _)) => {
+                    let y = pu.y.wrapping_add_signed(self.y_offset);
+                    let plane = &&reference.planes[c][..];
                     let size = (stride, reference.heights[c] as usize);
                     let block = (pu.x, y, pu.w, pu.h);
                     let depth = reference.bit_depth[usize::from(c > 0)];
                     inter::predict_from_plane(plane, size, depth, c, block, mv, sub, rows, out);
                 }
-                Some((None, _, _)) => {
+                Some((Samples::Current, _, _)) => {
                     // The parser checked that the samples are there: only the edges of the picture
                     // need more, and the lines that `grow` has yet to add do not.
                     let plane = self.frame.plane(c);
                     let size = (stride, plane.len() / stride);
                     let block = (pu.x, pu.y, pu.w, pu.h);
+                    let plane = &plane;
                     inter::predict_from_plane(plane, size, bit_depth, c, block, mv, sub, rows, out);
                 }
                 None => {}
@@ -3998,10 +4096,20 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (reference, poc, lt) = *self.refs[list]
                 .get(i)
                 .ok_or(Error::Invalid("reference index outside the reference list"))?;
-            if reference
-                .is_some_and(|r| r.widths != *self.frame.widths() || r.heights != self.ref_heights)
+            if (reference.size())
+                .is_some_and(|size| size != (*self.frame.widths(), self.ref_heights))
             {
                 return Err(Error::Invalid("reference picture of another size"));
+            }
+            if let Samples::Rows(picture) = reference {
+                let place = self.publisher.as_ref().map(|p| p.place);
+                // The block and what the filters read below it.
+                let y = pu.y.wrapping_add_signed(self.y_offset) + pu.h + 3;
+                let last = i64::from(y) + i64::from(m.mv[list][1] >> 2);
+                picture.wait_for_line(
+                    last.clamp(0, i64::from(self.ref_heights[0]) - 1) as u32,
+                    place,
+                )?;
             }
             let weight = match &self.weights[list] {
                 Some(w) => Some(
@@ -4013,7 +4121,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             *slot = Some((reference, poc, weight));
             ref_lt[list] = lt;
         }
-        if used == [None, None] {
+        if used.iter().all(Option::is_none) {
             return Err(Error::Invalid("inter block without a reference list"));
         }
         let sub = self.sps.chroma_subsampling();
@@ -4167,6 +4275,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 impl Sink for Reconstructor<'_, Frame> {
     fn start_row(&mut self, ctb_y: u32) {
         self.grow((ctb_y + 1) * self.sps.ctb_size());
+        self.wait_for_collocated(ctb_y);
     }
 
     fn row_of_ctbs(&mut self, ctb_y: u32) {
@@ -4175,7 +4284,14 @@ impl Sink for Reconstructor<'_, Frame> {
         }
         let empty = RowFilters::U16(Default::default());
         if let RowFilters::U16(mut rows) = std::mem::replace(&mut self.row_filters, empty) {
+            if let Some(publisher) = &mut self.publisher {
+                let decoded = (ctb_y + 1) * self.sps.ctb_size();
+                publisher.motion(decoded, &self.filter_info.motion);
+            }
             self.follow(ctb_y, &mut rows);
+            if let Some(publisher) = &mut self.publisher {
+                publisher.lines(&self.frame.planes, rows.lines());
+            }
             self.row_filters = RowFilters::U16(rows);
         }
     }
