@@ -62,30 +62,157 @@ impl ChromaTerms {
     }
 }
 
+/// Four times the samples of chroma along a row of pixels, less `middle`, from the rows `a` and `b`
+/// that it is half way between: odd columns are too, between their neighbours, up to column
+/// `interpolated`. Past it they repeat the last sample, as they do when chroma is as wide as luma.
+#[inline(never)]
+fn enlarge<P: Copy + Into<i32>>(
+    [a, b]: [&[P]; 2],
+    middle: i16,
+    wide: bool,
+    interpolated: usize,
+    out: &mut [i16],
+) {
+    let sum = |a: P, b: P| a.into() as i16 + b.into() as i16;
+    if !wide {
+        for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+            *o = 2 * sum(a, b) - middle;
+        }
+        return;
+    }
+    let (pairs, rest) = out.split_at_mut(interpolated);
+    let (next_a, next_b) = (&a[1..], &b[1..]);
+    let samples = a.iter().zip(b).zip(next_a.iter().zip(next_b));
+    for (o, ((&a, &b), (&c, &d))) in pairs.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+        let first = sum(a, b) - middle / 2;
+        *o = [2 * first, first + sum(c, d) - middle / 2];
+    }
+    if let (Some(&a), Some(&b)) = (a.last(), b.last()) {
+        rest.fill(2 * sum(a, b) - middle);
+    }
+}
+
+/// The factors of luma and chroma for R, G and B, with [`FRAC`] fractional bits.
+#[derive(Clone, Copy)]
+struct Factors {
+    y: i16,
+    bias: i32,
+    /// Of Cr for R, of Cb and Cr for G, and of Cb for B.
+    r: i16,
+    g: [i16; 2],
+    b: i16,
+}
+
+/// A row of pixels from luma and what [`enlarge`] gives of chroma.
+#[inline(never)]
+fn mix<const LARGE: bool, P: Copy + Into<i32>, S: Sample>(
+    luma: &[P],
+    [cb, cr]: [&[i16]; 2],
+    factors: Factors,
+    last: i16,
+    alpha: S,
+    out: &mut [S],
+) {
+    let mut done = 0;
+    if SSE2 {
+        let blocks = (out.as_chunks_mut().0.iter_mut()).zip(luma.as_chunks().0);
+        let chroma = cb.as_chunks().0.iter().zip(cr.as_chunks().0);
+        for ((out, luma), (cb, cr)) in blocks.zip(chroma) {
+            mix_block::<LARGE, P, S>(luma, [cb, cr], factors, last, alpha, out);
+        }
+        done = luma.len() / BLOCK * BLOCK;
+    }
+    let (luma, cb, cr) = (&luma[done..], &cb[done..], &cr[done..]);
+    let out = &mut out[4 * done..];
+    let times = |factor: i16, v: i16| i32::from(factor) * i32::from(v);
+    let to_out = |v: i32| {
+        let v = (v >> FRAC).clamp(-32768, 32767) as i16;
+        S::from_u16(v.min(last) as u16 ^ (1 << 15))
+    };
+    let pixels = out.as_chunks_mut::<4>().0.iter_mut();
+    for (((px, &y), &cb), &cr) in pixels.zip(luma).zip(cb).zip(cr) {
+        let y = times(factors.y, y.into() as i16) + factors.bias;
+        let g = times(factors.g[0], cb) + times(factors.g[1], cr);
+        let more = if LARGE { i32::from(cb) << 16 } else { 0 };
+        *px = [
+            to_out(y + (times(factors.r, cr) >> 2)),
+            to_out(y + (g >> 2)),
+            to_out(y + ((times(factors.b, cb) + more) >> 2)),
+            alpha,
+        ];
+    }
+}
+
+/// [`mix`] when luma is added as it is.
+#[inline(never)]
+fn mix_full<P: Copy + Into<i32>, S: Sample>(
+    luma: &[P],
+    [cb, cr]: [&[i16]; 2],
+    factors: Factors,
+    max: i16,
+    alpha: S,
+    out: &mut [S],
+) {
+    let times = |factor: i16, v: i16| i32::from(factor) * i32::from(v);
+    let pixels = out.as_chunks_mut::<4>().0.iter_mut();
+    for (((px, &y), &cb), &cr) in pixels.zip(luma).zip(cb).zip(cr) {
+        let y = y.into() as i16;
+        let add = |term: i32| {
+            let v = y.wrapping_add(((term + (1 << (FRAC + 1))) >> (FRAC + 2)) as i16);
+            S::from_u16(v.clamp(0, max) as u16)
+        };
+        let g = times(factors.g[0], cb) + times(factors.g[1], cr);
+        *px = [
+            add(times(factors.r, cr)),
+            add(g),
+            add(times(factors.b, cb)),
+            alpha,
+        ];
+    }
+}
+
+/// x86-64 without AVX2.
+const SSE2: bool = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")));
+
 /// Pixels converted at once.
 const BLOCK: usize = 32;
 
-/// A block of pixels, from luma and the terms of chroma: each step is a loop apart, that the
-/// compiler makes vectors of.
+/// [`mix`] for a block of pixels, each step in a loop apart: LLVM makes vectors of these for SSE2,
+/// and none of the plain loop.
 #[inline(never)]
-fn block<P: Copy + Into<i32>, S: Sample>(
+fn mix_block<const LARGE: bool, P: Copy + Into<i32>, S: Sample>(
     luma: &[P; BLOCK],
-    terms: [&[i32; BLOCK]; 3],
-    [y_mul, y_bias]: [i32; 2],
+    [cb, cr]: [&[i16; BLOCK]; 2],
+    factors: Factors,
     last: i16,
     alpha: S,
     out: &mut [S; 4 * BLOCK],
 ) {
-    let y_mul = y_mul as i16;
+    let times = |factor: i16, v: i16| i32::from(factor) * i32::from(v);
     let mut y = [0i32; BLOCK];
     for (y, &v) in y.iter_mut().zip(luma) {
-        *y = i32::from(y_mul) * i32::from(v.into() as i16) + y_bias;
+        *y = times(factors.y, v.into() as i16) + factors.bias;
     }
     let mut rgb = [[0u16; BLOCK]; 3];
-    channel(&y, terms[0], |y, t| y + t, last, &mut rgb[0]);
-    channel(&y, terms[1], |y, t| y - t, last, &mut rgb[1]);
-    channel(&y, terms[2], |y, t| y + t, last, &mut rgb[2]);
+    channel(&y, |i| times(factors.r, cr[i]) >> 2, last, &mut rgb[0]);
+    let g = |i: usize| (times(factors.g[0], cb[i]) + times(factors.g[1], cr[i])) >> 2;
+    channel(&y, g, last, &mut rgb[1]);
+    let more = |i: usize| if LARGE { i32::from(cb[i]) << 16 } else { 0 };
+    let b = |i: usize| (times(factors.b, cb[i]) + more(i)) >> 2;
+    channel(&y, b, last, &mut rgb[2]);
     let [r, g, b] = &rgb;
+    if size_of::<S>() == 1 {
+        // Pixels of 32 bits, that vectors hold: LLVM writes bytes one at a time.
+        let mut pixels = [0u32; BLOCK];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            let [rg, ba] = [r[i] | g[i] << 8, b[i] | alpha.to_u16() << 8];
+            *px = u32::from(rg) | u32::from(ba) << 16;
+        }
+        for (px, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            *px = v.to_le_bytes().map(|v| S::from_u16(v.into()));
+        }
+        return;
+    }
     for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         *px = [
             S::from_u16(r[i]),
@@ -97,15 +224,9 @@ fn block<P: Copy + Into<i32>, S: Sample>(
 }
 
 #[inline(always)]
-fn channel(
-    y: &[i32; BLOCK],
-    terms: &[i32; BLOCK],
-    add: impl Fn(i32, i32) -> i32,
-    last: i16,
-    out: &mut [u16; BLOCK],
-) {
+fn channel(y: &[i32; BLOCK], term: impl Fn(usize) -> i32, last: i16, out: &mut [u16; BLOCK]) {
     for i in 0..BLOCK {
-        let v = (add(y[i], terms[i]) >> FRAC).clamp(-32768, 32767) as i16;
+        let v = ((y[i] + term(i)) >> FRAC).clamp(-32768, 32767) as i16;
         out[i] = v.min(last) as u16 ^ (1 << 15);
     }
 }
@@ -223,6 +344,7 @@ pub(crate) struct ColorScratch {
     below: ChromaTerms,
     blended: ChromaTerms,
     wide: ChromaTerms,
+    chroma: [Vec<i16>; 2],
 }
 
 /// How to interpret YCbCr samples.
@@ -743,11 +865,6 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             let v = (v >> FRAC).clamp(-32768, 32767) as i16;
             S::from_u16(v.min(last) as u16 ^ (1 << 15))
         };
-        // Blocks take factors of luma of 16 bits. LLVM makes better vectors of the plain loop for ARM,
-        // and none for SSE2.
-        let blocks = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
-            && y_mul < 1 << 15
-            && bd_y < 16;
         let last_row = (height.saturating_sub(1) / sy as usize).min(chh as usize - 1);
         let last_column = (width.saturating_sub(1) / sx as usize).min(cwu - 1);
         let chroma_cols = last_column + 1;
@@ -780,6 +897,52 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 *g = gr_mul * (cr.into() - c_base) + gb_mul * (cb.into() - c_base);
             }
         };
+        let small = |v: i32| i16::try_from(v).ok();
+        // Chroma is enlarged in 16 bits when four samples and all factors fit in them.
+        if params.matrix != 8
+            && sx <= 2
+            && (8..=12).contains(&bd_c)
+            && bd_y < 16
+            && b_mul < 1 << 16
+            && let (Some(y), Some(r), Some(gb), Some(gr)) =
+                (small(y_mul), small(r_mul), small(gb_mul), small(gr_mul))
+        {
+            let factors = Factors {
+                y,
+                bias: y_bias,
+                r,
+                g: [-gb, -gr],
+                b: b_mul as i16,
+            };
+            for chroma in &mut scratch.chroma {
+                chroma.resize(width, 0);
+            }
+            for (y, out_row) in rows {
+                // Chroma rows sit on even luma rows (4:2:0); odd rows are in between.
+                let above = (y / sy as usize).min(chh as usize - 1);
+                let below = if sy == 2 && y % 2 == 1 {
+                    (above + 1).min(last_row)
+                } else {
+                    above
+                };
+                let starts = [(1, cb_x0, cb_y0, cb_stride), (2, cr_x0, cr_y0, cr_stride)];
+                for (out, (c, x0, y0, stride)) in scratch.chroma.iter_mut().zip(starts) {
+                    let rows = [above, below]
+                        .map(|yc| &planes[c][(y0 + yc) * stride + x0..][..chroma_cols]);
+                    enlarge(rows, (4 * c_base) as i16, sx == 2, done, &mut out[..width]);
+                }
+                let chroma = scratch.chroma.each_ref().map(|chroma| &chroma[..width]);
+                let (luma, out) = (luma_row(y), &mut out_row[..width * 4]);
+                if same_scale && !SSE2 {
+                    mix_full(luma, chroma, factors, max as i16, alpha, out);
+                } else if b_mul < 1 << 15 {
+                    mix::<false, P, S>(luma, chroma, factors, last, alpha, out);
+                } else {
+                    mix::<true, P, S>(luma, chroma, factors, last, alpha, out);
+                }
+            }
+            return;
+        }
         // Terms of the chroma rows above and below the current luma row.
         scratch.above.resize(chroma_cols);
         scratch.below.resize(chroma_cols);
@@ -833,23 +996,10 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                     terms
                 };
                 let row = &mut out_row[..width * 4];
-                let mut done = 0;
-                if blocks {
-                    let blocks = (row.as_chunks_mut().0.iter_mut())
-                        .zip(luma.as_chunks().0)
-                        .zip(wide.r.as_chunks().0)
-                        .zip(wide.g.as_chunks().0)
-                        .zip(wide.b.as_chunks().0);
-                    for ((((out, luma), r), g), b) in blocks {
-                        block(luma, [r, g, b], [y_mul, y_bias], last, alpha, out);
-                    }
-                    done = width / BLOCK * BLOCK;
-                }
-                let columns = (row[4 * done..].chunks_exact_mut(4))
-                    .zip(&luma[done..])
-                    .zip(&wide.r[done..])
-                    .zip(&wide.g[done..])
-                    .zip(&wide.b[done..]);
+                let columns = (row.chunks_exact_mut(4).zip(luma))
+                    .zip(&wide.r)
+                    .zip(&wide.g)
+                    .zip(&wide.b);
                 if same_scale {
                     for ((((px, &yv), &r), &g), &b) in columns {
                         // The luma term has no fractional bits: only the chroma ones are rounded.
@@ -923,6 +1073,53 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The forms of [`mix`] differ in speed only.
+    #[test]
+    fn forms_of_mix_agree() {
+        fn agree<S: Sample + std::fmt::Debug>(depth: u8) {
+            let max = (1i32 << depth) - 1;
+            let mut seed = 1u32;
+            let mut next = |n: i32| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as i32 % n
+            };
+            for _ in 0..500 {
+                let luma: [u16; BLOCK] = std::array::from_fn(|_| next(max + 1) as u16);
+                let chroma: [[i16; BLOCK]; 2] =
+                    std::array::from_fn(|_| std::array::from_fn(|_| (next(16384) - 8192) as i16));
+                let factors = Factors {
+                    y: 1 << FRAC,
+                    bias: (1 << (FRAC - 1)) - (1 << (FRAC + 15)),
+                    r: next(32768) as i16,
+                    g: [-next(16384) as i16, -next(16384) as i16],
+                    b: next(32768) as i16,
+                };
+                let (alpha, last) = (S::from_u16(max as u16), (max - (1 << 15)) as i16);
+                let row = || [S::default(); 4 * BLOCK];
+                let [cb, cr] = &chroma;
+                let (mut plain, mut block, mut full) = (row(), row(), row());
+                for i in 0..BLOCK {
+                    let (c, out) = ([&cb[i..=i], &cr[i..=i]], &mut plain[4 * i..][..4]);
+                    mix::<false, _, _>(&luma[i..=i], c, factors, last, alpha, out);
+                }
+                mix_block::<false, _, _>(&luma, [cb, cr], factors, last, alpha, &mut block);
+                mix_full(&luma, [cb, cr], factors, max as i16, alpha, &mut full);
+                assert_eq!(plain, block);
+                assert_eq!(plain, full);
+
+                for i in 0..BLOCK {
+                    let (c, out) = ([&cb[i..=i], &cr[i..=i]], &mut plain[4 * i..][..4]);
+                    mix::<true, _, _>(&luma[i..=i], c, factors, last, alpha, out);
+                }
+                mix_block::<true, _, _>(&luma, [cb, cr], factors, last, alpha, &mut block);
+                assert_eq!(plain, block);
+            }
+        }
+        agree::<u8>(8);
+        agree::<u16>(8);
+        agree::<u16>(12);
+    }
 
     /// Large enough to be converted in bands, one per thread, with an odd number of rows.
     #[test]
