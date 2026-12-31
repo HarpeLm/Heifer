@@ -915,8 +915,8 @@ pub(crate) fn predict_from_plane<T: PlaneSample>(
     let fraction = Fraction {
         fx,
         fy,
-        w: (w / sw) as usize,
-        h: (h / sh) as usize,
+        w: per(w, sw) as usize,
+        h: per(h, sh) as usize,
         bit_depth,
     };
     if c == 0 {
@@ -924,6 +924,12 @@ pub(crate) fn predict_from_plane<T: PlaneSample>(
     } else {
         interpolate(plane, size, at, fraction, &CHROMA_FILTER, goal);
     }
+}
+
+/// `luma` samples in chroma, one in `sub`, which is 1 or 2: each block would take many divisions.
+#[inline(always)]
+pub(crate) fn per(luma: u32, sub: u32) -> u32 {
+    luma >> (sub >> 1)
 }
 
 /// The sample of component `c` that `mv` points at from the luma position (`x`, `y`), and how far
@@ -939,8 +945,11 @@ fn position(
         let at = (i64::from(x) + (mx >> 2), i64::from(y) + (my >> 2));
         return (at, ((mx & 3) as usize, (my & 3) as usize));
     }
-    let (mx, my) = (mx * 2 / i64::from(sw), my * 2 / i64::from(sh));
-    let at = (i64::from(x / sw) + (mx >> 3), i64::from(y / sh) + (my >> 3));
+    let (mx, my) = (mx << (2 - sw), my << (2 - sh));
+    let at = (
+        i64::from(per(x, sw)) + (mx >> 3),
+        i64::from(per(y, sh)) + (my >> 3),
+    );
     (at, ((mx & 7) as usize, (my & 7) as usize))
 }
 
