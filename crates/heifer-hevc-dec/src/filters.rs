@@ -48,6 +48,8 @@ pub struct FilterInfo {
     /// Motion of the unit, for the boundary strength of inter blocks: down to the last row of CTBs
     /// that has some.
     pub motion: Vec<EdgeMotion>,
+    /// Units before those of `motion`, that are not needed any more.
+    pub(crate) first_moved: usize,
     /// `QpY` of the coding unit covering each unit.
     pub qp_y: Vec<i8>,
     /// Samples that must not be modified by filters (PCM with loop filter disabled, or
@@ -76,6 +78,7 @@ impl FilterInfo {
         self.w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
         self.h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
         self.motion.clear();
+        self.first_moved = 0;
         self.palette.clear();
         self.slices.clear();
     }
@@ -100,7 +103,7 @@ impl FilterInfo {
     /// The motion that the pictures that use this one as collocated picture read.
     pub(crate) fn collocated(&self, poc: i32) -> MotionField {
         let motion = MotionField::by_lines(self.w4 as u32 * 4, self.h4 as u32 * 4, poc);
-        motion.add_lines(0, u32::MAX, &self.motion);
+        motion.add_lines(0, u32::MAX, self);
         motion
     }
 
@@ -108,6 +111,13 @@ impl FilterInfo {
     #[inline]
     fn is_kept(&self, unit: usize) -> bool {
         self.no_filter.get(unit) == Some(&true) || self.palette.get(unit) == Some(&true)
+    }
+
+    /// Forgets the motion of the units before `first`.
+    pub(crate) fn keep_motion_from(&mut self, first: usize) {
+        let gone = (first - self.first_moved).min(self.motion.len());
+        self.motion.drain(..gone);
+        self.first_moved = first;
     }
 
     fn at(&self, x: u32, y: u32) -> usize {
@@ -193,7 +203,8 @@ fn boundary_strength(
 ) -> usize {
     let (p, q) = (info.marks[ip], info.marks[iq]);
     // A prediction block has the same motion everywhere. That of a damaged picture may be missing.
-    let moved = match (info.motion.get(ip), info.motion.get(iq)) {
+    let motion = |unit: usize| info.motion.get(unit.wrapping_sub(info.first_moved));
+    let moved = match (motion(ip), motion(iq)) {
         (Some(&p), Some(&q)) => motion_strength(p, q),
         _ => false,
     };
