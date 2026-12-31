@@ -8,6 +8,7 @@ use crate::ahead::{AllBands, Publisher, RowsPicture};
 use crate::decoder::picture_threads;
 use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
+use crate::inter16;
 use crate::pairs::{self, Residual};
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::{CtbLayout, is_before};
@@ -483,20 +484,27 @@ impl Frame {
         out.chroma_format = self.chroma_format;
         out.full_range = self.full_range;
         out.matrix_coeffs = self.matrix_coeffs;
-        for c in 0..3 {
-            if crop.widths[c] == 0 {
-                out.planes[c].clear();
-                continue;
-            }
-            let src_w = self.widths[c] as usize;
-            let (x0, y0) = (crop.x[c] as usize, crop.y[c] as usize);
-            let (w, h) = (crop.widths[c] as usize, crop.heights[c] as usize);
-            out.planes[c].clear();
-            out.planes[c].reserve(w * h);
-            for y in y0..y0 + h {
-                let row = y * src_w + x0;
-                out.planes[c].extend_from_slice(&self.planes[c][row..row + w]);
-            }
+        crop_planes(&self.planes, self.widths, &crop, &mut out.planes);
+    }
+}
+
+/// Copies the samples of `planes` inside `crop`.
+fn crop_planes<T: Copy>(
+    planes: &[Vec<T>; 3],
+    widths: [u32; 3],
+    crop: &CropWindow,
+    out: &mut [Vec<T>; 3],
+) {
+    for c in 0..3 {
+        out[c].clear();
+        if crop.widths[c] == 0 {
+            continue;
+        }
+        let (x, w) = (crop.x[c] as usize, crop.widths[c] as usize);
+        let (y, h) = (crop.y[c] as usize, crop.heights[c] as usize);
+        out[c].reserve(w * h);
+        for row in planes[c].chunks(widths[c] as usize).skip(y).take(h) {
+            out[c].extend_from_slice(&row[x..x + w]);
         }
     }
 }
@@ -545,6 +553,19 @@ impl Frame8 {
         CropWindow::from_sps(self.widths, self.heights, sps)
     }
 
+    /// A copy cropped to the conformance window of `sps`.
+    pub(crate) fn cropped(&self, sps: &Sps) -> Self {
+        let crop = self.crop_window(sps);
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        crop_planes(&self.planes, self.widths, &crop, &mut planes);
+        Self {
+            widths: crop.widths,
+            heights: crop.heights,
+            planes,
+            ..*self
+        }
+    }
+
     /// Copies the cropped region `crop` into a 16-bit [`Frame`] (for wide callers/tests).
     pub fn to_frame_cropped(&self, crop: CropWindow) -> Frame {
         let mut planes = [Vec::new(), Vec::new(), Vec::new()];
@@ -569,6 +590,47 @@ impl Frame8 {
             chroma_format: self.chroma_format,
             full_range: self.full_range,
             matrix_coeffs: self.matrix_coeffs,
+        }
+    }
+}
+
+/// A decoded picture of a sequence, in the samples it was decoded in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedFrame {
+    /// 8-bit picture (`bit_depth == [8, 8]`).
+    U8(Frame8),
+    /// Any picture, 8-bit ones included.
+    U16(Frame),
+}
+
+impl DecodedFrame {
+    /// The picture in 16-bit samples, whatever its bit depth.
+    pub fn into_frame(self) -> Frame {
+        match self {
+            Self::U8(frame) => frame.to_frame_cropped(frame.full_window()),
+            Self::U16(frame) => frame,
+        }
+    }
+
+    pub(crate) fn samples(&self) -> Samples<'_> {
+        match self {
+            Self::U8(frame) => Samples::Narrow(frame),
+            Self::U16(frame) => Samples::Whole(frame),
+        }
+    }
+
+    pub(crate) fn view(&self) -> DecodedFrameView<'_> {
+        match self {
+            Self::U8(frame) => frame.view(frame.full_window()),
+            Self::U16(frame) => frame.view(frame.full_window()),
+        }
+    }
+
+    /// The picture cropped to the conformance window of `sps`.
+    pub(crate) fn cropped(&self, sps: &Sps) -> Self {
+        match self {
+            Self::U8(frame) => Self::U8(frame.cropped(sps)),
+            Self::U16(frame) => Self::U16(frame.cropped(sps)),
         }
     }
 }
@@ -699,6 +761,45 @@ impl ReconFrame for Frame8 {
     }
     fn view(&self, crop: CropWindow) -> DecodedFrameView<'_> {
         DecodedFrameView::U8(self, crop)
+    }
+}
+
+/// A picture that sequences decode, with the memory that goes from one to the next.
+pub(crate) trait SequenceFrame: ReconFrame + Default {
+    fn begin<'a>(sps: &'a Sps, pps: &'a Pps, buf: &mut SequenceBuffers) -> Reconstructor<'a, Self>;
+    /// Filters the picture and leaves it in `buf`.
+    fn end(recon: Reconstructor<'_, Self>, skip_filters: bool, buf: &mut SequenceBuffers);
+}
+
+/// Memory of a picture for the next one on the same thread.
+#[derive(Debug, Default)]
+pub(crate) struct SequenceBuffers {
+    pub(crate) recon: ReconstructorBuffers,
+    pub(crate) frame8: Frame8,
+    sao_scratch8: Vec<u8>,
+}
+
+impl SequenceFrame for Frame {
+    fn begin<'a>(sps: &'a Sps, pps: &'a Pps, buf: &mut SequenceBuffers) -> Reconstructor<'a, Self> {
+        Reconstructor::from_unset(sps, pps, std::mem::take(&mut buf.recon), None)
+    }
+    fn end(recon: Reconstructor<'_, Self>, skip_filters: bool, buf: &mut SequenceBuffers) {
+        buf.recon = recon.finish_into_buffers(skip_filters);
+    }
+}
+
+impl SequenceFrame for Frame8 {
+    fn begin<'a>(sps: &'a Sps, pps: &'a Pps, buf: &mut SequenceBuffers) -> Reconstructor<'a, Self> {
+        let SequenceBuffers {
+            recon,
+            frame8,
+            sao_scratch8,
+        } = std::mem::take(buf);
+        Reconstructor::from_unset_8(sps, pps, frame8, sao_scratch8, recon, None)
+    }
+    fn end(recon: Reconstructor<'_, Self>, skip_filters: bool, buf: &mut SequenceBuffers) {
+        (buf.frame8, buf.sao_scratch8, buf.recon) =
+            recon.finish_into_buffers_8(skip_filters, Frame::default(), Vec::new());
     }
 }
 
@@ -2085,23 +2186,79 @@ pub(crate) enum Samples<'a> {
     /// The picture being decoded, before the in-loop filters.
     Current,
     Whole(&'a Frame),
+    Narrow(&'a Frame8),
     /// A picture that may still be decoded, on another thread.
     Rows(&'a RowsPicture),
 }
 
 impl Samples<'_> {
-    /// The size of its planes, unless it is the current picture.
-    fn size(&self) -> Option<([u32; 3], [u32; 3])> {
+    /// The size of its planes and its bit depths, unless it is the current picture.
+    fn format(&self) -> Option<([u32; 3], [u32; 3], [u8; 2])> {
         match self {
             Self::Current => None,
-            Self::Whole(frame) => Some((frame.widths, frame.heights)),
-            Self::Rows(picture) => Some((picture.widths, picture.heights)),
+            Self::Whole(frame) => Some((frame.widths, frame.heights, frame.bit_depth)),
+            Self::Narrow(frame) => Some((frame.widths, frame.heights, frame.bit_depth)),
+            Self::Rows(picture) => Some((picture.widths, picture.heights, picture.bit_depth)),
+        }
+    }
+
+    /// Predicts component `c` of a block, given in luma samples, from another picture.
+    fn predict(
+        &self,
+        c: usize,
+        block: (u32, u32, u32, u32),
+        mv: inter::Mv,
+        sub: (u32, u32),
+        goal: impl inter::Goal,
+    ) {
+        let Some((widths, heights, bit_depth)) = self.format() else {
+            return;
+        };
+        let size = (widths[c] as usize, heights[c] as usize);
+        let depth = bit_depth[usize::from(c > 0)];
+        match self {
+            Self::Current => {}
+            Self::Whole(frame) => {
+                let plane = &&frame.planes[c][..];
+                inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+            }
+            Self::Narrow(frame) => {
+                let plane = &&frame.planes[c][..];
+                inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+            }
+            Self::Rows(picture) => match picture.bands() {
+                AllBands::Narrow(bands) => {
+                    let plane = &picture.plane(bands, c);
+                    inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+                }
+                AllBands::Wide(bands) => {
+                    let plane = &picture.plane(bands, c);
+                    inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+                }
+            },
         }
     }
 }
 
 /// A reference picture, its POC and its explicit weights.
 type UsedReference<'a> = (Samples<'a>, i32, Option<crate::slice::PredWeight>);
+
+/// The explicit weights of component `c`, unless they change nothing.
+fn explicit_weights(used: &[Option<UsedReference<'_>>; 2], c: usize) -> [Option<inter::Weight>; 2] {
+    let weights = used.map(|used| {
+        used.and_then(|(_, _, w)| w).map(|w| inter::Weight {
+            weight: w.weight[c],
+            offset: w.offset[c],
+            log2_denom: w.log2_denom[usize::from(c > 0)],
+        })
+    });
+    let neutral = |w: &inter::Weight| w.weight == 1 << w.log2_denom && w.offset == 0;
+    if weights.iter().flatten().all(neutral) {
+        [None; 2]
+    } else {
+        weights
+    }
+}
 
 /// Reusable backing storage for [`Reconstructor`], avoiding allocations across repeated decodes.
 #[derive(Debug, Default)]
@@ -2226,25 +2383,6 @@ impl<'a> Reconstructor<'a, Frame> {
         recon
     }
 
-    /// Waits for the motion that the blocks of the row of CTBs `ctb_y` are predicted from, which is that
-    /// of the same row: called where each row starts, and each slice.
-    pub(crate) fn wait_for_collocated(&mut self, ctb_y: u32) {
-        let place = self.publisher.as_ref().map(|p| p.place);
-        if let Some(picture) = self.collocated
-            && let Err(e) = picture.wait_for_motion((ctb_y + 1) * self.sps.ctb_size(), place)
-        {
-            self.error.get_or_insert(e);
-        }
-    }
-
-    /// Gives the lines to `publisher` as soon as they are finished.
-    pub(crate) fn publish(&mut self, publisher: Publisher<'a>) {
-        self.publisher = Some(publisher);
-        if let RowFilters::U16(rows) = &mut self.row_filters {
-            rows.soon = true;
-        }
-    }
-
     /// Like [`finish`](Self::finish), also returning the motion of every 4×4 luma block, for
     /// the pictures that use this one as collocated picture.
     pub fn finish_with_motion(self, skip_filters: bool, poc: i32) -> (Frame, inter::MotionField) {
@@ -2290,12 +2428,7 @@ impl<'a> Reconstructor<'a, Frame> {
             }
             self.frame.planes = planes;
         }
-        if let Some(publisher) = &mut self.publisher
-            && !self.cancel.is_raised()
-        {
-            publisher.motion(u32::MAX, &self.filter_info.motion);
-            publisher.lines(&self.frame.planes, self.frame.heights);
-        }
+        self.publish_the_rest();
         ReconstructorBuffers {
             frame: self.frame,
             decoded: self.decoded,
@@ -2438,6 +2571,7 @@ impl<'a> Reconstructor<'a, Frame8> {
             }
             self.frame.planes = planes;
         }
+        self.publish_the_rest();
         let buf = ReconstructorBuffers {
             frame: orig_frame,
             decoded: self.decoded,
@@ -2456,6 +2590,26 @@ impl<'a> Reconstructor<'a, Frame8> {
 // Only crate-private methods live in this impl block.
 #[allow(private_bounds)]
 impl<'a, F: ReconFrame> Reconstructor<'a, F> {
+    /// Waits for the motion that the blocks of the row of CTBs `ctb_y` are predicted from, which is that
+    /// of the same row: called where each row starts, and each slice.
+    pub(crate) fn wait_for_collocated(&mut self, ctb_y: u32) {
+        let place = self.publisher.as_ref().map(|p| p.place);
+        if let Some(picture) = self.collocated
+            && let Err(e) = picture.wait_for_motion((ctb_y + 1) * self.sps.ctb_size(), place)
+        {
+            self.error.get_or_insert(e);
+        }
+    }
+
+    /// Gives the lines to `publisher` as soon as they are finished.
+    pub(crate) fn publish(&mut self, publisher: Publisher<'a>) {
+        self.publisher = Some(publisher);
+        match &mut self.row_filters {
+            RowFilters::U8(rows) => rows.soon = true,
+            RowFilters::U16(rows) => rows.soon = true,
+        }
+    }
+
     /// Without scratch for the in-loop filters: for one row of CTBs of a wavefront, filtered later
     /// with the others.
     pub(crate) fn unfiltered(
@@ -2516,6 +2670,29 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         self.threads = picture_threads(self.sps, max_threads);
         let own_reference = self.pps.scc_extension.curr_pic_ref_enabled_flag;
         self.follow = filter && self.threads <= 1 && !own_reference;
+    }
+
+    /// Filters what can be once the row of CTBs `ctb_y` is decoded, and gives it to those that wait.
+    fn publish_row(&mut self, ctb_y: u32, rows: &mut filters::FilteredRows<F::Sample>) {
+        if let Some(publisher) = &mut self.publisher {
+            let decoded = (ctb_y + 1) * self.sps.ctb_size();
+            publisher.motion(decoded, &self.filter_info.motion);
+        }
+        self.follow(ctb_y, rows);
+        if let Some(publisher) = &mut self.publisher {
+            publisher.lines(self.frame.planes_mut(), rows.lines());
+        }
+    }
+
+    /// Gives all of the picture, once it is finished.
+    fn publish_the_rest(&mut self) {
+        if let Some(publisher) = &mut self.publisher
+            && !self.cancel.is_raised()
+        {
+            let heights = *self.frame.heights();
+            publisher.motion(u32::MAX, &self.filter_info.motion);
+            publisher.lines(self.frame.planes_mut(), heights);
+        }
     }
 
     /// Filters what can be once the row of CTBs `ctb_y` is decoded.
@@ -4027,59 +4204,80 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
         let stride = self.frame.widths()[c] as usize;
         for ((used, out), &mv) in used.iter().zip(&mut out).zip(&pu.motion.mv) {
-            match used {
-                Some((Samples::Rows(reference), _, _)) => {
-                    let y = pu.y.wrapping_add_signed(self.y_offset);
-                    let size = (stride, reference.heights[c] as usize);
-                    let block = (pu.x, y, pu.w, pu.h);
-                    let depth = reference.bit_depth[usize::from(c > 0)];
-                    match reference.bands() {
-                        AllBands::Narrow(bands) => {
-                            let from = &reference.plane(bands, c);
-                            inter::predict_from_plane(
-                                from, size, depth, c, block, mv, sub, rows, out,
-                            );
-                        }
-                        AllBands::Wide(bands) => {
-                            let from = &reference.plane(bands, c);
-                            inter::predict_from_plane(
-                                from, size, depth, c, block, mv, sub, rows, out,
-                            );
-                        }
-                    }
-                }
-                Some((Samples::Whole(reference), _, _)) => {
-                    let y = pu.y.wrapping_add_signed(self.y_offset);
-                    let plane = &&reference.planes[c][..];
-                    let size = (stride, reference.heights[c] as usize);
-                    let block = (pu.x, y, pu.w, pu.h);
-                    let depth = reference.bit_depth[usize::from(c > 0)];
-                    inter::predict_from_plane(plane, size, depth, c, block, mv, sub, rows, out);
-                }
-                Some((Samples::Current, _, _)) => {
+            if let Some((reference, _, _)) = used {
+                let goal = inter::Kept {
+                    rows: &mut *rows,
+                    out,
+                };
+                if let Samples::Current = reference {
                     // The parser checked that the samples are there: only the edges of the picture
                     // need more, and the lines that `grow` has yet to add do not.
-                    let plane = self.frame.plane(c);
+                    let plane = &self.frame.plane(c);
                     let size = (stride, plane.len() / stride);
                     let block = (pu.x, pu.y, pu.w, pu.h);
-                    let plane = &plane;
-                    inter::predict_from_plane(plane, size, bit_depth, c, block, mv, sub, rows, out);
+                    inter::predict_from_plane(plane, size, bit_depth, c, block, mv, sub, goal);
+                } else {
+                    let y = pu.y.wrapping_add_signed(self.y_offset);
+                    reference.predict(c, (pu.x, y, pu.w, pu.h), mv, sub, goal);
                 }
-                None => {}
             }
         }
-        let weights = used.map(|used| {
-            used.and_then(|(_, _, w)| w).map(|w| inter::Weight {
-                weight: w.weight[c],
-                offset: w.offset[c],
-                log2_denom: w.log2_denom[usize::from(c > 0)],
-            })
-        });
+        let weights = explicit_weights(used, c);
         let plane = &mut self.frame.plane_mut(c)[y as usize * stride + x as usize..];
         for (y, dst) in plane.chunks_mut(stride).take(h).enumerate() {
             let row = |l: usize| used[l].is_some().then(|| &out[l][y * w..][..w]);
             P::weight(&mut dst[..w], [row(0), row(1)], weights, bit_depth);
         }
+    }
+
+    /// Like [`predict_plane`](Self::predict_plane), straight into the picture: for predictions from
+    /// other pictures of at most 12 bits.
+    fn draw_plane(
+        &mut self,
+        pu: &PredictionUnit,
+        c: usize,
+        sub: (u32, u32),
+        used: &[Option<UsedReference<'_>>; 2],
+        buf: &mut Vec<i16>,
+    ) {
+        let (x, y, w, h) = if c == 0 {
+            (pu.x, pu.y, pu.w, pu.h)
+        } else {
+            (pu.x / sub.0, pu.y / sub.1, pu.w / sub.0, pu.h / sub.1)
+        };
+        buf.resize(2 * 64 * 64 + inter::ROWS, 0);
+        let (rows, first) = buf.split_at_mut(inter::ROWS);
+        let first = &mut first[..(w * h) as usize];
+        let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
+        let stride = self.frame.widths()[c] as usize;
+        let block = (pu.x, pu.y.wrapping_add_signed(self.y_offset), pu.w, pu.h);
+        let mut predictions = used.iter().zip(pu.motion.mv);
+        let mut next = || predictions.find_map(|(used, mv)| Some((used.as_ref()?.0, mv)));
+        let Some(mut last) = next() else { return };
+        let mut weights = explicit_weights(used, c);
+        if weights[1].is_none() {
+            weights.swap(0, 1);
+        }
+        let mut averaged = None;
+        if let Some(second) = next() {
+            let (reference, mv) = std::mem::replace(&mut last, second);
+            let rows = &mut *rows;
+            let goal = inter::Kept {
+                rows,
+                out: &mut *first,
+            };
+            reference.predict(c, block, mv, sub, goal);
+            averaged = Some(&*first);
+        }
+        let goal = inter16::Drawn {
+            rows,
+            first: averaged,
+            weights,
+            out: &mut self.frame.plane_mut(c)[y as usize * stride + x as usize..],
+            stride,
+            bit_depth,
+        };
+        last.0.predict(c, block, last.1, sub, goal);
     }
 
     /// Motion compensated prediction of an inter block (§8.5.3.3), written into the picture.
@@ -4096,10 +4294,13 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (reference, poc, lt) = *self.refs[list]
                 .get(i)
                 .ok_or(Error::Invalid("reference index outside the reference list"))?;
-            if (reference.size())
-                .is_some_and(|size| size != (*self.frame.widths(), self.ref_heights))
-            {
-                return Err(Error::Invalid("reference picture of another size"));
+            let format = (
+                *self.frame.widths(),
+                self.ref_heights,
+                *self.frame.bit_depth(),
+            );
+            if reference.format().is_some_and(|other| other != format) {
+                return Err(Error::Invalid("reference picture of another format"));
             }
             if let Samples::Rows(picture) = reference {
                 let place = self.publisher.as_ref().map(|p| p.place);
@@ -4131,8 +4332,15 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             3
         };
         let mut scratch = std::mem::take(&mut self.inter_scratch);
+        let drawn = used
+            .iter()
+            .flatten()
+            .all(|(reference, ..)| reference.format().is_some());
         for c in 0..planes {
-            if self.frame.bit_depth()[usize::from(c > 0)] <= 12 {
+            let narrow = self.frame.bit_depth()[usize::from(c > 0)] <= 12;
+            if narrow && drawn {
+                self.draw_plane(pu, c, sub, &used, &mut scratch.narrow);
+            } else if narrow {
                 self.predict_plane(pu, c, sub, &used, &mut scratch.narrow);
             } else {
                 self.predict_plane(pu, c, sub, &used, &mut scratch.wide);
@@ -4284,14 +4492,7 @@ impl Sink for Reconstructor<'_, Frame> {
         }
         let empty = RowFilters::U16(Default::default());
         if let RowFilters::U16(mut rows) = std::mem::replace(&mut self.row_filters, empty) {
-            if let Some(publisher) = &mut self.publisher {
-                let decoded = (ctb_y + 1) * self.sps.ctb_size();
-                publisher.motion(decoded, &self.filter_info.motion);
-            }
-            self.follow(ctb_y, &mut rows);
-            if let Some(publisher) = &mut self.publisher {
-                publisher.lines(&self.frame.planes, rows.lines());
-            }
+            self.publish_row(ctb_y, &mut rows);
             self.row_filters = RowFilters::U16(rows);
         }
     }
@@ -4332,6 +4533,7 @@ impl Sink for Reconstructor<'_, Frame> {
 impl Sink for Reconstructor<'_, Frame8> {
     fn start_row(&mut self, ctb_y: u32) {
         self.grow((ctb_y + 1) * self.sps.ctb_size());
+        self.wait_for_collocated(ctb_y);
     }
 
     fn row_of_ctbs(&mut self, ctb_y: u32) {
@@ -4340,7 +4542,7 @@ impl Sink for Reconstructor<'_, Frame8> {
         }
         let empty = RowFilters::U8(Default::default());
         if let RowFilters::U8(mut rows) = std::mem::replace(&mut self.row_filters, empty) {
-            self.follow(ctb_y, &mut rows);
+            self.publish_row(ctb_y, &mut rows);
             self.row_filters = RowFilters::U8(rows);
         }
     }
