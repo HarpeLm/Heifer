@@ -6,6 +6,8 @@
 //! [`SliceRefs`]. Only short-term reference pictures exist (long-term ones are rejected while
 //! parsing the slice header), so every `LongTermRefPic()` test of the spec is false.
 
+use std::sync::OnceLock;
+
 use crate::recon::{Frame, PlaneSample};
 
 /// A motion vector, in quarter luma samples.
@@ -147,6 +149,10 @@ pub struct MotionField {
     w4: usize,
     /// One entry per 4×4 luma block.
     blocks: Vec<ColMotion>,
+    /// In their place for a picture that others refer to while it is decoded: the blocks at each
+    /// multiple of 16 samples, by lines of blocks, once they are decoded. A line without any motion
+    /// is empty.
+    lines: Vec<OnceLock<Vec<ColMotion>>>,
     /// `PicOrderCntVal` of the picture.
     pub poc: i32,
 }
@@ -180,8 +186,39 @@ impl MotionField {
         Self {
             w4,
             blocks: vec![ColMotion::INTRA; w4 * h4],
+            lines: Vec::new(),
             poc,
         }
+    }
+
+    /// The field of a picture of `height` lines, still to be decoded.
+    pub(crate) fn by_lines(width: u32, height: u32, poc: i32) -> Self {
+        Self {
+            w4: width.div_ceil(4) as usize,
+            blocks: Vec::new(),
+            lines: (0..height.div_ceil(16)).map(|_| OnceLock::new()).collect(),
+            poc,
+        }
+    }
+
+    /// Whether the lines of blocks of the first `end` lines of samples are there.
+    pub(crate) fn is_known(&self, end: u32) -> bool {
+        let last = (end.div_ceil(16) as usize).min(self.lines.len());
+        last.checked_sub(1)
+            .is_none_or(|last| self.lines[last].get().is_some())
+    }
+
+    /// Adds the lines of blocks of the first `end` lines of samples but for the first `known` of
+    /// them, from the motion of every 4×4 block, empty for a picture without any. Returns how many
+    /// are there.
+    pub(crate) fn add_lines(&self, known: usize, end: u32, blocks: &[ColMotion]) -> usize {
+        let last = (end.div_ceil(16) as usize).min(self.lines.len());
+        for (at, line) in self.lines.iter().enumerate().take(last).skip(known) {
+            let units = blocks.get(4 * at * self.w4..).unwrap_or_default();
+            let units = units.iter().take(self.w4).step_by(4);
+            let _ = line.set(units.copied().collect());
+        }
+        last.max(known)
     }
 
     /// Sets the motion of a luma area.
@@ -200,11 +237,21 @@ impl MotionField {
 
     /// A field from the motion of every 4×4 block, `w4` blocks per row.
     pub fn from_blocks(w4: usize, blocks: Vec<ColMotion>, poc: i32) -> Self {
-        Self { w4, blocks, poc }
+        Self {
+            w4,
+            blocks,
+            lines: Vec::new(),
+            poc,
+        }
     }
 
     /// Motion at luma position (`x`, `y`).
     pub fn at(&self, x: u32, y: u32) -> ColMotion {
+        if !self.lines.is_empty() {
+            let line = self.lines.get(y as usize >> 4).and_then(OnceLock::get);
+            let block = line.and_then(|line| line.get(x as usize >> 4));
+            return block.copied().unwrap_or(ColMotion::INTRA);
+        }
         self.blocks
             .get((y as usize >> 2) * self.w4 + (x as usize >> 2))
             .copied()
@@ -709,10 +756,29 @@ fn filter<const TAPS: usize, T: Copy>(
     }
 }
 
+/// The samples of a component of a reference picture.
+pub(crate) trait Lines<T> {
+    /// The samples from line `y` on, if `count` lines follow each other in memory.
+    fn from(&self, y: usize, count: usize, stride: usize) -> Option<&[T]>;
+    fn line(&self, y: usize, stride: usize) -> &[T];
+}
+
+impl<T> Lines<T> for &[T] {
+    #[inline]
+    fn from(&self, y: usize, _count: usize, stride: usize) -> Option<&[T]> {
+        Some(&self[y * stride..])
+    }
+
+    #[inline]
+    fn line(&self, y: usize, stride: usize) -> &[T] {
+        &self[y * stride..][..stride]
+    }
+}
+
 /// Copies an area of a plane, whose samples outside it are those of its edges, as the spec does.
-#[cold]
+#[inline(never)]
 fn clamped_area<T: PlaneSample>(
-    plane: &[T],
+    plane: &impl Lines<T>,
     (stride, plane_h): (usize, usize),
     (x0, y0): (i64, i64),
     width: usize,
@@ -721,7 +787,7 @@ fn clamped_area<T: PlaneSample>(
     let (max_x, max_y) = (stride as i64 - 1, plane_h as i64 - 1);
     let inside_x = x0 >= 0 && x0 as usize + width <= stride;
     for (r, dst) in area.chunks_exact_mut(width).enumerate() {
-        let line = &plane[(y0 + r as i64).clamp(0, max_y) as usize * stride..][..stride];
+        let line = plane.line((y0 + r as i64).clamp(0, max_y) as usize, stride);
         if inside_x {
             dst.copy_from_slice(&line[x0 as usize..x0 as usize + width]);
         } else {
@@ -738,7 +804,7 @@ fn clamped_area<T: PlaneSample>(
 /// `TAPS` is 8 for luma and 4 for chroma; (`xi`, `yi`) is the integer sample position of the
 /// block in the reference plane.
 fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
-    plane: &[T],
+    plane: &impl Lines<T>,
     (stride, plane_h): (usize, usize),
     (xi, yi): (i64, i64),
     fraction: Fraction,
@@ -751,9 +817,12 @@ fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
     // is read in place.
     let (sw, sh) = (fraction.w + TAPS - 1, fraction.h + TAPS - 1);
     let (x0, y0) = (xi - before, yi - before);
-    if x0 >= 0 && y0 >= 0 && x0 as usize + sw <= stride && y0 as usize + sh <= plane_h {
-        let src = &plane[y0 as usize * stride + x0 as usize..];
-        P::interpolate(src, stride, fraction, filters, rows, out);
+    let inside = x0 >= 0 && y0 >= 0 && x0 as usize + sw <= stride && y0 as usize + sh <= plane_h;
+    let src = inside
+        .then(|| plane.from(y0 as usize, sh, stride))
+        .flatten();
+    if let Some(src) = src {
+        P::interpolate(&src[x0 as usize..], stride, fraction, filters, rows, out);
     } else {
         let (mut small, mut large);
         let area = if sw * sh <= 23 * 23 {
@@ -795,6 +864,7 @@ pub fn predict_component(
         large = [0i32; ROWS];
         &mut large
     };
+    let plane = &&plane[..];
     predict_from_plane(plane, size, bit_depth, c, (x, y, w, h), mv, sub, rows, out);
 }
 
@@ -805,7 +875,7 @@ pub(crate) const ROWS: usize = 64 * (64 + 7);
 /// [`ROWS`] at most.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
-    plane: &[T],
+    plane: &impl Lines<T>,
     size: (usize, usize),
     bit_depth: u8,
     c: usize,
@@ -825,9 +895,9 @@ pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
         bit_depth,
     };
     if c == 0 {
-        interpolate::<8, _, _>(plane, size, at, fraction, &LUMA_FILTER, rows, out);
+        interpolate::<8, T, _>(plane, size, at, fraction, &LUMA_FILTER, rows, out);
     } else {
-        interpolate::<4, _, _>(plane, size, at, fraction, &CHROMA_FILTER, rows, out);
+        interpolate::<4, T, _>(plane, size, at, fraction, &CHROMA_FILTER, rows, out);
     }
 }
 
