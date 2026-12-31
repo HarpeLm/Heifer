@@ -339,6 +339,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Lignes finies publiées par 32 au lieu de 64 (2026-12-31) | +2 à +4 % à 10 threads | les filtres en finissent 64 à la fois ; plus de réveils | des CTB de 16 ou 32 |
 | Mémoire des bandes d'une image finie reprise par les suivantes (2026-12-31) | 0 sur 4 vidéos à 4 et 10 threads, mémoire +2 à +11 % | le temps du système (3 à 6 % à 10 threads) vient des images rendues, pas des bandes | |
 | x86-64 compilé pour AVX2 : transformées par le chemin d'ARM au lieu de `pairs` (2026-12-31) | 0 à +1 % | LLVM réunit deux groupes de 4 valeurs dans `add_products`, deux fois plus lent qu'en SSE2 (5 % du temps au lieu de 2,6), mais les produits de 32 bits de l'autre chemin coûtent autant ; ces binaires ne gagnent que 1 à 3 % sur ceux par défaut | une passe sur 8 colonnes, si des utilisateurs compilent pour AVX2 |
+| x86-64, interpolation par paires : facteurs relus à chaque ligne au lieu d'être préparés avant la boucle (2026-12-31) | 50 instructions de moins par bloc, 14 de plus par ligne : non chronométré | LLVM sépare les facteurs, puis les réunit deux fois avant la boucle, et les remet dans l'ordre à chaque tour quand on les lui cache | une forme sans remise en ordre : 0,4 % d'une vidéo au mieux |
 
 ## HEIC, encodeur
 
