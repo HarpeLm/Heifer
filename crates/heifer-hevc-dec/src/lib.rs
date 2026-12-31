@@ -17,6 +17,9 @@ pub use recon::Frame;
 pub use sei::{AlphaChannelInfo, PicStruct, PicTiming, SourceScanType};
 pub use sequence::{LayerFrame, SequenceDecoder};
 
+mod ahead;
+#[cfg(test)]
+mod ahead_tests;
 mod bitreader;
 #[doc(hidden)]
 pub mod cabac;
@@ -72,11 +75,19 @@ pub enum Error {
 
 /// A flag that stops the decoding of a picture, if any: see [`DecodeWorkspace::set_cancel`].
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Cancel(Option<Arc<AtomicBool>>);
+pub(crate) struct Cancel(Option<Arc<AtomicBool>>, Option<Arc<AtomicBool>>);
 
 impl Cancel {
     pub(crate) fn is_raised(&self) -> bool {
-        self.0.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+        let raised = |flag: &Option<Arc<AtomicBool>>| {
+            flag.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+        };
+        raised(&self.0) || raised(&self.1)
+    }
+
+    /// Stops when `flag` is raised too.
+    pub(crate) fn or(&self, flag: Arc<AtomicBool>) -> Self {
+        Self(self.0.clone(), Some(flag))
     }
 
     pub(crate) fn check(&self) -> Result<(), Error> {
