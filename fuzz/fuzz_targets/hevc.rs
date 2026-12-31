@@ -19,8 +19,19 @@ fuzz_target!(|data: &[u8]| {
     let mut display_decoder = SequenceDecoder::new(options);
     // And with every layer, for multi-view streams.
     let mut layer_decoder = SequenceDecoder::new(options);
-    for unit in access_units(data).into_iter().take(16) {
-        let _ = decoder.decode(unit);
+    // Pictures decoded at once are the same.
+    let mut ahead = SequenceDecoder::new(options.with_max_threads(3));
+    let units = access_units(data);
+    for (at, unit) in units.iter().take(16).enumerate() {
+        while let Some(next) = units.get(at + ahead.pictures_ahead()) {
+            if !ahead.decode_ahead(next) {
+                break;
+            }
+        }
+        assert!(
+            decoder.decode(unit) == ahead.decode(unit),
+            "a picture decoded ahead differs"
+        );
         let _ = display_decoder.decode_in_display_order(unit);
         let _ = layer_decoder.decode_layers_in_display_order(unit);
     }
