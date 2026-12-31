@@ -8,14 +8,16 @@
 //! are decoded with [`SequenceDecoder::decode_layers`].
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ahead::{Outcome, Place, Places, Publisher, RowsPicture, Workers};
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
 use crate::params::{HrdParameters, ParameterSets, Sps, TimingInfo, VpsExtension};
-use crate::recon::{Frame, Reconstructor};
+use crate::recon::{Frame, Reconstructor, ReconstructorBuffers, Samples};
 use crate::refs::{PocState, RefPic, slice_lists};
 use crate::scan::tiles_fit;
 use crate::sei::{
@@ -23,7 +25,7 @@ use crate::sei::{
     parse_stereo_views,
 };
 use crate::slice::{LongTermRef, SliceHeader, SliceType};
-use crate::syntax::{Picture, decode_slice_segment};
+use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
 use crate::wavefront;
 use crate::{Cancel, Error};
 
@@ -45,42 +47,50 @@ pub struct LayerFrame {
 #[derive(Debug, Clone)]
 struct DecodedPicture {
     poc: i32,
-    /// The filtered picture at its coded size (before cropping).
-    frame: Frame,
-    /// Its motion, for temporal motion vector prediction.
-    motion: MotionField,
-    /// Cb and Cr when the colour planes are coded apart: `frame` is then the luma alone.
-    other_planes: Vec<(Frame, MotionField)>,
     /// Marked as used for long-term reference.
     long_term: bool,
+    content: Arc<Content>,
 }
 
-impl DecodedPicture {
-    /// What pictures predict from: the picture, or its `colour_plane_id` coded apart.
-    fn reference(&self, colour_plane_id: u8) -> Option<(&Frame, &MotionField)> {
-        match colour_plane_id {
-            0 => Some((&self.frame, &self.motion)),
-            c => self
-                .other_planes
-                .get(usize::from(c) - 1)
-                .map(|p| (&p.0, &p.1)),
-        }
-    }
+/// The filtered samples of a picture at its coded size (before cropping), and its motion for temporal
+/// motion vector prediction.
+#[derive(Debug)]
+enum Content {
+    /// One picture, or three when the colour planes are coded apart.
+    Whole(Vec<(Frame, MotionField)>),
+    /// Decoded [ahead](SequenceDecoder::decode_ahead).
+    Rows(RowsPicture),
+}
 
-    /// The picture with all its colours.
-    fn whole(&self) -> Cow<'_, Frame> {
-        let [(cb, _), (cr, _)] = &self.other_planes[..] else {
-            return Cow::Borrowed(&self.frame);
-        };
-        let mut whole = self.frame.clone();
-        whole.chroma_format = 3;
-        for (c, plane) in [(1, cb), (2, cr)] {
-            whole.widths[c] = plane.widths[0];
-            whole.heights[c] = plane.heights[0];
-            whole.planes[c].clone_from(&plane.planes[0]);
+impl Content {
+    /// What pictures predict from: the picture, or its `colour_plane_id` coded apart.
+    fn reference(&self, colour_plane_id: u8) -> Option<(Samples<'_>, &MotionField)> {
+        match self {
+            Self::Whole(planes) => {
+                let (frame, motion) = planes.get(usize::from(colour_plane_id))?;
+                Some((Samples::Whole(frame), motion))
+            }
+            Self::Rows(picture) if colour_plane_id == 0 => {
+                Some((Samples::Rows(picture), &picture.motion))
+            }
+            Self::Rows(_) => None,
         }
-        Cow::Owned(whole)
     }
+}
+
+/// The picture with all its colours, from those coded apart if there are several.
+fn whole(planes: &[(Frame, MotionField)]) -> Cow<'_, Frame> {
+    let [(luma, _), (cb, _), (cr, _)] = planes else {
+        return Cow::Borrowed(&planes[0].0);
+    };
+    let mut whole = luma.clone();
+    whole.chroma_format = 3;
+    for (c, plane) in [(1, cb), (2, cr)] {
+        whole.widths[c] = plane.widths[0];
+        whole.heights[c] = plane.heights[0];
+        whole.planes[c].clone_from(&plane.planes[0]);
+    }
+    Cow::Owned(whole)
 }
 
 /// Per-layer DPB and POC state for non-base layers (`nuh_layer_id > 0`).
@@ -96,33 +106,49 @@ struct LayerState {
 #[derive(Debug, Default)]
 pub struct SequenceDecoder {
     options: DecodeOptions,
-    sets: ParameterSets,
+    /// After the last picture decoded.
+    state: State,
+    /// Extra per-layer state for multi-view (MV-HEVC) streams; empty for single-layer.
+    extra_layers: Vec<(u8, LayerState)>,
+    /// The last alpha channel information.
+    alpha_info: Option<AlphaChannelInfo>,
+    /// `ViewId` of the left and right views, as last told.
+    stereo_views: Option<(u16, u16)>,
+    /// Decoded pictures waiting to be output in display order: POC, `PicLatencyCount` and
+    /// cropped picture.
+    pending: Vec<(i32, u32, Frame)>,
+    /// Decoded multi-layer access units waiting to be output in display order.
+    pending_layers: Vec<(i32, u32, Vec<LayerFrame>)>,
+    pub(crate) cancel: Cancel,
+    ahead: Ahead,
+}
+
+/// What decoding a picture of the base layer reads of those before it.
+#[derive(Debug, Clone, Default)]
+struct State {
+    sets: Arc<ParameterSets>,
     poc: PocState,
     dpb: Vec<DecodedPicture>,
     /// A coded video sequence has started (an IRAP picture was decoded).
     started: bool,
     /// The last IRAP picture started a new sequence, so its RASL pictures cannot be decoded.
     skip_rasl: bool,
-    /// Extra per-layer state for multi-view (MV-HEVC) streams; empty for single-layer.
-    extra_layers: Vec<(u8, LayerState)>,
     /// Active base-layer SPS ID, for metadata getters.
     active_base_sps: Option<u8>,
     /// `pic_timing` SEI parsed from the most recently decoded base-layer picture.
     last_pic_timing: Option<PicTiming>,
-    /// The last alpha channel information.
-    alpha_info: Option<AlphaChannelInfo>,
-    /// `ViewId` of the left and right views, as last told.
-    stereo_views: Option<(u16, u16)>,
     /// Result of the decoded picture hash check for the most recently decoded base-layer picture.
     last_hash_check: Option<&'static str>,
-    /// Decoded pictures waiting to be output in display order: POC, `PicLatencyCount` and
-    /// cropped picture.
-    pending: Vec<(i32, u32, Frame)>,
-    /// Decoded multi-layer access units waiting to be output in display order.
-    pending_layers: Vec<(i32, u32, Vec<LayerFrame>)>,
     /// Facts about the last decoded picture, for output in display order.
     last: LastPicture,
-    pub(crate) cancel: Cancel,
+}
+
+/// What the headers of a picture tell.
+struct Plan {
+    poc: i32,
+    pps_id: usize,
+    irap: bool,
+    last: LastPicture,
 }
 
 /// The last decoded picture: its POC, whether it started a new coded video sequence, whether
@@ -140,222 +166,31 @@ struct LastPicture {
     max_latency: Option<u32>,
 }
 
-impl SequenceDecoder {
-    /// A decoder with no parameter sets and no reference pictures.
-    pub fn new(options: DecodeOptions) -> Self {
-        Self {
-            options,
-            ..Self::default()
-        }
-    }
-
-    /// Decoding fails with [`Error::Cancelled`] soon after `flag` becomes `true`: it is read at
-    /// each row of coding tree blocks.
-    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
-        self.cancel = Cancel(Some(flag));
-    }
-
-    /// Adds the parameter sets (VPS, SPS, PPS) of an Annex B stream, such as the NAL units of
-    /// an `hvcC` box. Of the other NAL units, only the messages about
-    /// [transparency](Self::alpha_channel_info) and [stereo views](Self::stereo_view_ids) are read.
-    pub fn add_parameter_sets(&mut self, stream: &[u8]) -> Result<(), Error> {
-        for nal in split_annex_b(stream).filter(|nal| is_read(nal)) {
-            if let Ok(nal) = NalUnit::parse(nal) {
-                self.read_layer_messages(&nal);
-            }
-        }
-        self.sets
-            .add_raw_units(split_annex_b(stream), false, self.cancel.flag())
-    }
-
-    /// Like [`decode`](Self::decode), from the NAL units (without start codes) of a picture whose
-    /// parameter sets are all in `base` or before its first slice: earlier ones are forgotten.
-    #[doc(hidden)]
-    pub fn decode_units<'n>(
-        &mut self,
-        base: Option<&ParameterSets>,
-        units: impl IntoIterator<Item = &'n [u8]>,
-    ) -> Result<Frame, Error> {
-        let (units, nals) = self.parse_units(units)?;
-        let first = first_base_slice(&nals)?;
-        let leading = nals
-            .iter()
-            .take_while(|n| !n.header.unit_type.is_slice())
-            .filter(|n| n.header.layer_id == 0);
-        self.sets = ParameterSets::of_picture(base, leading, first, self.cancel.flag())?;
-        self.decode_nals_or_skip(&units, &nals)?
-            .ok_or(Error::Unimplemented(
-                "RASL picture after a random access point (its references are missing)",
-            ))
-    }
-
-    /// Forgets the reference pictures: the next picture must be a random access point.
-    pub fn reset(&mut self) {
-        self.dpb.clear();
-        self.poc = PocState::default();
-        self.started = false;
-        self.skip_rasl = false;
-        self.extra_layers.clear();
-        self.pending.clear();
-        self.pending_layers.clear();
-        self.last_pic_timing = None;
-        self.last_hash_check = None;
-    }
-
-    /// Result of the decoded picture hash check for the most recently decoded picture.
-    pub fn last_hash_check(&self) -> HashCheck {
-        match self.last_hash_check {
-            Some(kind) => HashCheck::Verified(kind),
-            None => HashCheck::NotChecked,
-        }
-    }
-
-    fn base_sps(&self) -> Option<&Sps> {
-        if let Some(id) = self.active_base_sps
-            && let Some(sps) = self.sets.sps[usize::from(id)].as_ref()
-        {
-            return Some(sps);
-        }
-        self.sets.sps.iter().find_map(Option::as_ref)
-    }
-
-    /// Timing information from the active SPS VUI, falling back to its VPS.
-    pub fn timing_info(&self) -> Option<TimingInfo> {
-        let sps = self.base_sps()?;
-        sps.vui
-            .as_ref()
-            .and_then(|v| v.timing_info)
-            .or_else(|| self.sets.vps_of(sps).and_then(|v| v.timing_info))
-    }
-
-    /// HRD parameters from the active SPS VUI, falling back to its VPS.
-    pub fn hrd_parameters(&self) -> Option<&HrdParameters> {
-        let sps = self.base_sps()?;
-        sps.vui
-            .as_ref()
-            .and_then(|v| v.hrd.as_ref())
-            .or_else(|| self.sets.vps_of(sps).and_then(|v| v.hrd.as_ref()))
-    }
-
-    /// `field_seq_flag` from the active SPS VUI (false when absent).
-    pub fn field_seq(&self) -> bool {
-        self.base_sps()
-            .and_then(|s| s.vui.as_ref())
-            .is_some_and(|v| v.field_seq_flag)
-    }
-
-    /// `frame_field_info_present_flag` from the active SPS VUI (false when absent).
-    pub fn frame_field_info_present(&self) -> bool {
-        self.base_sps()
-            .and_then(|s| s.vui.as_ref())
-            .is_some_and(|v| v.frame_field_info_present_flag)
-    }
-
-    /// `pic_timing` SEI parsed from the most recently decoded base-layer picture, if present.
-    pub fn last_pic_timing(&self) -> Option<PicTiming> {
-        self.last_pic_timing
-    }
-
-    /// Available `(layer_id, view_id)` pairs signalled in the active VPS extension.
-    pub fn view_ids(&self) -> Vec<(u8, u16)> {
-        let Some(ext) = self.vps_extension() else {
-            return Vec::new();
+impl State {
+    /// Adds the parameter sets before the first slice.
+    fn add_sets(&mut self, nals: &[NalUnit<'_>], cancel: &Cancel) -> Result<(), Error> {
+        let is_set = |n: &&NalUnit<'_>| {
+            matches!(
+                n.header.unit_type,
+                NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps
+            )
         };
-        ext.layer_ids
-            .iter()
-            .map(|&lid| (lid, ext.view_id_of(lid)))
-            .collect()
-    }
-
-    /// The layer of [`decode_layers`](Self::decode_layers) that holds the alpha plane of the base
-    /// one, as its luma: videos with transparency made by Apple devices have one.
-    pub fn alpha_layer(&self) -> Option<u8> {
-        self.vps_extension()?.alpha_layer()
-    }
-
-    /// The layers of [`decode_layers`](Self::decode_layers) that show the scene from another side,
-    /// the base layer first: two for a stereo video. Alpha planes and depth maps are left out.
-    pub fn view_layers(&self) -> Vec<u8> {
-        self.vps_extension()
-            .map_or_else(|| vec![0], |ext| ext.view_layers())
-    }
-
-    /// How to read the samples of [`alpha_layer`](Self::alpha_layer), if the stream tells.
-    pub fn alpha_channel_info(&self) -> Option<AlphaChannelInfo> {
-        self.alpha_info
-    }
-
-    /// `ViewId` of the views for the left eye and for the right one, if the stream tells:
-    /// [`view_ids`](Self::view_ids) gives those of the layers.
-    pub fn stereo_view_ids(&self) -> Option<(u16, u16)> {
-        self.stereo_views
-    }
-
-    fn vps_extension(&self) -> Option<&VpsExtension> {
-        self.sets.vps_of(self.base_sps()?)?.extension.as_ref()
-    }
-
-    /// Reads what tells how to show the layers together. The pictures decode without it: a damaged
-    /// message is left out.
-    fn read_layer_messages(&mut self, nal: &NalUnit<'_>) {
-        if nal.header.unit_type != NalUnitType::PrefixSei {
-            return;
+        let leading = (nals.iter()).take_while(|n| !n.header.unit_type.is_slice());
+        let mut sets = leading.filter(is_set).peekable();
+        // Pictures decoded ahead may have the same sets, that change for a copy of them.
+        if sets.peek().is_some() {
+            Arc::make_mut(&mut self.sets).add_nals_batch(sets, cancel.flag())?;
         }
-        if let Ok(Some(info)) = parse_alpha_channel_info(&nal.rbsp) {
-            self.alpha_info = Some(info);
-        }
-        if let Ok(Some(views)) = parse_stereo_views(&nal.rbsp) {
-            self.stereo_views = Some(views);
-        }
+        Ok(())
     }
 
-    /// Decodes the next picture. `stream` is an Annex B stream holding the NAL units of one
-    /// picture (an access unit), parameter sets included if any; the picture is returned
-    /// cropped to its conformance window.
-    ///
-    /// For multi-view (MV-HEVC) access units, decodes only the base layer (`layer_id == 0`);
-    /// use [`decode_layers`](Self::decode_layers) to decode all views.
-    pub fn decode(&mut self, stream: &[u8]) -> Result<Frame, Error> {
-        self.decode_or_skip(stream)?.ok_or(Error::Unimplemented(
-            "RASL picture after a random access point (its references are missing)",
-        ))
-    }
-
-    /// Like [`decode`](Self::decode), but returns `Ok(None)` when a leading RASL picture after
-    /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
-    /// unavailable.
-    pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
-        let (units, nals) = self.parse_units(split_annex_b(stream))?;
-        self.sets.add_nals_batch(
-            nals.iter().take_while(|n| !n.header.unit_type.is_slice()),
-            self.cancel.flag(),
-        )?;
-        self.decode_nals_or_skip(&units, &nals)
-    }
-
-    /// The NAL units that are read, as sent and unescaped.
-    #[allow(clippy::type_complexity)] // a pair of lists that `decode_slices` takes apart
-    fn parse_units<'n>(
-        &self,
-        raw_units: impl IntoIterator<Item = &'n [u8]>,
-    ) -> Result<(Vec<&'n [u8]>, Vec<NalUnit<'n>>), Error> {
-        let mut units: Vec<&'n [u8]> = Vec::new();
-        let mut nals: Vec<NalUnit<'n>> = Vec::new();
-        for (idx, nal) in raw_units.into_iter().filter(|nal| is_read(nal)).enumerate() {
-            if idx & 255 == 0 {
-                self.cancel.check()?;
-            }
-            units.push(nal);
-            nals.push(NalUnit::parse(nal)?);
-        }
-        Ok((units, nals))
-    }
-
-    fn decode_nals_or_skip(
+    /// Reads the headers of the next picture, and removes the pictures that it no longer needs.
+    /// `None` if it is a RASL picture to skip.
+    fn plan(
         &mut self,
-        units: &[&[u8]],
+        options: &DecodeOptions,
         nals: &[NalUnit<'_>],
-    ) -> Result<Option<Frame>, Error> {
+    ) -> Result<Option<Plan>, Error> {
         self.last_hash_check = None;
         let first = first_base_slice(nals)?;
         let nal_type = match first.header.unit_type {
@@ -384,10 +219,10 @@ impl SequenceDecoder {
             .sets
             .get(usize::from(header.slice_pic_parameter_set_id))?;
         self.active_base_sps = Some(sps.sps_seq_parameter_set_id);
-        let max_pixels = if self.options.max_pixels == 0 {
+        let max_pixels = if options.max_pixels == 0 {
             DEFAULT_MAX_PIXELS
         } else {
-            self.options.max_pixels
+            options.max_pixels
         };
         if u64::from(sps.pic_width_in_luma_samples) * u64::from(sps.pic_height_in_luma_samples)
             > max_pixels
@@ -436,30 +271,7 @@ impl SequenceDecoder {
             sps.log2_max_pic_order_cnt_lsb,
         )?;
 
-        let picture = self.decode_slices(
-            units,
-            nals,
-            sps.separate_colour_plane_flag,
-            poc,
-            0,
-            &self.dpb,
-            &[],
-        )?;
-        let frame = picture.whole();
-        self.last_hash_check = verify_layer_hash(
-            nals,
-            0,
-            sps.chroma_format_idc,
-            &frame,
-            self.options.verify_hash,
-            self.options.skip_loop_filters,
-        )?;
-        let cropped = if sps.conf_win_offsets == [0; 4] {
-            frame.into_owned()
-        } else {
-            frame.cropped(sps)
-        };
-        self.last = LastPicture {
+        let last = LastPicture {
             poc,
             new_sequence,
             drop_prior: irap
@@ -472,14 +284,402 @@ impl SequenceDecoder {
                 (sps.max_num_reorder_pics).saturating_add(sps.max_latency_increase_plus1 - 1)
             }),
         };
-        self.dpb.push(picture);
+        Ok(Some(Plan {
+            poc,
+            pps_id: usize::from(header.slice_pic_parameter_set_id),
+            irap,
+            last,
+        }))
+    }
+
+    /// The picture of `plan` is decoded, or will be before those that refer to it.
+    fn keep(&mut self, plan: &Plan, nals: &[NalUnit<'_>], content: Arc<Content>) {
+        self.last = plan.last;
+        self.dpb.push(DecodedPicture {
+            poc: plan.poc,
+            long_term: false,
+            content,
+        });
         if nals
             .iter()
             .any(|n| n.header.unit_type == NalUnitType::Other(36))
         {
             self.started = false;
         }
+    }
+}
+
+impl SequenceDecoder {
+    /// A decoder with no parameter sets and no reference pictures.
+    pub fn new(options: DecodeOptions) -> Self {
+        let mut ahead = Ahead::default();
+        ahead.places = Arc::new(Places::new(options.max_threads.min(MAX_THREADS)));
+        Self {
+            options,
+            ahead,
+            ..Self::default()
+        }
+    }
+
+    /// Decoding fails with [`Error::Cancelled`] soon after `flag` becomes `true`: it is read at
+    /// each row of coding tree blocks.
+    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.ahead.clear();
+        self.cancel = Cancel(Some(flag), None);
+    }
+
+    /// Adds the parameter sets (VPS, SPS, PPS) of an Annex B stream, such as the NAL units of
+    /// an `hvcC` box. Of the other NAL units, only the messages about
+    /// [transparency](Self::alpha_channel_info) and [stereo views](Self::stereo_view_ids) are read.
+    pub fn add_parameter_sets(&mut self, stream: &[u8]) -> Result<(), Error> {
+        for nal in split_annex_b(stream).filter(|nal| is_read(nal)) {
+            if let Ok(nal) = NalUnit::parse(nal) {
+                self.read_layer_messages(&nal);
+            }
+        }
+        self.ahead.clear();
+        Arc::make_mut(&mut self.state.sets).add_raw_units(
+            split_annex_b(stream),
+            false,
+            self.cancel.flag(),
+        )
+    }
+
+    /// Like [`decode`](Self::decode), from the NAL units (without start codes) of a picture whose
+    /// parameter sets are all in `base` or before its first slice: earlier ones are forgotten.
+    #[doc(hidden)]
+    pub fn decode_units<'n>(
+        &mut self,
+        base: Option<&ParameterSets>,
+        units: impl IntoIterator<Item = &'n [u8]>,
+    ) -> Result<Frame, Error> {
+        let (units, nals) = self.parse_units(units)?;
+        let first = first_base_slice(&nals)?;
+        let leading = nals
+            .iter()
+            .take_while(|n| !n.header.unit_type.is_slice())
+            .filter(|n| n.header.layer_id == 0);
+        self.ahead.clear();
+        let sets = ParameterSets::of_picture(base, leading, first, self.cancel.flag())?;
+        self.state.sets = Arc::new(sets);
+        self.decode_nals_or_skip(&units, &nals)?
+            .ok_or(Error::Unimplemented(
+                "RASL picture after a random access point (its references are missing)",
+            ))
+    }
+
+    /// Forgets the reference pictures: the next picture must be a random access point.
+    pub fn reset(&mut self) {
+        self.ahead.clear();
+        self.state = State {
+            sets: std::mem::take(&mut self.state.sets),
+            active_base_sps: self.state.active_base_sps,
+            last: self.state.last,
+            ..State::default()
+        };
+        self.extra_layers.clear();
+        self.pending.clear();
+        self.pending_layers.clear();
+    }
+
+    /// Result of the decoded picture hash check for the most recently decoded picture.
+    pub fn last_hash_check(&self) -> HashCheck {
+        match self.state.last_hash_check {
+            Some(kind) => HashCheck::Verified(kind),
+            None => HashCheck::NotChecked,
+        }
+    }
+
+    fn base_sps(&self) -> Option<&Sps> {
+        if let Some(id) = self.state.active_base_sps
+            && let Some(sps) = self.state.sets.sps[usize::from(id)].as_ref()
+        {
+            return Some(sps);
+        }
+        self.state.sets.sps.iter().find_map(Option::as_ref)
+    }
+
+    /// Timing information from the active SPS VUI, falling back to its VPS.
+    pub fn timing_info(&self) -> Option<TimingInfo> {
+        let sps = self.base_sps()?;
+        sps.vui
+            .as_ref()
+            .and_then(|v| v.timing_info)
+            .or_else(|| self.state.sets.vps_of(sps).and_then(|v| v.timing_info))
+    }
+
+    /// HRD parameters from the active SPS VUI, falling back to its VPS.
+    pub fn hrd_parameters(&self) -> Option<&HrdParameters> {
+        let sps = self.base_sps()?;
+        sps.vui
+            .as_ref()
+            .and_then(|v| v.hrd.as_ref())
+            .or_else(|| self.state.sets.vps_of(sps).and_then(|v| v.hrd.as_ref()))
+    }
+
+    /// `field_seq_flag` from the active SPS VUI (false when absent).
+    pub fn field_seq(&self) -> bool {
+        self.base_sps()
+            .and_then(|s| s.vui.as_ref())
+            .is_some_and(|v| v.field_seq_flag)
+    }
+
+    /// `frame_field_info_present_flag` from the active SPS VUI (false when absent).
+    pub fn frame_field_info_present(&self) -> bool {
+        self.base_sps()
+            .and_then(|s| s.vui.as_ref())
+            .is_some_and(|v| v.frame_field_info_present_flag)
+    }
+
+    /// `pic_timing` SEI parsed from the most recently decoded base-layer picture, if present.
+    pub fn last_pic_timing(&self) -> Option<PicTiming> {
+        self.state.last_pic_timing
+    }
+
+    /// Available `(layer_id, view_id)` pairs signalled in the active VPS extension.
+    pub fn view_ids(&self) -> Vec<(u8, u16)> {
+        let Some(ext) = self.vps_extension() else {
+            return Vec::new();
+        };
+        ext.layer_ids
+            .iter()
+            .map(|&lid| (lid, ext.view_id_of(lid)))
+            .collect()
+    }
+
+    /// The layer of [`decode_layers`](Self::decode_layers) that holds the alpha plane of the base
+    /// one, as its luma: videos with transparency made by Apple devices have one.
+    pub fn alpha_layer(&self) -> Option<u8> {
+        self.vps_extension()?.alpha_layer()
+    }
+
+    /// The layers of [`decode_layers`](Self::decode_layers) that show the scene from another side,
+    /// the base layer first: two for a stereo video. Alpha planes and depth maps are left out.
+    pub fn view_layers(&self) -> Vec<u8> {
+        self.vps_extension()
+            .map_or_else(|| vec![0], |ext| ext.view_layers())
+    }
+
+    /// How to read the samples of [`alpha_layer`](Self::alpha_layer), if the stream tells.
+    pub fn alpha_channel_info(&self) -> Option<AlphaChannelInfo> {
+        self.alpha_info
+    }
+
+    /// `ViewId` of the views for the left eye and for the right one, if the stream tells:
+    /// [`view_ids`](Self::view_ids) gives those of the layers.
+    pub fn stereo_view_ids(&self) -> Option<(u16, u16)> {
+        self.stereo_views
+    }
+
+    fn vps_extension(&self) -> Option<&VpsExtension> {
+        self.state.sets.vps_of(self.base_sps()?)?.extension.as_ref()
+    }
+
+    /// Reads what tells how to show the layers together. The pictures decode without it: a damaged
+    /// message is left out.
+    fn read_layer_messages(&mut self, nal: &NalUnit<'_>) {
+        if nal.header.unit_type != NalUnitType::PrefixSei {
+            return;
+        }
+        if let Ok(Some(info)) = parse_alpha_channel_info(&nal.rbsp) {
+            self.alpha_info = Some(info);
+        }
+        if let Ok(Some(views)) = parse_stereo_views(&nal.rbsp) {
+            self.stereo_views = Some(views);
+        }
+    }
+
+    /// Decodes the next picture. `stream` is an Annex B stream holding the NAL units of one
+    /// picture (an access unit), parameter sets included if any; the picture is returned
+    /// cropped to its conformance window.
+    ///
+    /// For multi-view (MV-HEVC) access units, decodes only the base layer (`layer_id == 0`);
+    /// use [`decode_layers`](Self::decode_layers) to decode all views.
+    pub fn decode(&mut self, stream: &[u8]) -> Result<Frame, Error> {
+        self.decode_or_skip(stream)?.ok_or(Error::Unimplemented(
+            "RASL picture after a random access point (its references are missing)",
+        ))
+    }
+
+    /// Like [`decode`](Self::decode), but returns `Ok(None)` when a leading RASL picture after
+    /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
+    /// unavailable.
+    pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
+        if let Some(decoded) = self.take_ahead(stream) {
+            return Ok(decoded);
+        }
+        let (units, nals) = self.parse_units(split_annex_b(stream))?;
+        self.state.add_sets(&nals, &self.cancel)?;
+        self.decode_nals_or_skip(&units, &nals)
+    }
+
+    /// Starts to decode a picture on other threads: `stream` is what [`decode`](Self::decode), or
+    /// another method for one layer, will be called with after the pictures already given here. It
+    /// then returns what it would have, but sooner. It may be called with something else: the
+    /// pictures decoded ahead are then forgotten.
+    ///
+    /// `false` if the picture was not taken: when enough of them are
+    /// [on their way](Self::pictures_ahead), when it cannot be decoded with others, and always with
+    /// one thread.
+    ///
+    /// ```no_run
+    /// # use heifer_hevc_dec::{DecodeOptions, SequenceDecoder, access_units};
+    /// # let stream = Vec::new();
+    /// let mut decoder = SequenceDecoder::new(DecodeOptions::new().with_max_threads(8));
+    /// let units = access_units(&stream);
+    /// for (at, unit) in units.iter().enumerate() {
+    ///     while let Some(next) = units.get(at + decoder.pictures_ahead())
+    ///         && decoder.decode_ahead(next)
+    ///     {}
+    ///     let frame = decoder.decode(unit)?;
+    /// }
+    /// # Ok::<(), heifer_hevc_dec::Error>(())
+    /// ```
+    pub fn decode_ahead(&mut self, stream: &[u8]) -> bool {
+        self.start(stream).is_some()
+    }
+
+    /// The number of pictures that [`decode_ahead`](Self::decode_ahead) took, and that were not asked
+    /// for yet.
+    pub fn pictures_ahead(&self) -> usize {
+        self.ahead.flights.len()
+    }
+
+    /// Does the work of [`decode_ahead`](Self::decode_ahead): `None` if the picture is not taken.
+    fn start(&mut self, stream: &[u8]) -> Option<()> {
+        let flights = &self.ahead.flights;
+        let threads = self.options.max_threads.min(MAX_THREADS);
+        // Some pictures wait for others.
+        let workers = threads + threads / 2;
+        if threads < 2 || self.ahead.hold || flights.len() >= workers + 2 {
+            return None;
+        }
+        // What is wrong with a picture is for when it is decoded in its turn.
+        let (_, nals) = self.parse_units(split_annex_b(stream)).ok()?;
+        let mut state = flights.back().map_or(&self.state, |f| &f.after).clone();
+        state.add_sets(&nals, &self.cancel).ok()?;
+        let mut outcome = None;
+        if let Some(plan) = state.plan(&self.options, &nals).ok()? {
+            let sets = Arc::clone(&state.sets);
+            let (pps, sps) = sets.get(plan.pps_id).ok()?;
+            let pixels = u64::from(sps.pic_width_in_luma_samples)
+                * u64::from(sps.pic_height_in_luma_samples);
+            if pixels < SMALL
+                || pixels * (flights.len() as u64 + 1).max(2) > AHEAD_PIXELS
+                || sps.separate_colour_plane_flag
+                || pps.scc_extension.curr_pic_ref_enabled_flag
+            {
+                return None;
+            }
+            let content = Arc::new(Content::Rows(RowsPicture::new(sps, plan.poc)));
+            let dpb = state.dpb.clone();
+            state.keep(&plan, &nals, Arc::clone(&content));
+            let nals = nals.into_iter().map(|nal| NalUnit {
+                header: nal.header,
+                rbsp: Cow::Owned(nal.rbsp.into_owned()),
+            });
+            let job = Job {
+                options: self.options.with_max_threads(1),
+                cancel: self.cancel.or(Arc::clone(&self.ahead.stop)),
+                nals: nals.collect(),
+                sets,
+                plan,
+                dpb,
+                content,
+            };
+            let (places, number) = (Arc::clone(&self.ahead.places), self.ahead.number);
+            self.ahead.number += 1;
+            let work = move |buffers: &mut _| job.run(&Place::take(&places, number), buffers);
+            outcome = Some(self.ahead.workers.run(workers, Box::new(work))?);
+        }
+        self.ahead.flights.push_back(Flight {
+            stream: stream.to_vec(),
+            after: state,
+            outcome,
+        });
+        Some(())
+    }
+
+    /// The picture of `stream`, if it was decoded [ahead](Self::decode_ahead) without any error.
+    fn take_ahead(&mut self, stream: &[u8]) -> Option<Option<Frame>> {
+        let mut flight = self.ahead.flights.pop_front()?;
+        let mut picture = None;
+        if flight.stream != stream {
+            self.ahead.clear();
+            return None;
+        }
+        if let Some(outcome) = flight.outcome {
+            let Ok((frame, verified)) = outcome.wait() else {
+                // Decoding it again tells what is wrong, and leaves the state as it should be. A
+                // damaged stream would have too much decoded in vain.
+                self.ahead.clear();
+                self.ahead.hold = true;
+                return None;
+            };
+            flight.after.last_hash_check = verified;
+            picture = Some(frame);
+        }
+        self.state = flight.after;
+        Some(picture)
+    }
+
+    /// The NAL units that are read, as sent and unescaped.
+    #[allow(clippy::type_complexity)] // a pair of lists that `decode_slices` takes apart
+    fn parse_units<'n>(
+        &self,
+        raw_units: impl IntoIterator<Item = &'n [u8]>,
+    ) -> Result<(Vec<&'n [u8]>, Vec<NalUnit<'n>>), Error> {
+        let mut units: Vec<&'n [u8]> = Vec::new();
+        let mut nals: Vec<NalUnit<'n>> = Vec::new();
+        for (idx, nal) in raw_units.into_iter().filter(|nal| is_read(nal)).enumerate() {
+            if idx & 255 == 0 {
+                self.cancel.check()?;
+            }
+            units.push(nal);
+            nals.push(NalUnit::parse(nal)?);
+        }
+        Ok((units, nals))
+    }
+
+    fn decode_nals_or_skip(
+        &mut self,
+        units: &[&[u8]],
+        nals: &[NalUnit<'_>],
+    ) -> Result<Option<Frame>, Error> {
+        let Some(plan) = self.state.plan(&self.options, nals)? else {
+            return Ok(None);
+        };
+        let (_, sps) = self.state.sets.get(plan.pps_id)?;
+        let planes = self.slices(0).decode(
+            units,
+            nals,
+            sps.separate_colour_plane_flag,
+            plan.poc,
+            &self.state.dpb,
+            &[],
+        )?;
+        let frame = whole(&planes);
+        let verified = verify_layer_hash(nals, 0, sps.chroma_format_idc, &frame, &self.options)?;
+        let cropped = if sps.conf_win_offsets == [0; 4] {
+            frame.into_owned()
+        } else {
+            frame.cropped(sps)
+        };
+        self.state.last_hash_check = verified;
+        self.state
+            .keep(&plan, nals, Arc::new(Content::Whole(planes)));
+        self.ahead.hold &= !plan.irap;
         Ok(Some(cropped))
+    }
+
+    /// Decodes the slices of `layer_id`.
+    fn slices(&self, layer_id: u8) -> Slices<'_> {
+        Slices {
+            options: &self.options,
+            sets: &self.state.sets,
+            cancel: &self.cancel,
+            layer_id,
+        }
     }
 
     /// Decodes all layers/views of an access unit (MV-HEVC) in layer order.
@@ -488,7 +688,7 @@ impl SequenceDecoder {
     /// Returns [`Error::Unimplemented`] if an inter-layer reference has different dimensions,
     /// bit depth or chroma format than the current layer (SHVC spatial resampling).
     pub fn decode_layers(&mut self, stream: &[u8]) -> Result<Vec<LayerFrame>, Error> {
-        self.last_hash_check = None;
+        self.state.last_hash_check = None;
         let (units, nals) = self.parse_units(split_annex_b(stream))?;
         let mut layer_order: Vec<u8> = Vec::new();
         for nal in &nals {
@@ -497,7 +697,8 @@ impl SequenceDecoder {
                 layer_order.push(nal.header.layer_id);
             }
         }
-        self.sets.add_nals_batch(
+        self.ahead.clear();
+        Arc::make_mut(&mut self.state.sets).add_nals_batch(
             nals.iter().filter(|n| !n.header.unit_type.is_slice()),
             self.cancel.flag(),
         )?;
@@ -505,7 +706,7 @@ impl SequenceDecoder {
             return Err(Error::Invalid("no slice in access unit"));
         }
 
-        let mut au_decoded: Vec<(u8, DecodedPicture)> = Vec::with_capacity(layer_order.len());
+        let mut au_decoded: Vec<(u8, Arc<Content>)> = Vec::with_capacity(layer_order.len());
         let mut out: Vec<LayerFrame> = Vec::with_capacity(layer_order.len());
         let mut last_from: Option<LastPicture> = None;
 
@@ -519,10 +720,11 @@ impl SequenceDecoder {
                 _ => unreachable!("a slice NAL unit"),
             };
             let irap = matches!(first.header.unit_type, NalUnitType::IrapSlice(_));
-            let header = SliceHeader::parse(&first.rbsp, &first.header, &self.sets, None)?;
+            let header = SliceHeader::parse(&first.rbsp, &first.header, &self.state.sets, None)?;
             let started = self.layer_started(layer_id);
-            let intra_start =
-                !started && !irap && slices_are_intra_layer(&nals, &self.sets, &header, layer_id)?;
+            let intra_start = !started
+                && !irap
+                && slices_are_intra_layer(&nals, &self.state.sets, &header, layer_id)?;
             let new_sequence = (irap && (nal_type != 21 || !started)) || intra_start;
             let output = header.pic_output_flag;
             if !started && !irap && !intra_start {
@@ -537,6 +739,7 @@ impl SequenceDecoder {
             }
 
             let (pps, sps) = self
+                .state
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let max_pixels = if self.options.max_pixels == 0 {
@@ -579,11 +782,13 @@ impl SequenceDecoder {
                 sps.pic_height_in_luma_samples,
             );
             let view_id = self
+                .state
                 .sets
                 .vps_of(sps)
                 .and_then(|v| v.extension.as_ref())
                 .map_or(u16::from(layer_id), |e| e.view_id_of(layer_id));
             let extension = self
+                .state
                 .sets
                 .vps_of(sps)
                 .and_then(|v| v.extension.as_ref())
@@ -592,14 +797,14 @@ impl SequenceDecoder {
                 return Err(Error::Invalid("layer without a valid VPS extension"));
             }
             if layer_id == 0 {
-                self.active_base_sps = Some(sps_id);
-                self.last_pic_timing = None;
+                self.state.active_base_sps = Some(sps_id);
+                self.state.last_pic_timing = None;
                 if ff_present {
                     for nal in nals.iter().filter(|n| {
                         n.header.unit_type == NalUnitType::PrefixSei && n.header.layer_id == 0
                     }) {
                         if let Some(pt) = parse_pic_timing(&nal.rbsp, true)? {
-                            self.last_pic_timing = Some(pt);
+                            self.state.last_pic_timing = Some(pt);
                             break;
                         }
                     }
@@ -615,17 +820,21 @@ impl SequenceDecoder {
             );
 
             // Validate and collect inter-layer reference pictures decoded earlier in this AU.
-            let mut il_refs: Vec<(u8, bool, &DecodedPicture)> = Vec::new();
+            let mut il_refs: Vec<(u8, bool, &Content)> = Vec::new();
             for &ref_lid in &header.active_ref_layer_ids {
                 let Some((_, ref_pic)) = au_decoded.iter().find(|(lid, _)| *lid == ref_lid) else {
                     return Err(Error::Invalid(
                         "inter-layer reference picture is not present in access unit",
                     ));
                 };
-                if ref_pic.frame.widths[0] != coded_size.0
-                    || ref_pic.frame.heights[0] != coded_size.1
-                    || ref_pic.frame.bit_depth != bit_depth
-                    || ref_pic.frame.chroma_format != chroma_fmt
+                let Content::Whole(planes) = &**ref_pic else {
+                    unreachable!("a picture of the same access unit");
+                };
+                let frame = &planes[0].0;
+                if frame.widths[0] != coded_size.0
+                    || frame.heights[0] != coded_size.1
+                    || frame.bit_depth != bit_depth
+                    || frame.chroma_format != chroma_fmt
                 {
                     return Err(Error::Unimplemented(
                         "inter-layer spatial resampling (SHVC)",
@@ -636,15 +845,23 @@ impl SequenceDecoder {
                     .is_none_or(|e| e.in_inter_layer0(layer_id, ref_lid));
                 il_refs.push((ref_lid, in_il0, ref_pic));
             }
-            let il_slice: Vec<(bool, &DecodedPicture)> = il_refs
+            let il_slice: Vec<(bool, &Content)> = il_refs
                 .into_iter()
                 .map(|(_, in_il0, pic)| (in_il0, pic))
                 .collect();
 
             let stored = {
                 if layer_id == 0 {
-                    update_dpb(&mut self.dpb, new_sequence, &header, poc, log2_max_poc_lsb)?;
-                    self.decode_slices(&units, &nals, planes_apart, poc, 0, &self.dpb, &il_slice)?
+                    update_dpb(
+                        &mut self.state.dpb,
+                        new_sequence,
+                        &header,
+                        poc,
+                        log2_max_poc_lsb,
+                    )?;
+                    let dpb = &self.state.dpb;
+                    let slices = self.slices(0);
+                    slices.decode(&units, &nals, planes_apart, poc, dpb, &il_slice)?
                 } else {
                     let pos = self.ensure_extra_layer(layer_id);
                     update_dpb(
@@ -654,31 +871,19 @@ impl SequenceDecoder {
                         poc,
                         log2_max_poc_lsb,
                     )?;
-                    self.decode_slices(
-                        &units,
-                        &nals,
-                        planes_apart,
-                        poc,
-                        layer_id,
-                        &self.extra_layers[pos].1.dpb,
-                        &il_slice,
-                    )?
+                    let dpb = &self.extra_layers[pos].1.dpb;
+                    let slices = self.slices(layer_id);
+                    slices.decode(&units, &nals, planes_apart, poc, dpb, &il_slice)?
                 }
             };
-            let frame = stored.whole();
-            let verified = verify_layer_hash(
-                &nals,
-                layer_id,
-                chroma_fmt,
-                &frame,
-                self.options.verify_hash,
-                self.options.skip_loop_filters,
-            )?;
+            let frame = whole(&stored);
+            let verified = verify_layer_hash(&nals, layer_id, chroma_fmt, &frame, &self.options)?;
             if layer_id == 0 {
-                self.last_hash_check = verified;
+                self.state.last_hash_check = verified;
             }
 
             let (_, sps) = self
+                .state
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let cropped = if conf_win == [0; 4] {
@@ -702,9 +907,15 @@ impl SequenceDecoder {
                     }),
                 });
             }
-            au_decoded.push((layer_id, stored.clone()));
+            let content = Arc::new(Content::Whole(stored));
+            au_decoded.push((layer_id, Arc::clone(&content)));
+            let stored = DecodedPicture {
+                poc,
+                long_term: false,
+                content,
+            };
             if layer_id == 0 {
-                self.dpb.push(stored);
+                self.state.dpb.push(stored);
             } else {
                 let pos = self.ensure_extra_layer(layer_id);
                 self.extra_layers[pos].1.dpb.push(stored);
@@ -718,13 +929,13 @@ impl SequenceDecoder {
         }
 
         if let Some(last) = last_from {
-            self.last = last;
+            self.state.last = last;
         }
         if nals
             .iter()
             .any(|n| n.header.unit_type == NalUnitType::Other(36))
         {
-            self.started = false;
+            self.state.started = false;
             for (_, state) in &mut self.extra_layers {
                 state.started = false;
             }
@@ -739,7 +950,7 @@ impl SequenceDecoder {
         stream: &[u8],
     ) -> Result<Vec<Vec<LayerFrame>>, Error> {
         let layers = self.decode_layers(stream)?;
-        let last = self.last;
+        let last = self.state.last;
         let mut out = Vec::new();
         if last.drop_prior {
             self.pending_layers.clear();
@@ -747,8 +958,8 @@ impl SequenceDecoder {
             out = self.flush_layers();
         } else {
             loop {
-                let refs_len = self.dpb.len().saturating_sub(1);
-                let refs = &self.dpb[..refs_len];
+                let refs_len = self.state.dpb.len().saturating_sub(1);
+                let refs = &self.state.dpb[..refs_len];
                 let waiting_only = self
                     .pending_layers
                     .iter()
@@ -805,7 +1016,7 @@ impl SequenceDecoder {
 
     fn layer_started(&self, layer_id: u8) -> bool {
         if layer_id == 0 {
-            self.started
+            self.state.started
         } else {
             self.extra_layers
                 .iter()
@@ -816,7 +1027,7 @@ impl SequenceDecoder {
 
     fn layer_skip_rasl(&self, layer_id: u8) -> bool {
         if layer_id == 0 {
-            self.skip_rasl
+            self.state.skip_rasl
         } else {
             self.extra_layers
                 .iter()
@@ -827,8 +1038,8 @@ impl SequenceDecoder {
 
     fn set_layer_started(&mut self, layer_id: u8, started: bool, skip_rasl: bool) {
         if layer_id == 0 {
-            self.started = started;
-            self.skip_rasl = skip_rasl;
+            self.state.started = started;
+            self.state.skip_rasl = skip_rasl;
         } else {
             let pos = self.ensure_extra_layer(layer_id);
             self.extra_layers[pos].1.started = started;
@@ -845,7 +1056,8 @@ impl SequenceDecoder {
         prev_tid0_candidate: bool,
     ) -> i32 {
         if layer_id == 0 {
-            self.poc
+            self.state
+                .poc
                 .next(poc_lsb, log2_max_poc_lsb, new_sequence, prev_tid0_candidate)
         } else {
             let pos = self.ensure_extra_layer(layer_id);
@@ -865,7 +1077,7 @@ impl SequenceDecoder {
     /// `pic_output_flag` = 0 are not returned.
     pub fn decode_in_display_order(&mut self, stream: &[u8]) -> Result<Vec<Frame>, Error> {
         let frame = self.decode(stream)?;
-        let last = self.last;
+        let last = self.state.last;
         let mut out = Vec::new();
         if last.drop_prior {
             // NoOutputOfPriorPicsFlag: the waiting pictures are dropped.
@@ -879,7 +1091,7 @@ impl SequenceDecoder {
             // that follow the current one stay, even if the DPB is too small for the stream, as
             // some of x265 declare: they would be output before it.
             loop {
-                let refs = &self.dpb[..self.dpb.len() - 1];
+                let refs = &self.state.dpb[..self.state.dpb.len() - 1];
                 let waiting_only = self
                     .pending
                     .iter()
@@ -946,48 +1158,149 @@ impl SequenceDecoder {
             .expect("a waiting access unit");
         self.pending_layers.remove(i).2
     }
+}
 
-    /// Decodes the slices of `layer_id` in the current picture, whose POC is `poc`.
-    #[allow(clippy::too_many_arguments)] // what tells a picture of a layer from the others
-    fn decode_slices(
+/// Most threads that decode pictures ahead: no more pictures than that can follow each other closely.
+const MAX_THREADS: usize = 16;
+/// Most pixels of the pictures decoded ahead: each takes about 9 bytes per pixel, and its samples.
+const AHEAD_PIXELS: u64 = 1 << 26;
+/// Pixels of a picture that takes less time to decode than to give to another thread.
+const SMALL: u64 = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 12 };
+
+/// The cropped picture, and the hash that it matches.
+type Decoded = Result<(Frame, Option<&'static str>), Error>;
+
+/// The pictures that [`SequenceDecoder::decode_ahead`] took.
+#[derive(Default)]
+struct Ahead {
+    workers: Workers<Buffers, Decoded>,
+    flights: VecDeque<Flight>,
+    /// Those of the threads that work at once.
+    places: Arc<Places>,
+    /// The number of the next picture.
+    number: u64,
+    /// Stops the work on them.
+    stop: Arc<AtomicBool>,
+    /// Whether no other is taken before the next random access point.
+    hold: bool,
+}
+
+/// A picture decoded ahead.
+struct Flight {
+    stream: Vec<u8>,
+    /// The state of the decoder after it.
+    after: State,
+    /// None for a picture to skip.
+    outcome: Option<Arc<Outcome<Decoded>>>,
+}
+
+impl Ahead {
+    fn clear(&mut self) {
+        std::mem::take(&mut self.stop).store(true, Ordering::Relaxed);
+        self.workers.clear();
+        self.flights.clear();
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl std::fmt::Debug for Ahead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ahead({})", self.flights.len())
+    }
+}
+
+/// What decoding a picture ahead takes.
+struct Job {
+    options: DecodeOptions,
+    cancel: Cancel,
+    nals: Vec<NalUnit<'static>>,
+    sets: Arc<ParameterSets>,
+    plan: Plan,
+    dpb: Vec<DecodedPicture>,
+    content: Arc<Content>,
+}
+
+impl Job {
+    /// The cropped picture, and the hash that it matches.
+    fn run(self, place: &Place, buffers: &mut Buffers) -> Decoded {
+        let Content::Rows(picture) = &*self.content else {
+            unreachable!("a picture decoded ahead");
+        };
+        // Those that wait for lines no longer do once it is dropped, whatever the end.
+        let rows = Some(Publisher::new(picture, place));
+        let slices = Slices {
+            options: &self.options,
+            sets: &self.sets,
+            cancel: &self.cancel,
+            layer_id: 0,
+        };
+        let (nals, poc, dpb) = (&self.nals, self.plan.poc, &self.dpb);
+        slices.decode_plane(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
+        let frame = std::mem::take(&mut buffers.1.frame);
+        let (_, sps) = self.sets.get(self.plan.pps_id)?;
+        let format = sps.chroma_format_idc;
+        let verified = verify_layer_hash(&self.nals, 0, format, &frame, &self.options)?;
+        Ok((frame.into_cropped(sps), verified))
+    }
+}
+
+/// Decodes the slices of a picture of one layer.
+struct Slices<'a> {
+    options: &'a DecodeOptions,
+    sets: &'a ParameterSets,
+    cancel: &'a Cancel,
+    layer_id: u8,
+}
+
+/// Memory of a picture for the next one on the same thread.
+type Buffers = (PictureBuffers, ReconstructorBuffers);
+
+impl Slices<'_> {
+    /// Decodes the slices of the picture whose POC is `poc`.
+    fn decode(
         &self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
         planes_apart: bool,
         poc: i32,
-        layer_id: u8,
         dpb: &[DecodedPicture],
-        il_refs: &[(bool, &DecodedPicture)],
-    ) -> Result<DecodedPicture, Error> {
-        let plane = |id| self.decode_plane(units, nals, poc, layer_id, id, dpb, il_refs);
-        let (frame, motion) = plane(0)?;
-        Ok(DecodedPicture {
-            poc,
-            frame,
-            motion,
-            // Each colour plane coded apart is a monochrome picture (§8.1.1).
-            other_planes: if planes_apart {
-                vec![plane(1)?, plane(2)?]
-            } else {
-                Vec::new()
-            },
-            long_term: false,
-        })
+        il_refs: &[(bool, &Content)],
+    ) -> Result<Vec<(Frame, MotionField)>, Error> {
+        // Each colour plane coded apart is a monochrome picture (§8.1.1).
+        let planes = 0..if planes_apart { 3 } else { 1 };
+        planes
+            .map(|id| {
+                let mut buffers = Buffers::default();
+                self.decode_plane(units, nals, poc, id, dpb, il_refs, None, &mut buffers)?;
+                let ReconstructorBuffers {
+                    frame, filter_info, ..
+                } = buffers.1;
+                Ok((frame, filter_info.into_motion(poc)))
+            })
+            .collect()
     }
 
-    /// Decodes the slices of [`decode_slices`](Self::decode_slices) of one `colour_plane_id`, 0 if
-    /// the colour planes are not coded apart.
-    #[allow(clippy::too_many_arguments)] // those of `decode_slices` and the plane
+    /// Decodes the slices of one `colour_plane_id`, 0 if the colour planes are not coded apart, into
+    /// `buffers`. `units` are those of `nals` as sent, or none to decode them in order. The finished
+    /// lines go to `rows`.
+    #[allow(clippy::too_many_arguments)] // what tells a picture of a layer from the others
     fn decode_plane(
         &self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
         poc: i32,
-        layer_id: u8,
         colour_plane_id: u8,
         dpb: &[DecodedPicture],
-        il_refs: &[(bool, &DecodedPicture)],
-    ) -> Result<(Frame, MotionField), Error> {
+        il_refs: &[(bool, &Content)],
+        mut rows: Option<Publisher<'_>>,
+        buffers: &mut Buffers,
+    ) -> Result<(), Error> {
+        let layer_id = self.layer_id;
         let pictures: Vec<RefPic> = dpb
             .iter()
             .enumerate()
@@ -997,10 +1310,11 @@ impl SequenceDecoder {
                 long_term: p.long_term,
             })
             .collect();
-        let all_pics: Vec<(&Frame, &MotionField)> = dpb
+        let all_pics: Vec<(Samples<'_>, &MotionField)> = dpb
             .iter()
+            .map(|p| &*p.content)
             .chain(il_refs.iter().map(|(_, p)| *p))
-            .map(|p| p.reference(colour_plane_id))
+            .map(|content| content.reference(colour_plane_id))
             .collect::<Option<_>>()
             .ok_or(Error::Invalid(
                 "reference picture without separate colour planes",
@@ -1022,7 +1336,7 @@ impl SequenceDecoder {
 
         let mut state: Option<(Picture<'_>, Reconstructor<'_>)> = None;
         let mut previous: Option<SliceHeader> = None;
-        for (unit, nal) in units.iter().zip(nals) {
+        for (at, nal) in nals.iter().enumerate() {
             if !nal.header.unit_type.is_slice() || nal.header.layer_id != layer_id {
                 continue;
             }
@@ -1030,7 +1344,7 @@ impl SequenceDecoder {
             if first_in_pic && previous.is_some() {
                 return Err(Error::Invalid("access unit holds more than one picture"));
             }
-            let header = SliceHeader::parse(&nal.rbsp, &nal.header, &self.sets, previous.as_ref())?;
+            let header = SliceHeader::parse(&nal.rbsp, &nal.header, self.sets, previous.as_ref())?;
             if header.colour_plane_id != colour_plane_id {
                 if !header.dependent_slice_segment_flag {
                     previous = Some(header);
@@ -1041,10 +1355,14 @@ impl SequenceDecoder {
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let (pic, recon) = state.get_or_insert_with(|| {
+                let (picture, recon) = std::mem::take(buffers);
                 let mut state = (
-                    Picture::from_unset(sps, pps, Default::default()),
-                    Reconstructor::from_unset(sps, pps, Default::default(), None),
+                    Picture::from_unset(sps, pps, picture),
+                    Reconstructor::from_unset(sps, pps, recon, None),
                 );
+                if let Some(rows) = rows.take() {
+                    state.1.publish(rows);
+                }
                 state.0.cancel = self.cancel.clone();
                 state.1.cancel = self.cancel.clone();
                 state
@@ -1078,7 +1396,7 @@ impl SequenceDecoder {
             }
             let il = [&il0[..], &il1[..]];
             let lists = slice_lists(&header, poc, &pictures, &lt_curr, il, with_current)?;
-            recon.set_references(
+            recon.set_reference_samples(
                 [0, 1].map(|l| {
                     lists[l]
                         .iter()
@@ -1091,6 +1409,7 @@ impl SequenceDecoder {
                                 Some(layer) if picture.is_some() => i32::MIN + layer as i32,
                                 _ => r.poc,
                             };
+                            let picture = picture.unwrap_or(Samples::Current);
                             (picture, id, r.long_term)
                         })
                         .collect()
@@ -1101,14 +1420,19 @@ impl SequenceDecoder {
             let long_term =
                 [0, 1].map(|l| lists[l].iter().map(|r| r.long_term).collect::<Vec<bool>>());
             let mut col = None;
+            recon.collocated = None;
             if inter && header.slice_temporal_mvp_enabled_flag {
                 let from = usize::from(!header.collocated_from_l0_flag);
                 let r = lists[from]
                     .get(usize::from(header.collocated_ref_idx))
                     .ok_or(Error::Invalid("collocated_ref_idx out of range"))?;
-                let (_, motion) = all_pics
+                let (samples, motion) = all_pics
                     .get(r.slot)
                     .ok_or(Error::Invalid("the collocated picture is the current one"))?;
+                if let Samples::Rows(picture) = samples {
+                    recon.collocated = Some(*picture);
+                    recon.wait_for_collocated(header.slice_segment_address / pic.layout.width);
+                }
                 col = Some(*motion);
             }
             let refs = SliceRefs {
@@ -1125,11 +1449,11 @@ impl SequenceDecoder {
                 log2_ctb: sps.log2_ctb_size,
             };
             let refs = inter.then_some(&refs);
-            let qp = header.slice_qp_y(&self.sets)?;
-            let rows = (recon.threads > 1)
-                .then(|| wavefront::substreams(&header, sps, pps, &unit[2..]))
-                .flatten();
-            if rows.is_some_and(|rows| {
+            let qp = header.slice_qp_y(self.sets)?;
+            let substreams = (units.get(at))
+                .filter(|_| recon.threads > 1)
+                .and_then(|unit| wavefront::substreams(&header, sps, pps, &unit[2..]));
+            if substreams.is_some_and(|rows| {
                 wavefront::decode(recon, &header, qp, &rows, refs, filter).is_ok()
             }) {
                 pic.decoded_ctbs = pic.layout.width * pic.layout.height;
@@ -1149,9 +1473,10 @@ impl SequenceDecoder {
         if !pic.is_complete() {
             return Err(Error::Invalid("picture is incomplete"));
         }
-        let finished = recon.finish_with_motion(self.options.skip_loop_filters, poc);
+        let recon = recon.finish_into_buffers(self.options.skip_loop_filters);
         self.cancel.check()?;
-        Ok(finished)
+        *buffers = (pic.into_buffers(), recon);
+        Ok(())
     }
 }
 
@@ -1210,10 +1535,9 @@ fn verify_layer_hash(
     layer_id: u8,
     chroma_format_idc: u8,
     frame: &Frame,
-    verify_hash: bool,
-    skip_loop_filters: bool,
+    options: &DecodeOptions,
 ) -> Result<Option<&'static str>, Error> {
-    if !verify_hash || skip_loop_filters {
+    if !options.verify_hash || options.skip_loop_filters {
         return Ok(None);
     }
     let components = if chroma_format_idc == 0 { 1 } else { 3 };
@@ -1307,8 +1631,12 @@ mod tests {
         let units = access_units(include_bytes!("../tests/data/bframes.hevc"));
         for (width, height) in [(8, 0), (0, 8)] {
             let (mut decoder, _) = two_pictures();
-            decoder.dpb[0].frame.widths[0] += width;
-            decoder.dpb[0].frame.heights[0] += height;
+            let content = Arc::get_mut(&mut decoder.state.dpb[0].content).unwrap();
+            let Content::Whole(planes) = content else {
+                unreachable!();
+            };
+            planes[0].0.widths[0] += width;
+            planes[0].0.heights[0] += height;
             assert_eq!(
                 decoder.decode(units[1]),
                 Err(Error::Invalid("reference picture of another size"))
@@ -1320,15 +1648,15 @@ mod tests {
     fn long_term_pictures_are_found_by_their_low_bits() {
         let (mut decoder, [_, slice]) = two_pictures();
         let mut header =
-            SliceHeader::parse(&slice.rbsp, &slice.header, &decoder.sets, None).unwrap();
-        decoder.dpb[0].poc = 300;
+            SliceHeader::parse(&slice.rbsp, &slice.header, &decoder.state.sets, None).unwrap();
+        decoder.state.dpb[0].poc = 300;
         let mut keeps = |poc_lsb, delta_poc_msb_cycle, used_by_curr_pic| {
             header.long_term_refs = vec![LongTermRef {
                 poc_lsb,
                 delta_poc_msb_cycle,
                 used_by_curr_pic,
             }];
-            let mut dpb = decoder.dpb.clone();
+            let mut dpb = decoder.state.dpb.clone();
             update_dpb(&mut dpb, false, &header, 600, 8).map(|()| dpb.len())
         };
         assert_eq!(keeps(300 - 256, None, true), Ok(1));
@@ -1342,10 +1670,11 @@ mod tests {
         let (decoder, [intra, inter]) = two_pictures();
         let mut other_layer = inter.clone();
         other_layer.header.layer_id = 1;
-        let header = SliceHeader::parse(&intra.rbsp, &intra.header, &decoder.sets, None).unwrap();
+        let header =
+            SliceHeader::parse(&intra.rbsp, &intra.header, &decoder.state.sets, None).unwrap();
         for (second, expected) in [(&intra, true), (&inter, false), (&other_layer, true)] {
             let nals = [intra.clone(), second.clone()];
-            let found = slices_are_intra_layer(&nals, &decoder.sets, &header, 0);
+            let found = slices_are_intra_layer(&nals, &decoder.state.sets, &header, 0);
             assert_eq!(found, Ok(expected));
         }
     }
