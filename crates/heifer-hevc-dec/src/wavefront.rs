@@ -381,6 +381,7 @@ where
                             .map(|lines| Some(&lines[c][..]).filter(|line| !line.is_empty()));
                         let of = SaoRow {
                             cy: r as u32,
+                            first: 0,
                             params: &out.sao,
                             no_filter: &out.no_filter,
                         };
