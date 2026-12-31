@@ -20,7 +20,7 @@ use crate::hevc::{DecodeOptions, SequenceDecoder, decode_sample, layers_of};
 use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
-use crate::color::{ColorParams, NativeFrame, effective_rgb_depth, frame_view_to_rgba_sized};
+use crate::color::{ColorParams, NativeFrame, effective_rgb_depth};
 #[cfg(feature = "png")]
 use crate::png;
 #[cfg(feature = "webp")]
@@ -1184,18 +1184,16 @@ pub(crate) fn frame_image(
 
 /// The image of a decoded picture of `track`, at its display size.
 fn picture_image(frame: &NativeFrame, track: &Track, threads: usize) -> Result<Image, Error> {
-    let frame = frame.as_view();
+    let (view, ..) = frame.view_at(0);
     // The track size is the display size; HEVC may code a slightly larger picture.
     let size = |track: u32, coded: u32| if track == 0 { coded } else { track.min(coded) };
-    let width = size(track.width, frame.width());
-    let height = size(track.height, frame.height());
-    let params = ColorParams::from_view(&frame);
-    if frame.chroma_format() != 0 {
+    let width = size(track.width, view.width());
+    let height = size(track.height, view.height());
+    let params = ColorParams::from_view(&view);
+    if view.chroma_format() != 0 {
         crate::check_matrix(params.matrix)?;
     }
-    Ok(frame_view_to_rgba_sized(
-        &frame, params, width, height, threads,
-    ))
+    Ok(frame.to_rgba_sized(params, width, height, threads))
 }
 
 impl<'a> TrackFrames<'a> {
