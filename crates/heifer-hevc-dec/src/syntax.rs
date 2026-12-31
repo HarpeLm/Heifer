@@ -355,6 +355,8 @@ pub struct Picture<'a> {
     /// The palette predictors that go with `wpp_saved` and `ds_saved`.
     palettes_saved: [Vec<palette::Colour>; 2],
     slice_addr_rs: u32,
+    /// Whether the CTBs around the current one are available: above left, above, above right, left.
+    around: [bool; 4],
     /// `QpY` of the last coding unit, carried to dependent slice segments.
     last_qp_y: i32,
     /// Checked at each row of CTBs.
@@ -436,6 +438,7 @@ impl<'a> Picture<'a> {
             ds_saved: None,
             palettes_saved: Default::default(),
             slice_addr_rs: 0,
+            around: [false; 4],
             last_qp_y: 0,
             cancel: Cancel::default(),
             is_set: false,
@@ -545,19 +548,46 @@ impl<'a> Picture<'a> {
             && (self.single_tile || self.layout.tile_of_rs(ctb_n) == self.layout.tile_of_rs(ctb))
     }
 
+    /// Keeps what [`available_near`](Self::available_near) needs for the blocks of a CTB.
+    fn start_ctb(&mut self, x: u32, y: u32) {
+        let size = i64::from(self.sps.ctb_size());
+        self.around = [(-1, -1), (0, -1), (1, -1), (-1, 0)].map(|(dx, dy)| {
+            self.available(x, y, i64::from(x) + dx * size, i64::from(y) + dy * size)
+        });
+    }
+
+    /// [`available`](Self::available) for a position that touches the block at (`x`, `y`).
+    #[inline(always)]
+    fn available_near(&self, x: u32, y: u32, xn: i64, yn: i64) -> bool {
+        let l = self.sps.log2_ctb_size;
+        let (dx, dy) = ((xn >> l) - i64::from(x >> l), (yn >> l) - i64::from(y >> l));
+        let known = if dx | dy == 0 {
+            is_before((xn as u32 >> 2, yn as u32 >> 2), (x >> 2, y >> 2), l)
+        } else {
+            match (dx, dy) {
+                (-1..=1, -1) => self.around[(dx + 1) as usize],
+                (-1, 0) => self.around[3],
+                _ => false,
+            }
+        };
+        let available = known
+            && xn < i64::from(self.sps.pic_width_in_luma_samples)
+            && yn < i64::from(self.sps.pic_height_in_luma_samples);
+        debug_assert_eq!(available, self.available(x, y, xn, yn));
+        available
+    }
+
     /// The unit on the left of (`x`, `y`), the start of a block, if it is available. Slices and tiles
     /// are made of whole CTBs: it always is in the same CTB.
     #[inline(always)]
     fn left_unit(&self, x: u32, y: u32) -> Option<usize> {
-        (x & (self.sps.ctb_size() - 1) != 0 || self.available(x, y, i64::from(x) - 1, i64::from(y)))
-            .then(|| self.idx(x, y) - 1)
+        (x & (self.sps.ctb_size() - 1) != 0 || self.around[3]).then(|| self.idx(x, y) - 1)
     }
 
     /// Like [`left_unit`](Self::left_unit), above.
     #[inline(always)]
     fn above_unit(&self, x: u32, y: u32) -> Option<usize> {
-        (y & (self.sps.ctb_size() - 1) != 0 || self.available(x, y, i64::from(x), i64::from(y) - 1))
-            .then(|| self.idx(x, y) - self.w4)
+        (y & (self.sps.ctb_size() - 1) != 0 || self.around[1]).then(|| self.idx(x, y) - self.w4)
     }
 
     #[inline]
@@ -595,8 +625,7 @@ pub(crate) fn rows_in(end: usize, width: usize, len: usize) -> usize {
     if end * width <= len { end } else { len / width }
 }
 
-/// Writes `v` in some columns and rows of `grid`, which is `width` wide. The blocks are small: a loop
-/// by size is faster than a call to fill each row.
+/// Writes `v` in some columns and rows of `grid`, which is `width` wide.
 pub(crate) fn fill_units<T: Copy>(
     grid: &mut [T],
     width: usize,
@@ -604,10 +633,25 @@ pub(crate) fn fill_units<T: Copy>(
     rows: Range<usize>,
     v: T,
 ) {
-    fn fill<const N: usize, T: Copy>(grid: &mut [T], width: usize, rows: usize, v: T) {
+    each_unit(grid, width, columns, rows, |unit| *unit = v);
+}
+
+/// Calls `f` on the units of some columns and rows of `grid`, which is `width` wide. The blocks are
+/// small: a loop by size is faster than a call to fill each row.
+#[inline(always)]
+pub(crate) fn each_unit<T>(
+    grid: &mut [T],
+    width: usize,
+    columns: Range<usize>,
+    rows: Range<usize>,
+    f: impl Fn(&mut T) + Copy,
+) {
+    #[inline(always)]
+    fn each<const N: usize, T>(grid: &mut [T], width: usize, rows: usize, f: impl Fn(&mut T)) {
         let mut at = 0;
         for _ in 0..rows {
-            *grid[at..].first_chunk_mut().expect("the columns of a row") = [v; N];
+            let row: &mut [T; N] = grid[at..].first_chunk_mut().expect("the columns of a row");
+            row.iter_mut().for_each(&f);
             at += width;
         }
     }
@@ -617,15 +661,15 @@ pub(crate) fn fill_units<T: Copy>(
     let grid = &mut grid[rows.start * width + columns.start..];
     let (n, rows) = (columns.len(), rows.len());
     match n {
-        1 => fill::<1, T>(grid, width, rows, v),
-        2 => fill::<2, T>(grid, width, rows, v),
-        4 => fill::<4, T>(grid, width, rows, v),
-        8 => fill::<8, T>(grid, width, rows, v),
-        16 => fill::<16, T>(grid, width, rows, v),
+        1 => each::<1, T>(grid, width, rows, f),
+        2 => each::<2, T>(grid, width, rows, f),
+        4 => each::<4, T>(grid, width, rows, f),
+        8 => each::<8, T>(grid, width, rows, f),
+        16 => each::<16, T>(grid, width, rows, f),
         _ => grid
             .chunks_mut(width)
             .take(rows)
-            .for_each(|row| row[..n].fill(v)),
+            .for_each(|row| row[..n].iter_mut().for_each(f)),
     }
 }
 
@@ -1025,6 +1069,7 @@ impl Parser<'_, '_> {
         rs: u32,
         sink: &mut impl Sink,
     ) -> Result<(), Error> {
+        self.pic.start_ctb(x0, y0);
         if self.sao_luma || self.sao_chroma {
             let params = self.sao(cx, cy, rs)?;
             self.pic.sao[rs as usize] = params;
@@ -1481,13 +1526,16 @@ impl Parser<'_, '_> {
             motion
         };
         let (w4, x4, y4) = (self.pic.w4, g.x as usize >> 2, g.y as usize >> 2);
-        let h4 = self.pic.motion.len() / w4;
         let x4_end = (x4 + (g.w as usize).div_ceil(4)).min(w4);
-        if x4 < x4_end {
-            for yy in y4..(y4 + (g.h as usize).div_ceil(4)).min(h4) {
-                let row = yy * w4;
-                self.pic.motion[row + x4..row + x4_end].fill(motion);
+        let y4_end = y4 + (g.h as usize).div_ceil(4);
+        let y4_end = rows_in(y4_end, w4, self.pic.motion.len());
+        if x4 < x4_end && y4 < y4_end {
+            // The next blocks only read those that they touch.
+            let grid = &mut self.pic.motion;
+            for yy in y4..y4_end - 1 {
+                grid[yy * w4 + x4_end - 1] = motion;
             }
+            grid[(y4_end - 1) * w4..][x4..x4_end].fill(motion);
         }
         sink.prediction_unit(&PredictionUnit {
             x: g.x,
@@ -2025,7 +2073,7 @@ impl Parser<'_, '_> {
                 self.cu_qp_offset.1
             };
             for i in 0..n_sub {
-                let (x, y) = (xc / sw, yc / sh + (i << log2_c));
+                let (x, y) = (inter::per(xc, sw), inter::per(yc, sh) + (i << log2_c));
                 let tb = TransformBlock {
                     c_idx: c,
                     x,
@@ -2728,7 +2776,7 @@ impl MotionSource for Parser<'_, '_> {
         } else {
             let y = g.y.wrapping_add_signed(-self.y_offset);
             self.pic
-                .available(g.x, y, xn, yn - i64::from(self.y_offset))
+                .available_near(g.x, y, xn, yn - i64::from(self.y_offset))
         };
         if !available {
             return None;
