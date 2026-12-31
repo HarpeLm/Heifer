@@ -487,7 +487,7 @@ pub(crate) struct Drawn<'a, D> {
 impl<D: PlaneSample> Goal for Drawn<'_, D> {
     #[inline]
     fn interpolate<const TAPS: usize, T: PlaneSample>(
-        self,
+        &mut self,
         src: &[T],
         stride: usize,
         fraction: Fraction,
@@ -512,6 +512,12 @@ impl<D: PlaneSample> Goal for Drawn<'_, D> {
             }
             (Some(_), _) => interpolate(src, stride, fraction, filters, self.rows, to, average),
         }
+    }
+
+    #[inline]
+    fn skip(&mut self, count: usize, w: usize) {
+        self.out = &mut std::mem::take(&mut self.out)[count * self.stride..];
+        self.first = self.first.map(|first| &first[count * w..]);
     }
 }
 
