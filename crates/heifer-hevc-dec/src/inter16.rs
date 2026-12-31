@@ -318,7 +318,7 @@ fn add_pairs(v: &[i16; 8], factors: &[i16; 8]) -> [i32; 4] {
 /// `v` times `by`, over 65536.
 #[inline(always)]
 fn high(v: i16, by: i16) -> i16 {
-    (i32::from(v) * i32::from(by) >> 16) as i16
+    ((i32::from(v) * i32::from(by)) >> 16) as i16
 }
 
 /// The sum of a filter over 64, from its low 16 bits and what it is `near` to: only what is left
@@ -567,9 +567,20 @@ impl<T: PlaneSample> Finish<T> for Average {
     }
 }
 
+/// The shift of a prediction and the maximum of its samples, which the compiler knows for 8 bits.
+#[inline(always)]
+fn known<T>(shift: u8, max: i16) -> (u8, i16) {
+    if size_of::<T>() == 1 {
+        (6, 255)
+    } else {
+        (shift, max)
+    }
+}
+
 /// The sample of a prediction (8-262).
 #[inline(always)]
 fn alone<T: PlaneSample>(v: i16, shift: u8, max: i16) -> T {
+    let (shift, max) = known::<T>(shift, max);
     let half = (CENTRE + (1 << (shift - 1))) as i16;
     // Sums that go over 16 bits are those of samples over the maximum.
     T::from_u16_sample((v.saturating_add(half) >> shift).clamp(0, max) as u16)
@@ -578,6 +589,7 @@ fn alone<T: PlaneSample>(v: i16, shift: u8, max: i16) -> T {
 /// The sample of two predictions, their average (8-264).
 #[inline(always)]
 fn average<T: PlaneSample>(p0: i16, p1: i16, shift: u8, max: i16) -> T {
+    let (shift, max) = known::<T>(shift, max);
     let half = (2 * CENTRE + (1 << shift)) as i16;
     let v = p0.saturating_add(p1).saturating_add(half) >> (shift + 1);
     T::from_u16_sample(v.clamp(0, max) as u16)
