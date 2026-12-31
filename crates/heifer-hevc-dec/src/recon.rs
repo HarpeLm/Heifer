@@ -2240,13 +2240,13 @@ impl Samples<'_> {
     }
 }
 
-/// A reference picture, its POC and its explicit weights.
-type UsedReference<'a> = (Samples<'a>, i32, Option<crate::slice::PredWeight>);
+/// A reference picture and its explicit weights.
+type UsedReference<'a> = (Samples<'a>, Option<crate::slice::PredWeight>);
 
 /// The explicit weights of component `c`, unless they change nothing.
 fn explicit_weights(used: &[Option<UsedReference<'_>>; 2], c: usize) -> [Option<inter::Weight>; 2] {
     let weights = used.map(|used| {
-        used.and_then(|(_, _, w)| w).map(|w| inter::Weight {
+        used.and_then(|(_, w)| w).map(|w| inter::Weight {
             weight: w.weight[c],
             offset: w.offset[c],
             log2_denom: w.log2_denom[usize::from(c > 0)],
@@ -4184,7 +4184,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
     /// Predicts component `c` of an inter block from the pictures `used` by each list.
     fn predict_plane<P: inter::Prediction>(
-        &mut self,
+        frame: &mut F,
+        y_offset: i32,
         pu: &PredictionUnit,
         c: usize,
         sub: (u32, u32),
@@ -4201,10 +4202,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (rows, out) = buf.split_at_mut(inter::ROWS);
         let (out0, out1) = out.split_at_mut(64 * 64);
         let mut out = [&mut out0[..w * h], &mut out1[..w * h]];
-        let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
-        let stride = self.frame.widths()[c] as usize;
+        let bit_depth = frame.bit_depth()[usize::from(c > 0)];
+        let stride = frame.widths()[c] as usize;
         for ((used, out), &mv) in used.iter().zip(&mut out).zip(&pu.motion.mv) {
-            if let Some((reference, _, _)) = used {
+            if let Some((reference, _)) = used {
                 let goal = inter::Kept {
                     rows: &mut *rows,
                     out,
@@ -4212,18 +4213,18 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 if let Samples::Current = reference {
                     // The parser checked that the samples are there: only the edges of the picture
                     // need more, and the lines that `grow` has yet to add do not.
-                    let plane = &self.frame.plane(c);
+                    let plane = &frame.plane(c);
                     let size = (stride, plane.len() / stride);
                     let block = (pu.x, pu.y, pu.w, pu.h);
                     inter::predict_from_plane(plane, size, bit_depth, c, block, mv, sub, goal);
                 } else {
-                    let y = pu.y.wrapping_add_signed(self.y_offset);
+                    let y = pu.y.wrapping_add_signed(y_offset);
                     reference.predict(c, (pu.x, y, pu.w, pu.h), mv, sub, goal);
                 }
             }
         }
         let weights = explicit_weights(used, c);
-        let plane = &mut self.frame.plane_mut(c)[y as usize * stride + x as usize..];
+        let plane = &mut frame.plane_mut(c)[y as usize * stride + x as usize..];
         for (y, dst) in plane.chunks_mut(stride).take(h).enumerate() {
             let row = |l: usize| used[l].is_some().then(|| &out[l][y * w..][..w]);
             P::weight(&mut dst[..w], [row(0), row(1)], weights, bit_depth);
@@ -4232,8 +4233,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
     /// Like [`predict_plane`](Self::predict_plane), straight into the picture: for predictions from
     /// other pictures of at most 12 bits.
+    #[inline]
     fn draw_plane(
-        &mut self,
+        frame: &mut F,
+        y_offset: i32,
         pu: &PredictionUnit,
         c: usize,
         sub: (u32, u32),
@@ -4248,9 +4251,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         buf.resize(2 * 64 * 64 + inter::ROWS, 0);
         let (rows, first) = buf.split_at_mut(inter::ROWS);
         let first = &mut first[..(w * h) as usize];
-        let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
-        let stride = self.frame.widths()[c] as usize;
-        let block = (pu.x, pu.y.wrapping_add_signed(self.y_offset), pu.w, pu.h);
+        let bit_depth = frame.bit_depth()[usize::from(c > 0)];
+        let stride = frame.widths()[c] as usize;
+        let block = (pu.x, pu.y.wrapping_add_signed(y_offset), pu.w, pu.h);
         let mut predictions = used.iter().zip(pu.motion.mv);
         let mut next = || predictions.find_map(|(used, mv)| Some((used.as_ref()?.0, mv)));
         let Some(mut last) = next() else { return };
@@ -4273,7 +4276,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             rows,
             first: averaged,
             weights,
-            out: &mut self.frame.plane_mut(c)[y as usize * stride + x as usize..],
+            out: &mut frame.plane_mut(c)[y as usize * stride + x as usize..],
             stride,
             bit_depth,
         };
@@ -4285,7 +4288,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let m = pu.motion;
         // The reference picture, its POC and its explicit weights, for each list used.
         let mut used = [None, None];
-        let mut ref_lt = [false; 2];
+        let mut pictures = [None; 2];
         for (list, slot) in used.iter_mut().enumerate() {
             if !m.uses(list) {
                 continue;
@@ -4319,8 +4322,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 ),
                 None => None,
             };
-            *slot = Some((reference, poc, weight));
-            ref_lt[list] = lt;
+            *slot = Some((reference, weight));
+            pictures[list] = Some((poc, lt));
         }
         if used.iter().all(Option::is_none) {
             return Err(Error::Invalid("inter block without a reference list"));
@@ -4331,22 +4334,21 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         } else {
             3
         };
-        let mut scratch = std::mem::take(&mut self.inter_scratch);
+        let (frame, scratch) = (&mut self.frame, &mut self.inter_scratch);
         let drawn = used
             .iter()
             .flatten()
             .all(|(reference, ..)| reference.format().is_some());
         for c in 0..planes {
-            let narrow = self.frame.bit_depth()[usize::from(c > 0)] <= 12;
+            let narrow = frame.bit_depth()[usize::from(c > 0)] <= 12;
             if narrow && drawn {
-                self.draw_plane(pu, c, sub, &used, &mut scratch.narrow);
+                Self::draw_plane(frame, self.y_offset, pu, c, sub, &used, &mut scratch.narrow);
             } else if narrow {
-                self.predict_plane(pu, c, sub, &used, &mut scratch.narrow);
+                Self::predict_plane(frame, self.y_offset, pu, c, sub, &used, &mut scratch.narrow);
             } else {
-                self.predict_plane(pu, c, sub, &used, &mut scratch.wide);
+                Self::predict_plane(frame, self.y_offset, pu, c, sub, &used, &mut scratch.wide);
             }
         }
-        self.inter_scratch = scratch;
         if !self.pps.constrained_intra_pred_flag {
             self.mark_decoded(pu.x, pu.y, pu.w, pu.h);
         }
@@ -4356,11 +4358,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             info.motion.resize(info.w4 * info.h4, EdgeMotion::default());
         }
         let (x4, y4) = (pu.x as usize >> 2, pu.y as usize >> 2);
-        let motion = EdgeMotion {
-            mv: [0, 1].map(|l| if m.uses(l) { m.mv[l] } else { [0; 2] }),
-            ref_poc: used.map(|u| u.map(|(_, poc, _)| poc)),
-            ref_lt,
-        };
+        let motion = EdgeMotion::new(m.mv, pictures);
         let end = ((pu.x + pu.w) as usize).div_ceil(4).min(info.w4);
         for yy in y4..((pu.y + pu.h) as usize).div_ceil(4).min(info.h4) {
             info.edges[yy * info.w4 + x4] |= 4;
