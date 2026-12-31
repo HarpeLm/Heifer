@@ -50,7 +50,7 @@ The CLI now codes HEIC in 4:2:0, 4:4:4 or lossless, with the default unchanged.
 
 Decode ISO/IEC 23001-17 uncompressed items, as primary images and as auxiliary images (depth
 maps, alpha planes, gain maps). This is the one deliberate exception to heifer being an HEVC
-codec: VVC, AVC, JPEG and JPEG 2000 stay out of scope.
+codec: VVC, AVC, JPEG (but thumbnails) and JPEG 2000 stay out of scope.
 
 - Parse the `uncC` frame configuration and the `cmpd` component descriptions.
 - Support one to four unsigned components of 1 to 16 bits, the component, pixel, row, mixed and
@@ -210,6 +210,6 @@ These codecs and features belong to other libraries. Adding them to the core wou
 pure-Rust, lightweight HEVC/AV1/WebP promise.
 
 - VVC / H.266, AVC / H.264: no mature pure-Rust implementation.
-- JPEG and JPEG 2000 inside HEIF.
+- JPEG (but thumbnails) and JPEG 2000 inside HEIF.
 
 The target is a credible HEIC and AVIF alternative to libheif, not a libheif clone.

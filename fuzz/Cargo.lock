@@ -102,6 +102,7 @@ dependencies = [
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "heifer-jpeg",
  "heifer-png",
  "heifer-tiff",
  "heifer-webp-dec",
@@ -139,6 +140,7 @@ dependencies = [
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "heifer-jpeg",
  "heifer-png",
  "heifer-tiff",
  "heifer-webp-dec",
@@ -163,6 +165,13 @@ name = "heifer-isobmff"
 version = "1.11.0"
 
 [[package]]
+name = "heifer-jpeg"
+version = "1.0.0"
+dependencies = [
+ "heifer-core",
+]
+
+[[package]]
 name = "heifer-png"
 version = "1.0.0"
 dependencies = [
@@ -176,6 +185,7 @@ version = "1.0.1"
 dependencies = [
  "heifer-core",
  "heifer-deflate",
+ "heifer-jpeg",
  "heifer-webp-dec",
 ]
 

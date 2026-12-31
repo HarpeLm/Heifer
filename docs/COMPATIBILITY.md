@@ -52,7 +52,7 @@ targets still images and image sequences.
 | Transforms | Rotation, mirror and crop are applied to display coordinates | Region requests use the displayed image geometry |
 | Limits | Pixel, memory and thread limits are explicit options | Configure `Options` for uploads and other untrusted files |
 | Metadata | EXIF, XMP, ICC and IPTC can be read; selected metadata can be remuxed losslessly | Metadata writing is intentionally narrower than a general metadata editor |
-| Codec scope | HEVC and AV1 in HEIF, and WebP and TIFF files (`webp` and `tiff` features) | H.264-in-HEIF, VVC, JPEG and JPEG 2000 items are out of scope |
+| Codec scope | HEVC and AV1 in HEIF, and WebP and TIFF files (`webp` and `tiff` features) | H.264-in-HEIF, VVC, JPEG and JPEG 2000 items are out of scope, but JPEG thumbnails |
 | Streaming | `Read + Seek` readers are available for the relevant APIs | A non-seekable reader may need buffering or a different integration |
 
 The Rust migration map is in [MIGRATION.md](MIGRATION.md). The JavaScript package also provides
@@ -91,9 +91,10 @@ against conformance streams and reference decoders where available.
 - **JPEG thumbnails in camera HIF files:** `decode_thumbnail*` and `decode_thumbnail_reader*`
   select the smallest decodable `thmb` item (`hvc1`, `av01`, `unci`, `grid`, `iovl` or `iden`).
   Sony and Nikon HIF files that ship HEVC thumbnails alongside a tiny JPEG thumbnail therefore
-  decode their smallest HEVC thumbnail. Files whose thumbnails are exclusively `jpeg` items (such
-  as Fujifilm HIFs) return `Error::Unsupported`; callers can still decode the full image, use
-  `decode_preview_rgba8`, or extract the raw `jpeg` item bytes through `HeifFile`.
+  decode their smallest HEVC thumbnail. From files whose thumbnails
+  are exclusively `jpeg` items, such as those of Fujifilm cameras, they decode the smallest one with
+  the shape of the photo (the smaller ones may have black bars), turned as the photo is. This is the
+  `jpeg` feature, on by default: without it, these files return `Error::Unsupported`.
 - **Sequence-only files (`.heics` / MP4 without `meta`):** `read_info` and `read_info_reader`
   succeed with `has_primary_image = false` and `has_sequence = true`, and frames are read through
   `decode_sequence*` / `decode_sequence_reader*`. Still-image entry points (`decode`,
@@ -103,4 +104,4 @@ against conformance streams and reference decoders where available.
   give the frames of `hevc_alpha.mov` with their transparency, and the first view of an MV-HEVC
   video. `decode_sequence_views*` give every view, and `SequenceInfo::views` tells which eye each
   one is for. The functions that take a reader give the first view only.
-- **Out-of-scope HEVC tools and codecs:** SHVC, 3D-HEVC (but its base view), AVC (`avci`), VVC (`vvc1`), JPEG-in-HEIF and JPEG 2000 remain outside the supported HEIC scope.
+- **Out-of-scope HEVC tools and codecs:** SHVC, 3D-HEVC (but its base view), AVC (`avci`), VVC (`vvc1`), JPEG-in-HEIF (but thumbnails) and JPEG 2000 remain outside the supported HEIC scope.

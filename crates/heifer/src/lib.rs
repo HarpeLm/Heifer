@@ -130,6 +130,8 @@ mod image {
 #[cfg(feature = "image")]
 pub mod image_crate;
 mod iptc;
+#[cfg(feature = "jpeg")]
+mod jpeg;
 mod metadata;
 #[cfg(feature = "png")]
 mod png;
@@ -249,6 +251,9 @@ pub enum Error {
     /// A PNG file could not be decoded, or encoded.
     #[cfg(feature = "png")]
     Png(heifer_png::Error),
+    /// A JPEG thumbnail could not be decoded.
+    #[cfg(feature = "jpeg")]
+    Jpeg(heifer_jpeg::Error),
     /// An image could not be encoded.
     #[cfg(feature = "encoder")]
     Encode(heifer_hevc_enc::Error),
@@ -283,6 +288,8 @@ impl std::fmt::Display for Error {
             Self::Tiff(err) => write!(f, "TIFF: {err}"),
             #[cfg(feature = "png")]
             Self::Png(err) => write!(f, "PNG: {err}"),
+            #[cfg(feature = "jpeg")]
+            Self::Jpeg(err) => write!(f, "JPEG: {err}"),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
             #[cfg(feature = "avif-encoder")]
@@ -311,6 +318,8 @@ impl std::error::Error for Error {
             Self::Tiff(err) => Some(err),
             #[cfg(feature = "png")]
             Self::Png(err) => Some(err),
+            #[cfg(feature = "jpeg")]
+            Self::Jpeg(err) => Some(err),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => Some(err),
             #[cfg(feature = "avif-encoder")]

@@ -2393,10 +2393,10 @@ fn sps_colour(sets: &ParameterSets) -> Option<(u16, u16)> {
 /// 320×240 preview of iPhone photos), or `None` if the file has none: much faster than decoding
 /// the image.
 ///
-/// Unsupported thumbnail item types such as `jpeg` (common alongside HEVC thumbnails in Sony and
-/// Nikon HIF files) are skipped when a supported thumbnail is present. If every thumbnail item is
-/// unsupported (for example, JPEG-only thumbnails in Fujifilm HIF files), this returns
-/// [`Error::Unsupported`].
+/// JPEG thumbnails are used only without others, as in the files of Fujifilm cameras: the smallest
+/// one with the shape of the photo, since the others may have black bars. They are turned as the
+/// photo is, unless they tell their own rotation. Without the `jpeg` feature, or if no thumbnail
+/// has a supported type, this returns [`Error::Unsupported`].
 pub fn decode_thumbnail(bytes: &[u8]) -> Result<Option<Image>, Error> {
     decode_thumbnail_with_options(bytes, &Options::default())
 }
@@ -2416,16 +2416,62 @@ fn is_decodable_item_type(file: &HeifFile<'_>, id: ItemId) -> bool {
 
 pub(crate) fn smallest_thumbnail_id(file: &HeifFile<'_>) -> Option<ItemId> {
     // Prefer the smallest decodable thumbnail (camera HIF files often include a tiny `jpeg`
-    // thumbnail alongside HEVC `hvc1` thumbnails).
+    // thumbnail with black bars alongside HEVC `hvc1` thumbnails).
+    let size = |id| file.image_size(id).ok().flatten();
+    let photo = size(file.primary_id);
     let thumbnails = file.referencing_items(file.primary_id, b"thmb");
     thumbnails.iter().copied().min_by_key(|&id| {
-        let area = file
-            .image_size(id)
-            .ok()
-            .flatten()
-            .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h));
-        (!is_decodable_item_type(file, id), area)
+        let size = size(id);
+        let rank = if is_decodable_item_type(file, id) {
+            0
+        } else if !cfg!(feature = "jpeg") || !is_jpeg(file, id) {
+            3
+        } else if photo.zip(size).is_some_and(|(a, b)| same_shape(a, b)) {
+            1
+        } else {
+            2
+        };
+        let area = size.map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h));
+        (rank, area)
     })
+}
+
+fn is_jpeg(file: &HeifFile<'_>, id: ItemId) -> bool {
+    file.item(id).is_ok_and(|item| item.item_type.0 == *b"jpeg")
+}
+
+/// Whether two sizes have the same ratio, within 2%: thumbnails are rounded to whole pixels.
+fn same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
+    let (x, y) = (
+        u64::from(a.0) * u64::from(b.1),
+        u64::from(a.1) * u64::from(b.0),
+    );
+    x.abs_diff(y) <= x / 50
+}
+
+/// Decodes the thumbnail of the primary image that [`decode_thumbnail`] tells, in sRGB if `srgb`.
+pub(crate) fn decode_thumbnail_item<S: Sample>(
+    file: &HeifFile<'_>,
+    options: &Options,
+    srgb: bool,
+) -> Result<Option<Image<S>>, Error> {
+    let Some(id) = smallest_thumbnail_id(file) else {
+        return Ok(None);
+    };
+    #[cfg(feature = "jpeg")]
+    if is_jpeg(file, id) {
+        let image = crate::jpeg::decode_thumbnail(file, id, options)?;
+        return if srgb {
+            to_srgb_with_options_controlled(file, id, image, options, None).map(Some)
+        } else {
+            Ok(Some(image))
+        };
+    }
+    if srgb {
+        decode_srgb_item(file, id, options).map(Some)
+    } else {
+        decode_item_with(file, id, 0, options).map(Some)
+    }
 }
 
 /// Like [`decode_thumbnail`], with decoding options (such as [`Options::with_max_pixels`],
@@ -2435,10 +2481,7 @@ pub fn decode_thumbnail_with_options(
     options: &Options,
 ) -> Result<Option<Image>, Error> {
     let file = format::heif(bytes)?;
-    match smallest_thumbnail_id(&file) {
-        Some(id) => Ok(Some(decode_item_with(&file, id, 0, options)?)),
-        None => Ok(None),
-    }
+    decode_thumbnail_item(&file, options, false)
 }
 
 /// Like [`decode_thumbnail`], converting the thumbnail to 8-bit sRGB (half the memory on 10-bit
@@ -2448,10 +2491,7 @@ pub fn decode_thumbnail_srgb_rgba8(
     options: &Options,
 ) -> Result<Option<Image<u8>>, Error> {
     let file = format::heif(bytes)?;
-    match smallest_thumbnail_id(&file) {
-        Some(id) => Ok(Some(decode_srgb_item(&file, id, options)?)),
-        None => Ok(None),
-    }
+    decode_thumbnail_item(&file, options, true)
 }
 
 /// Decodes one image item: coded (`hvc1`) or derived (`grid`, `iovl`, `iden`), then applies its
@@ -3703,7 +3743,7 @@ impl GridTransform {
     }
 
     /// Turns a whole image, in at most two copies.
-    fn apply<S: Sample>(self, image: Image<S>) -> Image<S> {
+    pub(crate) fn apply<S: Sample>(self, image: Image<S>) -> Image<S> {
         match (self.swap_xy, self.flip_x, self.flip_y) {
             (false, false, false) => image,
             (false, true, false) => image.mirror(false),

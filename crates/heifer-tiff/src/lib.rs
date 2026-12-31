@@ -23,8 +23,6 @@ mod encode;
 mod error;
 mod fax;
 mod ifd;
-mod jpeg;
-mod jpeg_encode;
 mod lzma;
 mod lzw;
 mod metadata;

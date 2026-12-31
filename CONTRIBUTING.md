@@ -11,7 +11,7 @@ sequences, and WebP animations. It is deliberately narrow:
 - **Pure Rust.** No C or C++ dependency, no system library, no build script that needs one.
   `#![forbid(unsafe_code)]` is a workspace lint, and the workspace must build for
   `wasm32-unknown-unknown`.
-- **HEVC, AV1 and WebP only.** VVC, AVC, JPEG-in-HEIF and JPEG 2000 are other codecs and out of scope.
+- **HEVC, AV1 and WebP only.** VVC, AVC, JPEG-in-HEIF (but thumbnails) and JPEG 2000 are other codecs and out of scope.
   Uncompressed (`unci`) items are the one deliberate exception.
 - **Additive API.** Existing public signatures do not change in a patch release. New behaviour
   goes behind a new function, an option field with a default, or a new type.
@@ -48,7 +48,7 @@ without it). For a change to the WebP codecs, have `cwebp`, `dwebp`, `webpinfo` 
 ## Crates and features
 
 Each codec lives in its own crates, one for decoding and one for encoding (`heifer-hevc-dec`,
-`heifer-hevc-enc`, `heifer-av1-dec`, `heifer-av1-enc`, `heifer-webp-dec`, `heifer-webp-enc`), except `heifer-tiff` and `heifer-png`, which do both, with the Deflate code of `heifer-deflate`. Types that every codec shares and that need
+`heifer-hevc-enc`, `heifer-av1-dec`, `heifer-av1-enc`, `heifer-webp-dec`, `heifer-webp-enc`), except `heifer-jpeg`, `heifer-tiff` and `heifer-png`, which do both, the last two with the Deflate code of `heifer-deflate`. Types that every codec shares and that need
 no codec (`Image`, `Sample`, `DecodeControl`) live in `heifer-core`, which has no dependencies.
 `heifer` ties them together, and each codec crate is an optional dependency behind its own feature:
 
@@ -125,7 +125,7 @@ accepts trusted publishing only for a crate that exists.
      editing it by hand) builds the CLI archives and installers for the six targets, creates
      the GitHub release, publishes the crates that have a new version to crates.io in dependency order
      (`heifer-core`, `heifer-isobmff`, `heifer-hevc-dec`, `heifer-av1-dec`, `heifer-webp-dec`,
-     `heifer-deflate`, `heifer-tiff`, `heifer-png`, `heifer-hevc-enc`, `heifer-av1-enc`, `heifer-webp-enc`, `heifer`, `heifer-cli`) with
+     `heifer-deflate`, `heifer-jpeg`, `heifer-tiff`, `heifer-png`, `heifer-hevc-enc`, `heifer-av1-enc`, `heifer-webp-enc`, `heifer`, `heifer-cli`) with
      crates.io trusted publishing (OIDC, `rust-lang/crates-io-auth-action`), and publishes
      `@harpelm/heifer-cli` to npm with the `NPM_TOKEN` secret.
    - `Publish heifer-js` (`.github/workflows/publish-npm.yml`) builds the wasm package, refuses a

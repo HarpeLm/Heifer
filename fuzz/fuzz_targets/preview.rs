@@ -54,6 +54,14 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
+    // Thumbnails, JPEG ones included.
+    let thumbnail = heifer::decode_thumbnail_srgb_rgba8(data, &decode);
+    let from_reader =
+        heifer::decode_thumbnail_reader_srgb_rgba8(std::io::Cursor::new(data), &decode);
+    if let (Ok(a), Ok(b)) = (&thumbnail, &from_reader) {
+        assert_eq!(a, b, "thumbnails of a slice and of a reader differ");
+    }
+
     // A `Viewer` shows the same pixels, from its tiles, then from those it kept.
     if let (Ok(whole), Ok(mut viewer)) = (
         &srgb_slice,
