@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
-use crate::filters::{Edges, FilterInfo, SaoRow, sao_row};
-use crate::inter::{ColMotion, SliceRefs};
+use crate::filters::{EdgeMotion, Edges, FilterInfo, SaoRow, sao_row};
+use crate::inter::SliceRefs;
 use crate::nal::{emulation_prevention_bytes, unescape_rbsp};
 use crate::params::{Pps, Sps};
 use crate::recon::{PlaneSample, ReconFrame, Reconstructor};
@@ -137,7 +137,7 @@ thread_local!(pub(crate) static DECODED: std::cell::Cell<usize> = const { std::c
 struct Output<'f, T> {
     planes: [&'f mut [T]; 3],
     /// Empty in I slices.
-    motion: &'f mut [ColMotion],
+    motion: &'f mut [EdgeMotion],
     last_units: FilterInfo,
     sao: Vec<SaoParams>,
     /// Empty if the filters change all samples.
@@ -175,7 +175,7 @@ where
         return Err(Error::Invalid("slice segments overlap or leave a gap"));
     }
     if refs.is_some() {
-        info.motion.resize(info.w4 * info.h4, ColMotion::default());
+        info.motion.resize(info.w4 * info.h4, EdgeMotion::default());
     }
     let (widths, heights, w4) = (*frame.widths(), *frame.heights(), info.w4);
     let ctbs = sps.pic_size_in_ctbs().0 as usize;
