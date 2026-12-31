@@ -2251,7 +2251,7 @@ impl Samples<'_> {
             Self::Whole(frame) => Some((frame.widths, frame.heights, frame.bit_depth)),
             Self::Narrow(frame) => Some((frame.widths, frame.heights, frame.bit_depth)),
             Self::Rows(picture) => {
-                let format = &picture.format;
+                let format = picture.spare.format();
                 Some((format.widths, format.heights, format.bit_depth))
             }
         }
@@ -2282,7 +2282,7 @@ impl Samples<'_> {
                 inter::predict_from_plane(plane, size, 8, c, block, mv, sub, goal);
             }
             Self::Rows(picture) => {
-                let format = &picture.format;
+                let format = picture.spare.format();
                 let (size, depth) = (
                     size(&format.widths, &format.heights),
                     format.bit_depth[deep],
