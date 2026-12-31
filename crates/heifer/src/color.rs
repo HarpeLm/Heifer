@@ -740,7 +740,9 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         };
         // Blocks take factors of luma of 16 bits. LLVM makes better vectors of the plain loop for ARM,
         // and none for SSE2.
-        let blocks = cfg!(target_arch = "x86_64") && y_mul < 1 << 15 && bd_y < 16;
+        let blocks = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+            && y_mul < 1 << 15
+            && bd_y < 16;
         let last_row = (height.saturating_sub(1) / sy as usize).min(chh as usize - 1);
         let last_column = (width.saturating_sub(1) / sx as usize).min(cwu - 1);
         let chroma_cols = last_column + 1;
