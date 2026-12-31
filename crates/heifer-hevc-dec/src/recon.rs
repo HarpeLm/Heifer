@@ -2245,31 +2245,35 @@ impl Samples<'_> {
         sub: (u32, u32),
         goal: impl inter::Goal,
     ) {
-        let Some((widths, heights, bit_depth)) = self.format() else {
-            return;
-        };
-        let size = (widths[c] as usize, heights[c] as usize);
-        let depth = bit_depth[usize::from(c > 0)];
+        let size =
+            |widths: &[u32; 3], heights: &[u32; 3]| (widths[c] as usize, heights[c] as usize);
+        let deep = usize::from(c > 0);
         match self {
             Self::Current => {}
             Self::Whole(frame) => {
+                let (size, depth) = (size(&frame.widths, &frame.heights), frame.bit_depth[deep]);
                 let plane = &&frame.planes[c][..];
                 inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
             }
             Self::Narrow(frame) => {
+                let size = size(&frame.widths, &frame.heights);
                 let plane = &&frame.planes[c][..];
-                inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+                inter::predict_from_plane(plane, size, 8, c, block, mv, sub, goal);
             }
-            Self::Rows(picture) => match picture.bands() {
-                AllBands::Narrow(bands) => {
-                    let plane = &picture.plane(bands, c);
-                    inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+            Self::Rows(picture) => {
+                let size = size(&picture.widths, &picture.heights);
+                let depth = picture.bit_depth[deep];
+                match picture.bands() {
+                    AllBands::Narrow(bands) => {
+                        let plane = &picture.plane(bands, c);
+                        inter::predict_from_plane(plane, size, 8, c, block, mv, sub, goal);
+                    }
+                    AllBands::Wide(bands) => {
+                        let plane = &picture.plane(bands, c);
+                        inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
+                    }
                 }
-                AllBands::Wide(bands) => {
-                    let plane = &picture.plane(bands, c);
-                    inter::predict_from_plane(plane, size, depth, c, block, mv, sub, goal);
-                }
-            },
+            }
         }
     }
 }
