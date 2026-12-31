@@ -333,6 +333,8 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Poids explicites lus dans la table pour chaque plan, au lieu d'une copie par bloc (2026-12-31) | +0,3 à +1,5 % | non cherchée | |
 | Mémoire des images dont plus rien ne dépend donnée aux suivantes, sur x86-64 (2026-12-31) | 0 | non cherchée ; sur M5, -0,1 à -0,8 % | gardé pour M5 |
 | Une fonction par filtre de luminance, dont le compilateur connaît les coefficients (2026-12-31) | M5 +7 à +11 % ; x86-64 0 à -0,5 % | sur x86-64, 4 fois moins de multiplications et 20 % d'instructions en moins, qui ne coûtaient rien | |
+| 20 ou 30 images en vol au lieu de 15 pour 10 threads (2026-12-31) | 0, mémoire +20 et +60 % | les threads sont déjà occupés à 8 ou 9 sur 10 | |
+| Lignes finies publiées par 32 au lieu de 64 (2026-12-31) | +2 à +4 % à 10 threads | les filtres en finissent 64 à la fois ; plus de réveils | des CTB de 16 ou 32 |
 
 ## HEIC, encodeur
 
