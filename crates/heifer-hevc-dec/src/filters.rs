@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use crate::Cancel;
+use crate::inter::MotionField;
 use crate::params::{Pps, Sps};
 use crate::recon::{Lane, PlaneSample};
 use crate::scan::CtbLayout;
@@ -87,6 +88,13 @@ impl FilterInfo {
         reset_grid(&mut self.no_filter, n);
         reset_grid(&mut self.slice, n);
         reset_grid(&mut self.sao, ctbs);
+    }
+
+    /// The motion of every 4×4 luma block, for the pictures that use this one as collocated picture.
+    pub(crate) fn into_motion(self, poc: i32) -> MotionField {
+        let mut motion = self.motion;
+        motion.resize(self.w4 * self.h4, EdgeMotion::default());
+        MotionField::from_blocks(self.w4, motion, poc)
     }
 
     /// Whether the deblocking filter keeps the samples of a unit.
@@ -341,15 +349,18 @@ pub(crate) struct FilteredRows<T> {
     /// Those of the slices so far, by their offsets.
     thresholds: BTreeMap<(i8, i8), Thresholds>,
     pub(crate) scratch: Vec<T>,
+    /// Whether all the lines that can be filtered are, for others that wait, rather than whole rows
+    /// of CTBs.
+    pub(crate) soon: bool,
 }
 
 #[derive(Debug, Default)]
 struct FilteredPlane<T> {
     /// The lines deblocked.
     lines: usize,
-    /// The rows of CTBs after SAO.
-    rows: usize,
-    /// The line above the next row of CTBs, before SAO.
+    /// The lines after SAO.
+    done: usize,
+    /// The last of them, before SAO.
     above: Vec<T>,
 }
 
@@ -361,16 +372,9 @@ impl<T: PlaneSample> FilteredRows<T> {
         }
     }
 
-    /// The lines of each plane that are done, of a picture of `heights`.
-    pub(crate) fn lines(&self, heights: [u32; 3], sps: &Sps) -> [u32; 3] {
-        std::array::from_fn(|c| {
-            let sh = if c == 0 {
-                1
-            } else {
-                sps.chroma_subsampling().1
-            };
-            (self.planes[c].rows as u32 * (sps.ctb_size() / sh)).min(heights[c])
-        })
+    /// The lines of each plane that are done.
+    pub(crate) fn lines(&self) -> [u32; 3] {
+        std::array::from_fn(|c| self.planes[c].done as u32)
     }
 
     /// Filters what can be once `decoded` luma lines are, the last one of which intra prediction
@@ -384,7 +388,6 @@ impl<T: PlaneSample> FilteredRows<T> {
         ctx: FilterContext<'_>,
         decoded: u32,
     ) {
-        const BAND: usize = 64;
         let done = decoded >= ctx.sps.pic_height_in_luma_samples;
         let disabled = ctx.info.slices.len() == 1 && ctx.info.slices[0].deblocking_disabled;
         let has_no_filter = ctx.pps.transquant_bypass_enabled_flag || ctx.sps.pcm.is_some();
@@ -413,9 +416,15 @@ impl<T: PlaneSample> FilteredRows<T> {
                 deblock_rows::<T, i32>
             };
             let ctb = (ctx.sps.ctb_size() / sh) as usize;
+            // The bands end half way between two edges, after a row of CTBs or before its end.
+            let (band, first_band) = if self.soon {
+                (64 / sh as usize, 64 / sh as usize - 4)
+            } else {
+                (64, 64 + 4)
+            };
             while state.lines < height && !ctx.cancel.is_raised() {
                 let first = state.lines;
-                let end = first + if first == 0 { BAND + 4 } else { BAND };
+                let end = first + if first == 0 { first_band } else { band };
                 if !done && end >= (decoded / sh) as usize {
                     break;
                 }
@@ -436,9 +445,13 @@ impl<T: PlaneSample> FilteredRows<T> {
                 }
                 state.lines = end;
                 loop {
-                    let cy = state.rows;
-                    let (top, bottom) = (cy * ctb, ((cy + 1) * ctb).min(height));
-                    if top >= height || (end < height && bottom >= end) {
+                    let (cy, top) = (state.done / ctb, state.done);
+                    let mut bottom = ((cy + 1) * ctb).min(height);
+                    // SAO reads the line below.
+                    if end < height && bottom >= end {
+                        bottom = if self.soon { end - 1 } else { top };
+                    }
+                    if bottom <= top {
                         break;
                     }
                     let (before, below) = plane.split_at_mut((bottom - held) * stride);
@@ -446,6 +459,7 @@ impl<T: PlaneSample> FilteredRows<T> {
                     let last = row[row.len() - stride..].to_vec();
                     let of = SaoRow {
                         cy: cy as u32,
+                        first: (top - cy * ctb) as u32,
                         params: &ctx.info.sao[cy * ctbs..][..ctbs],
                         no_filter: if has_no_filter {
                             &ctx.info.no_filter[cy * units..]
@@ -458,7 +472,7 @@ impl<T: PlaneSample> FilteredRows<T> {
                     let size = (widths[c], heights[c]);
                     sao_row(row, around, c, of, size, ctx, &mut self.scratch);
                     state.above = last;
-                    state.rows += 1;
+                    state.done = bottom;
                 }
             }
         }
@@ -1437,6 +1451,7 @@ pub(crate) fn sao<T: PlaneSample>(
     run_jobs(ctx, jobs, scratch, |scratch, (c, cy, row, above, below)| {
         let of = SaoRow {
             cy,
+            first: 0,
             params: &ctx.info.sao[cy as usize * ctbs..][..ctbs],
             no_filter: if has_no_filter {
                 &ctx.info.no_filter[cy as usize * units..]
@@ -1452,12 +1467,14 @@ pub(crate) fn sao<T: PlaneSample>(
 /// What SAO reads of a row of CTBs.
 pub(crate) struct SaoRow<'a> {
     pub(crate) cy: u32,
+    /// The first line of the CTBs to filter, those before it being done.
+    pub(crate) first: u32,
     pub(crate) params: &'a [SaoParams],
     /// Units that SAO leaves as they are; empty if there are none.
     pub(crate) no_filter: &'a [bool],
 }
 
-/// Applies SAO to a row of CTBs of component `c`, on a copy in `scratch`. `around` has the lines
+/// Applies SAO to lines of a row of CTBs of component `c`, on a copy in `scratch`. `around` has the lines
 /// above and below it, before SAO.
 pub(crate) fn sao_row<T: PlaneSample>(
     row: &mut [T],
@@ -1487,7 +1504,7 @@ pub(crate) fn sao_row<T: PlaneSample>(
     sao_ctb_row(scratch, row, c, of, size, ctx);
 }
 
-/// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
+/// Applies SAO to `dst`, lines of the row `cy` of CTBs of a colour plane. `src` holds the same samples
 /// before SAO, after one line above them (any samples for the first row) and, except at the
 /// bottom of the picture, before one line below them.
 fn sao_ctb_row<T: PlaneSample>(
@@ -1500,6 +1517,7 @@ fn sao_ctb_row<T: PlaneSample>(
 ) {
     let SaoRow {
         cy,
+        first,
         params,
         no_filter,
     } = of;
@@ -1539,6 +1557,7 @@ fn sao_ctb_row<T: PlaneSample>(
         let x0 = cx * ctb / sw;
         let y0 = cy * ctb / sh;
         let (x1, y1) = ((x0 + ctb / sw).min(pw), (y0 + ctb / sh).min(ph));
+        let lines = y0 + first..y0 + first + (dst.len() / stride) as u32;
         let clean = !has_no_filter
             || (y0 * sh..y1 * sh)
                 .step_by(4)
@@ -1551,18 +1570,18 @@ fn sao_ctb_row<T: PlaneSample>(
                 band_lut[usize::from(band.wrapping_add(k as u8) & 31)] = i32::from(off);
             }
             if clean {
-                for y in y0..y1 {
-                    let row = (y - y0) as usize * stride;
+                for y in lines.clone() {
+                    let row = (y - y0 - first) as usize * stride;
                     let samples = &mut dst[row + x0 as usize..row + x1 as usize];
                     T::sao_bands(samples, band, offsets, bit_depth);
                 }
             } else {
-                for y in y0..y1 {
+                for y in lines.clone() {
                     for x in x0..x1 {
                         if no_filter(x * sw, y * sh) {
                             continue;
                         }
-                        let i = (y - y0) as usize * stride + x as usize;
+                        let i = (y - y0 - first) as usize * stride + x as usize;
                         let v = dst[i].to_i32();
                         let b = (v >> shift) as usize & 31;
                         dst[i] = T::from_clamped(v + band_lut[b], max);
@@ -1582,12 +1601,12 @@ fn sao_ctb_row<T: PlaneSample>(
             // The columns whose neighbours are all in the CTB, or in others that may be used.
             let xs = x0 + u32::from(dx != 0 && !(all_neighbours_ok && x0 > 0));
             let xe = x1 - u32::from(dx != 0 && !(all_neighbours_ok && x1 < pw));
-            for y in y0..y1 {
+            for y in lines {
                 let above = dy == 0 || y > y0 || (all_neighbours_ok && y > 0);
                 let below = dy == 0 || y + 1 < y1 || (all_neighbours_ok && y + 1 < ph);
                 let interior = clean && above && below && xe > xs;
                 if interior {
-                    let row = (y - y0) as usize * stride;
+                    let row = (y - y0 - first) as usize * stride;
                     let (xs, xe) = (xs as usize, xe as usize);
                     let len = xe - xs;
                     let at = row + stride + xs;
@@ -1640,7 +1659,7 @@ fn sao_ctb_row<T: PlaneSample>(
                     {
                         return;
                     }
-                    let i = (y - y0) as usize * stride + x as usize;
+                    let i = (y - y0 - first) as usize * stride + x as usize;
                     let at = i + stride;
                     let v = src[at].to_i32();
                     let a = src[(at as isize - step) as usize].to_i32();
