@@ -196,10 +196,13 @@ static HLG: LazyLock<Curves> = LazyLock::new(|| {
 /// Decoded planes in their native sample width: `u8` for 8 bits, where the decoder gives them so.
 pub(crate) enum NativeFrame {
     // Only the video decoders give them.
-    #[cfg_attr(not(any(feature = "heic", feature = "avif")), allow(dead_code))]
+    #[cfg_attr(not(feature = "avif"), allow(dead_code))]
     U8(Frame8),
     #[cfg_attr(not(any(feature = "heic", feature = "avif")), allow(dead_code))]
     U16(Frame),
+    /// Lent by the HEVC decoder.
+    #[cfg(feature = "heic")]
+    Hevc(heifer_hevc_dec::SequencePicture),
 }
 
 impl NativeFrame {
@@ -207,6 +210,8 @@ impl NativeFrame {
         match self {
             Self::U8(f) => DecodedFrameView::U8(f, f.full_window()),
             Self::U16(f) => DecodedFrameView::U16(f, f.full_window()),
+            #[cfg(feature = "heic")]
+            Self::Hevc(picture) => picture.view(),
         }
     }
 }
