@@ -664,11 +664,21 @@ impl SequenceDecoder {
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
     ) -> Result<Option<DecodedFrame>, Error> {
+        let pictures = self.state.dpb.iter().map(|p| Arc::clone(&p.content));
+        let pictures: Vec<_> = pictures.collect();
         let Some(plan) = self.state.plan(&self.options, nals)? else {
             return Ok(None);
         };
         let (_, sps) = self.state.sets.get(plan.pps_id)?;
         let mut buffers = std::mem::take(&mut self.buffers);
+        // The memory of a picture that is no longer a reference serves for this one.
+        for picture in pictures {
+            if let Some(Content::Whole(planes)) = Arc::into_inner(picture)
+                && let Some((DecodedFrame::U8(frame), _)) = planes.into_iter().next()
+            {
+                buffers.1.frame8 = frame;
+            }
+        }
         let (slices, dpb) = (self.slices(0), &self.state.dpb);
         let planes = slices.decode(units, nals, sps, plan.poc, dpb, &[], &mut buffers)?;
         let joined = joined(&planes);
