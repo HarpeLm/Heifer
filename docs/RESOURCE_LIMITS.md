@@ -39,6 +39,10 @@ size. Internal codec scratch space, the DPB, parallel workers and the operating 
 headroom, so leave a margin below the process limit, pair with `with_max_threads(1)` for strict
 peak-RAM control, and avoid running many unconstrained decodes concurrently.
 
+With several threads, HEVC videos have several pictures decoded at once, which takes more memory: on
+ten threads, 0.3 GB for 1920x1080 and 1 GB for 3840x2160 in 10 bits. With a `max_memory_bytes`, only
+as many as it has room for are, down to one.
+
 An image over `max_pixels` or `max_memory_bytes` gives `Error::LimitExceeded`: the file can be
 valid, unlike with `Error::Invalid`. It can still be shown with a region or a preview, below.
 
