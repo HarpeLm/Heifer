@@ -3,100 +3,420 @@
 //! The predictions of the spec can go just above what 16 bits hold: they are kept less [`CENTRE`].
 //! The taps of a filter have a sum of 64, so that the second filter keeps this as it is.
 
-use crate::inter::{Fraction, Prediction, Weight};
+use crate::inter::{Fraction, Goal, Prediction, Weight};
 use crate::recon::PlaneSample;
 
 /// What predictions are less than those of the spec, the middle of their 14 bits.
 const CENTRE: i32 = 1 << 13;
 
-/// Filters the rows of a block of `W` columns: tap `t` of a value is `t * step` further in `src`.
-#[inline(always)]
-fn columns<const TAPS: usize, const W: usize, S: Copy>(
-    src: &[S],
+/// Where a filter reads, in rows of `stride` samples: a value is made of samples that follow each
+/// other in a row, or in a column if `down`.
+#[derive(Clone, Copy)]
+struct Source<'a, S> {
+    src: &'a [S],
     stride: usize,
-    step: usize,
-    out: &mut [i16],
-    out_stride: usize,
-    h: usize,
-    value: &impl Fn([S; TAPS]) -> i16,
+    down: bool,
+}
+
+/// Where the values of a block go, in rows of `stride`. Those of `first`, the block of the other
+/// prediction, take part in them.
+struct Destination<'a, O> {
+    out: &'a mut [O],
+    stride: usize,
+    first: Option<&'a [i16]>,
+}
+
+impl<O> Destination<'_, O> {
+    /// The values of row `y` from column `at` on, and those of the first prediction, whose rows
+    /// have `w` values.
+    #[inline(always)]
+    fn row<const W: usize>(&mut self, y: usize, at: usize, w: usize) -> (&[i16; W], &mut [O; W]) {
+        let first = match self.first {
+            Some(first) => chunk(&first[y * w + at..]),
+            None => &[0; W],
+        };
+        let out = self.out[y * self.stride + at..].first_chunk_mut();
+        (first, out.expect("the block has all its values"))
+    }
+}
+
+/// What makes the values that go out of a row of a block, from its own and those of the first
+/// prediction. The loops of each step are all apart: the compiler makes them vectors of `W` values.
+trait Finish<O>: Copy {
+    fn row<const W: usize>(self, values: [i16; W], first: &[i16; W], out: &mut [O; W]);
+}
+
+/// The sums of a filter, for a row of `W` values: `[S; W]` holds the samples of one tap.
+trait Filter<const TAPS: usize, S>: Copy {
+    fn row<const W: usize>(self, taps: [&[S; W]; TAPS]) -> [i16; W];
+}
+
+/// Filters the rows of a block from column `at` on, `W` columns of the `w` it has.
+///
+/// Not inlined: among others in a larger function, its loops are not made vectors as well.
+#[inline(never)]
+fn columns<const TAPS: usize, const W: usize, S, O>(
+    from: Source<'_, S>,
+    to: &mut Destination<'_, O>,
+    at: usize,
+    (w, h): (usize, usize),
+    filter: impl Filter<TAPS, S>,
+    finish: impl Finish<O>,
 ) {
-    for y in 0..h {
-        let taps: [&[S; W]; TAPS] = std::array::from_fn(|t| {
-            let row = &src[y * stride + t * step..];
-            row.first_chunk().expect("the block has all its samples")
-        });
-        let out: &mut [i16; W] = out[y * out_stride..]
-            .first_chunk_mut()
-            .expect("the block has all its values");
-        for x in 0..W {
-            out[x] = value(std::array::from_fn(|t| taps[t][x]));
+    if from.down {
+        let row = |y: usize| chunk(&from.src[y * from.stride + at..]);
+        let mut taps: [&[S; W]; TAPS] = std::array::from_fn(|t| row(t.saturating_sub(1)));
+        for y in 0..h {
+            // The rows of the one before but for the first, and a new one.
+            let last = row(y + TAPS - 1);
+            taps = std::array::from_fn(|t| taps.get(t + 1).copied().unwrap_or(last));
+            let (first, out) = to.row(y, at, w);
+            finish.row(filter.row(taps), first, out);
+        }
+    } else {
+        for y in 0..h {
+            let row = &from.src[y * from.stride + at..][..W + TAPS - 1];
+            let taps: [&[S; W]; TAPS] = std::array::from_fn(|t| chunk(&row[t..]));
+            let (first, out) = to.row(y, at, w);
+            finish.row(filter.row(taps), first, out);
         }
     }
 }
 
+/// The first `W` values.
+#[inline(always)]
+fn chunk<const W: usize, S>(values: &[S]) -> &[S; W] {
+    values.first_chunk().expect("the block has all its samples")
+}
+
 /// Filters a block, in strips whose width the compiler knows.
 #[inline(always)]
-fn block<const TAPS: usize, S: Copy>(
-    src: &[S],
-    stride: usize,
-    step: usize,
-    out: &mut [i16],
-    (w, h): (usize, usize),
-    value: impl Fn([S; TAPS]) -> i16,
+fn block<const TAPS: usize, S: Copy, O>(
+    from: Source<'_, S>,
+    mut to: Destination<'_, O>,
+    size: (usize, usize),
+    filter: impl Filter<TAPS, S>,
+    finish: impl Finish<O>,
 ) {
     let mut x = 0;
-    while x < w {
-        let (src, out) = (&src[x..], &mut out[x..]);
-        x += match w - x {
+    while x < size.0 {
+        x += match size.0 - x {
             16.. => {
-                columns::<TAPS, 16, S>(src, stride, step, out, w, h, &value);
+                columns::<TAPS, 16, S, O>(from, &mut to, x, size, filter, finish);
                 16
             }
             8.. => {
-                columns::<TAPS, 8, S>(src, stride, step, out, w, h, &value);
+                columns::<TAPS, 8, S, O>(from, &mut to, x, size, filter, finish);
                 8
             }
             4.. => {
-                columns::<TAPS, 4, S>(src, stride, step, out, w, h, &value);
+                columns::<TAPS, 4, S, O>(from, &mut to, x, size, filter, finish);
                 4
             }
+            // The width of all blocks is even.
             _ => {
-                columns::<TAPS, 1, S>(src, stride, step, out, w, h, &value);
-                1
+                columns::<TAPS, 2, S, O>(from, &mut to, x, size, filter, finish);
+                2
             }
         };
     }
 }
 
+/// The samples as they are, times 64 for 8 bits.
+#[derive(Clone, Copy)]
+struct Whole(u8);
+
+impl<S: PlaneSample> Filter<1, S> for Whole {
+    #[inline(always)]
+    fn row<const W: usize>(self, [taps]: [&[S; W]; 1]) -> [i16; W] {
+        taps.map(|v| ((v.to_i32() as i16) << self.0) - CENTRE as i16)
+    }
+}
+
+/// A filter of samples of 8 bits. The sum fits in 16 bits, whatever its parts do. All filters have
+/// the same signs, and processors multiply 8 bits without any faster.
+#[derive(Clone, Copy)]
+struct Narrow<const TAPS: usize>([u8; TAPS]);
+
+impl<const TAPS: usize, S: PlaneSample> Filter<TAPS, S> for Narrow<TAPS> {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[S; W]; TAPS]) -> [i16; W] {
+        let part = |t: usize, x: usize| u16::from(self.0[t]) * u16::from(taps[t][x].to_i32() as u8);
+        // The first tap is a negative one.
+        let mut sums: [u16; W] = std::array::from_fn(|x| (-CENTRE as u16).wrapping_sub(part(0, x)));
+        for t in 1..TAPS {
+            for (x, sum) in sums.iter_mut().enumerate() {
+                *sum = if is_negative::<TAPS>(t) {
+                    sum.wrapping_sub(part(t, x))
+                } else {
+                    sum.wrapping_add(part(t, x))
+                };
+            }
+        }
+        sums.map(|v| v as i16)
+    }
+}
+
+/// A filter of 16 bits, whose sums are shifted, and less than those of the spec by `centre`.
+#[derive(Clone, Copy)]
+struct Deep<const TAPS: usize, F> {
+    taps: [i16; TAPS],
+    shift: u8,
+    centre: i32,
+    /// The value of a sample.
+    value: F,
+}
+
+impl<const TAPS: usize, S: Copy, F: Fn(S) -> i16 + Copy> Filter<TAPS, S> for Deep<TAPS, F> {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[S; W]; TAPS]) -> [i16; W] {
+        let part =
+            |t: usize, x: usize| i32::from(self.taps[t]) * i32::from((self.value)(taps[t][x]));
+        let mut sums: [i32; W] = std::array::from_fn(|x| part(0, x));
+        for t in 1..TAPS {
+            for (x, sum) in sums.iter_mut().enumerate() {
+                *sum += part(t, x);
+            }
+        }
+        sums.map(|v| ((v >> self.shift) - self.centre) as i16)
+    }
+}
+
 /// Filters samples.
 #[inline]
-fn samples<const TAPS: usize, T: PlaneSample>(
-    src: &[T],
-    stride: usize,
-    step: usize,
+fn samples<const TAPS: usize, T: PlaneSample, O>(
+    from: Source<'_, T>,
     taps: [i16; TAPS],
     bit_depth: u8,
-    out: &mut [i16],
+    to: Destination<'_, O>,
     size: (usize, usize),
+    finish: impl Finish<O>,
 ) {
     if bit_depth == 8 {
-        // The sum fits in 16 bits, whatever its parts do.
-        block(src, stride, step, out, size, |s: [T; TAPS]| {
-            let mut sum = -CENTRE as i16;
-            for t in 0..TAPS {
-                sum = sum.wrapping_add(taps[t].wrapping_mul(s[t].to_i32() as i16));
-            }
-            sum
-        });
+        let filter = Narrow(taps.map(|tap| tap.unsigned_abs() as u8));
+        block(from, to, size, filter, finish);
     } else {
-        let shift = bit_depth - 8;
-        block(src, stride, step, out, size, |s: [T; TAPS]| {
-            let mut sum = 0;
-            for t in 0..TAPS {
-                sum += i32::from(taps[t]) * i32::from(s[t].to_i32() as i16);
+        let filter = Deep {
+            taps,
+            shift: bit_depth - 8,
+            centre: CENTRE,
+            value: |v: T| v.to_i32() as i16,
+        };
+        block(from, to, size, filter, finish);
+    }
+}
+
+/// Whether tap `t` of the filters (tables 8-11 and 8-12) is negative, or 0.
+#[inline(always)]
+const fn is_negative<const TAPS: usize>(t: usize) -> bool {
+    if TAPS == 8 {
+        matches!(t, 0 | 2 | 5 | 7)
+    } else {
+        matches!(t, 0 | 3)
+    }
+}
+
+/// Interpolates a block, as [`Prediction::interpolate`].
+#[inline]
+fn interpolate<const TAPS: usize, T: PlaneSample, O>(
+    src: &[T],
+    stride: usize,
+    fraction: Fraction,
+    filters: &[[i32; TAPS]],
+    rows: &mut [i16],
+    to: Destination<'_, O>,
+    finish: impl Finish<O>,
+) {
+    let Fraction {
+        fx,
+        fy,
+        w,
+        h,
+        bit_depth,
+    } = fraction;
+    let b = TAPS / 2 - 1;
+    let (cx, cy) = (filters[fx].map(|c| c as i16), filters[fy].map(|c| c as i16));
+    let from = |first: usize, down| Source {
+        src: &src[first..],
+        stride,
+        down,
+    };
+    match (fx, fy) {
+        (0, 0) => {
+            let from = from(b * stride + b, false);
+            block(from, to, (w, h), Whole(14 - bit_depth), finish);
+        }
+        (_, 0) => samples(from(b * stride, false), cx, bit_depth, to, (w, h), finish),
+        (0, _) => samples(from(b, true), cy, bit_depth, to, (w, h), finish),
+        _ => {
+            // Across the rows that the vertical filter needs, then down.
+            let across = Destination {
+                out: &mut *rows,
+                stride: w,
+                first: None,
+            };
+            let size = (w, h + TAPS - 1);
+            samples(from(0, false), cx, bit_depth, across, size, Same);
+            let from = Source {
+                src: &*rows,
+                stride: w,
+                down: true,
+            };
+            // The taps have a sum of 64: `CENTRE` stays as it is.
+            let filter = Deep {
+                taps: cy,
+                shift: 6,
+                centre: 0,
+                value: |v: i16| v,
+            };
+            block(from, to, (w, h), filter, finish);
+        }
+    }
+}
+
+/// The values themselves.
+#[derive(Clone, Copy)]
+struct Same;
+
+impl Finish<i16> for Same {
+    #[inline(always)]
+    fn row<const W: usize>(self, values: [i16; W], _first: &[i16; W], out: &mut [i16; W]) {
+        *out = values;
+    }
+}
+
+/// The samples of a prediction.
+#[derive(Clone, Copy)]
+struct Alone {
+    shift: u8,
+    max: i16,
+}
+
+impl<T: PlaneSample> Finish<T> for Alone {
+    #[inline(always)]
+    fn row<const W: usize>(self, values: [i16; W], _first: &[i16; W], out: &mut [T; W]) {
+        for (out, v) in out.iter_mut().zip(values) {
+            *out = alone(v, self.shift, self.max);
+        }
+    }
+}
+
+/// The samples of two predictions.
+#[derive(Clone, Copy)]
+struct Average {
+    shift: u8,
+    max: i16,
+}
+
+impl<T: PlaneSample> Finish<T> for Average {
+    #[inline(always)]
+    fn row<const W: usize>(self, values: [i16; W], first: &[i16; W], out: &mut [T; W]) {
+        for x in 0..W {
+            out[x] = average(first[x], values[x], self.shift, self.max);
+        }
+    }
+}
+
+/// The sample of a prediction (8-262).
+#[inline(always)]
+fn alone<T: PlaneSample>(v: i16, shift: u8, max: i16) -> T {
+    let half = (CENTRE + (1 << (shift - 1))) as i16;
+    // Sums that go over 16 bits are those of samples over the maximum.
+    T::from_u16_sample((v.saturating_add(half) >> shift).clamp(0, max) as u16)
+}
+
+/// The sample of two predictions, their average (8-264).
+#[inline(always)]
+fn average<T: PlaneSample>(p0: i16, p1: i16, shift: u8, max: i16) -> T {
+    let half = (2 * CENTRE + (1 << shift)) as i16;
+    let v = p0.saturating_add(p1).saturating_add(half) >> (shift + 1);
+    T::from_u16_sample(v.clamp(0, max) as u16)
+}
+
+/// The sample of a prediction with an explicit weight (8-265).
+#[inline(always)]
+fn weighted<T: PlaneSample>(v: i16, w: Weight, shift: u8, max: i16) -> T {
+    let shift = shift + w.log2_denom;
+    let v = ((i32::from(v) + CENTRE) * w.weight + (1 << (shift - 1))) >> shift;
+    T::from_clamped(v + w.offset, max.into())
+}
+
+/// The sample of two predictions with explicit weights (8-266).
+#[inline(always)]
+fn weighted_pair<T: PlaneSample>(p: [i16; 2], [w0, w1]: [Weight; 2], shift: u8, max: i16) -> T {
+    let shift = shift + w0.log2_denom;
+    let [p0, p1] = p.map(|p| i32::from(p) + CENTRE);
+    let sum = p0 * w0.weight + p1 * w1.weight + ((w0.offset + w1.offset + 1) << shift);
+    T::from_clamped(sum >> (shift + 1), max.into())
+}
+
+/// The samples of a prediction with an explicit weight.
+#[derive(Clone, Copy)]
+struct Weighted(Alone, Weight);
+
+impl<T: PlaneSample> Finish<T> for Weighted {
+    #[inline(always)]
+    fn row<const W: usize>(self, values: [i16; W], _first: &[i16; W], out: &mut [T; W]) {
+        let Self(Alone { shift, max }, weight) = self;
+        for (out, v) in out.iter_mut().zip(values) {
+            *out = weighted(v, weight, shift, max);
+        }
+    }
+}
+
+/// The samples of two predictions with explicit weights.
+#[derive(Clone, Copy)]
+struct WeightedPair(Average, [Weight; 2]);
+
+impl<T: PlaneSample> Finish<T> for WeightedPair {
+    #[inline(always)]
+    fn row<const W: usize>(self, values: [i16; W], first: &[i16; W], out: &mut [T; W]) {
+        let Self(Average { shift, max }, weights) = self;
+        for x in 0..W {
+            out[x] = weighted_pair([first[x], values[x]], weights, shift, max);
+        }
+    }
+}
+
+/// The block goes in the picture, with `first` when it is the second one, whose explicit weight
+/// comes first too.
+pub(crate) struct Drawn<'a, D> {
+    pub rows: &'a mut [i16],
+    pub first: Option<&'a [i16]>,
+    pub weights: [Option<Weight>; 2],
+    pub out: &'a mut [D],
+    pub stride: usize,
+    pub bit_depth: u8,
+}
+
+impl<D: PlaneSample> Goal for Drawn<'_, D> {
+    #[inline]
+    fn interpolate<const TAPS: usize, T: PlaneSample>(
+        self,
+        src: &[T],
+        stride: usize,
+        fraction: Fraction,
+        filters: &[[i32; TAPS]],
+    ) {
+        let (shift, max) = (14 - self.bit_depth, ((1 << self.bit_depth) - 1) as i16);
+        let to = Destination {
+            out: self.out,
+            stride: self.stride,
+            first: self.first,
+        };
+        let (alone, average) = (Alone { shift, max }, Average { shift, max });
+        match (self.first, self.weights) {
+            (None, [_, None]) => interpolate(src, stride, fraction, filters, self.rows, to, alone),
+            (None, [_, Some(weight)]) => {
+                let finish = Weighted(alone, weight);
+                interpolate(src, stride, fraction, filters, self.rows, to, finish);
             }
-            ((sum >> shift) - CENTRE) as i16
-        });
+            (Some(_), [Some(first), Some(second)]) => {
+                let finish = WeightedPair(average, [first, second]);
+                interpolate(src, stride, fraction, filters, self.rows, to, finish);
+            }
+            (Some(_), _) => interpolate(src, stride, fraction, filters, self.rows, to, average),
+        }
     }
 }
 
@@ -105,45 +425,17 @@ impl Prediction for i16 {
     fn interpolate<const TAPS: usize, T: PlaneSample>(
         src: &[T],
         stride: usize,
-        Fraction {
-            fx,
-            fy,
-            w,
-            h,
-            bit_depth,
-        }: Fraction,
+        fraction: Fraction,
         filters: &[[i32; TAPS]],
         rows: &mut [i16],
         out: &mut [i16],
     ) {
-        let b = TAPS / 2 - 1;
-        let (cx, cy) = (filters[fx].map(|c| c as i16), filters[fy].map(|c| c as i16));
-        match (fx, fy) {
-            (0, 0) => {
-                let shift = 14 - bit_depth;
-                block(
-                    &src[b * stride + b..],
-                    stride,
-                    0,
-                    out,
-                    (w, h),
-                    |[v]: [T; 1]| ((v.to_i32() as i16) << shift) - CENTRE as i16,
-                );
-            }
-            (_, 0) => samples(&src[b * stride..], stride, 1, cx, bit_depth, out, (w, h)),
-            (0, _) => samples(&src[b..], stride, stride, cy, bit_depth, out, (w, h)),
-            _ => {
-                // Across the rows that the vertical filter needs, then down.
-                samples(src, stride, 1, cx, bit_depth, rows, (w, h + TAPS - 1));
-                block(rows, w, w, out, (w, h), |s: [i16; TAPS]| {
-                    let mut sum = 0;
-                    for t in 0..TAPS {
-                        sum += i32::from(cy[t]) * i32::from(s[t]);
-                    }
-                    (sum >> 6) as i16
-                });
-            }
-        }
+        let to = Destination {
+            out,
+            stride: fraction.w,
+            first: None,
+        };
+        interpolate(src, stride, fraction, filters, rows, to, Same);
     }
 
     fn weight<T: PlaneSample>(
@@ -152,38 +444,26 @@ impl Prediction for i16 {
         weights: [Option<Weight>; 2],
         bit_depth: u8,
     ) {
-        let shift = 14 - i32::from(bit_depth);
-        let max = (1i32 << bit_depth) - 1;
-        // Sums that go over 16 bits are those of samples over the maximum.
+        let (shift, max) = (14 - bit_depth, ((1 << bit_depth) - 1) as i16);
         match (predictions, weights) {
             ([Some(p0), Some(p1)], [Some(w0), Some(w1)]) => {
-                let shift = shift + i32::from(w0.log2_denom);
-                let offset = (w0.offset + w1.offset + 1) << shift;
                 for ((o, &p0), &p1) in dst.iter_mut().zip(p0).zip(p1) {
-                    let sum =
-                        (i32::from(p0) + CENTRE) * w0.weight + (i32::from(p1) + CENTRE) * w1.weight;
-                    *o = T::from_clamped((sum + offset) >> (shift + 1), max);
+                    *o = weighted_pair([p0, p1], [w0, w1], shift, max);
                 }
             }
             ([Some(p0), Some(p1)], _) => {
-                let half = (2 * CENTRE + (1 << shift)) as i16;
                 for ((o, &p0), &p1) in dst.iter_mut().zip(p0).zip(p1) {
-                    let v = p0.saturating_add(p1).saturating_add(half) >> (shift + 1);
-                    *o = T::from_u16_sample(v.clamp(0, max as i16) as u16);
+                    *o = average(p0, p1, shift, max);
                 }
             }
             ([Some(p), None], [Some(w), _]) | ([None, Some(p)], [_, Some(w)]) => {
-                let shift = shift + i32::from(w.log2_denom);
                 for (o, &p) in dst.iter_mut().zip(p) {
-                    let v = ((i32::from(p) + CENTRE) * w.weight + (1 << (shift - 1))) >> shift;
-                    *o = T::from_clamped(v + w.offset, max);
+                    *o = weighted(p, w, shift, max);
                 }
             }
             ([Some(p), None], _) | ([None, Some(p)], _) => {
-                let half = (CENTRE + (1 << (shift - 1))) as i16;
                 for (o, &p) in dst.iter_mut().zip(p) {
-                    let v = p.saturating_add(half) >> shift;
-                    *o = T::from_u16_sample(v.clamp(0, max as i16) as u16);
+                    *o = alone(p, shift, max);
                 }
             }
             ([None, None], _) => {}
@@ -194,7 +474,7 @@ impl Prediction for i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inter::{ROWS, predict_from_plane};
+    use crate::inter::{Kept, ROWS, predict_from_plane};
 
     /// Predictions in 16 bits give the samples of those in 32 bits, on random and extreme planes.
     #[test]
@@ -237,23 +517,19 @@ mod tests {
                 [vec![0i16; len], vec![0; len]],
                 [vec![0i32; len], vec![0; len]],
             );
+            let block = (2, 2, w, h);
             for l in 0..2 {
-                let block = (2, 2, w, h);
                 let plane = &&planes[l][..];
-                predict_from_plane(
-                    plane, SIZE, bit_depth, c, block, mv[l], sub, &mut rows, &mut p[l],
-                );
-                predict_from_plane(
-                    plane,
-                    SIZE,
-                    bit_depth,
-                    c,
-                    block,
-                    mv[l],
-                    sub,
-                    &mut rows32,
-                    &mut p32[l],
-                );
+                let goal = Kept {
+                    rows: &mut rows[..],
+                    out: &mut p[l][..],
+                };
+                predict_from_plane(plane, SIZE, bit_depth, c, block, mv[l], sub, goal);
+                let goal = Kept {
+                    rows: &mut rows32[..],
+                    out: &mut p32[l][..],
+                };
+                predict_from_plane(plane, SIZE, bit_depth, c, block, mv[l], sub, goal);
                 for (&a, &b) in p[l].iter().zip(&p32[l]) {
                     assert_eq!(i32::from(a) + CENTRE, b, "{bit_depth} bits, {mv:?}");
                 }
@@ -274,6 +550,18 @@ mod tests {
                     Prediction::weight(&mut found, used, weights, bit_depth);
                     Prediction::weight(&mut expected, used32, weights, bit_depth);
                     assert_eq!(found, expected, "{bit_depth} bits, {l0} {l1}");
+                    let l = usize::from(l1);
+                    let goal = Drawn {
+                        rows: &mut rows[..],
+                        first: (l0 && l1).then_some(&p[0][..]),
+                        weights: [weights[0], weights[l]],
+                        out: &mut found[..],
+                        stride: (w / sub.0) as usize,
+                        bit_depth,
+                    };
+                    let plane = &&planes[l][..];
+                    predict_from_plane(plane, SIZE, bit_depth, c, block, mv[l], sub, goal);
+                    assert_eq!(found, expected, "drawn, {bit_depth} bits, {l0} {l1}");
                 }
             }
         }
