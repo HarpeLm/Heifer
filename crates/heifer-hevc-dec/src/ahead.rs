@@ -10,7 +10,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::Error;
-use crate::inter::{ColMotion, Lines, MotionField};
+use crate::filters::EdgeMotion;
+use crate::inter::{Lines, MotionField};
 use crate::params::Sps;
 use crate::recon::{Frame, PlaneSample};
 
@@ -293,7 +294,7 @@ impl<'a> Publisher<'a> {
     }
 
     /// The motion of the first `end` lines of luma is known.
-    pub(crate) fn motion(&mut self, end: u32, blocks: &[ColMotion]) {
+    pub(crate) fn motion(&mut self, end: u32, blocks: &[EdgeMotion]) {
         self.motion = (self.picture.motion).add_lines(self.motion, end, blocks);
         self.picture.notify();
     }
