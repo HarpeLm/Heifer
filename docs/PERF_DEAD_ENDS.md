@@ -321,6 +321,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 |---|---|---|---|
 | Blocs sans filtre ni poids copiés directement depuis la référence | 1,00 sur 3 vidéos (0,99 à 1,006) | ils passaient déjà par deux boucles vectorisées très courtes | des vidéos presque immobiles |
 | Moyenne des prédictions par paquets de 8 (`as_chunks`) au lieu d'une boucle sur la ligne | 1,005, 1,03 et 1,018 sur 3 vidéos | non cherchée | |
+| Plusieurs images à la fois au lieu des groupes d'images, pour les petites vidéos (2026-12-31) | 480x270 : +10 à +20 % ; 176x144 : +45 à +98 % | les images d'un groupe s'attendent, et chacune est vite décodée ; 4 à 6 fois moins de mémoire en 480x270 | la mémoire compte plus que le temps |
 
 ## HEIC, encodeur
 
