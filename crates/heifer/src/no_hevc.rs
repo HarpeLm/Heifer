@@ -158,6 +158,12 @@ impl SequenceDecoder {
     pub fn decode(&mut self, _stream: &[u8]) -> Result<Frame, Error> {
         Err(Error)
     }
+    pub fn decode_ahead(&mut self, _stream: &[u8]) -> bool {
+        false
+    }
+    pub fn pictures_ahead(&self) -> usize {
+        0
+    }
 }
 
 pub fn layers_of(_track: &heifer_isobmff::track::Track) -> crate::sequence::Layers {
