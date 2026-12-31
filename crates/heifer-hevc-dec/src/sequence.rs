@@ -1445,10 +1445,13 @@ impl Slices<'_> {
                         .map(|r| {
                             // The deblocking filter tells reference pictures apart by POC, which
                             // all layers of an access unit share. Inter-layer ones are long-term,
-                            // whose POC is not used for anything else.
+                            // whose POC is not used for anything else: they get one that no other
+                            // reference has, even in the 30 bits that `EdgeMotion` keeps.
                             let picture = all_pics.get(r.slot).map(|p| p.0);
                             let id = match r.slot.checked_sub(dpb.len()) {
-                                Some(layer) if picture.is_some() => i32::MIN + layer as i32,
+                                Some(layer) if picture.is_some() => {
+                                    poc.wrapping_add((1 << 29) + layer as i32)
+                                }
                                 _ => r.poc,
                             };
                             let picture = picture.unwrap_or(Samples::Current);
