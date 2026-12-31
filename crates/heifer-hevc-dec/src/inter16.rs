@@ -159,6 +159,66 @@ impl<const TAPS: usize, S: PlaneSample> Filter<TAPS, S> for Narrow<TAPS> {
     }
 }
 
+/// Whether samples of 10 bits have filters of their own: ARM multiplies and adds 32 bits as well.
+const IN_16_BITS: bool = !cfg!(target_arch = "aarch64");
+
+/// A filter of 4 taps for samples of 10 bits. The taps are even: these are half of them, whose sums
+/// fit in 16 bits.
+#[derive(Clone, Copy)]
+struct Halves<const TAPS: usize>([i16; TAPS]);
+
+impl<const TAPS: usize, S: PlaneSample> Filter<TAPS, S> for Halves<TAPS> {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[S; W]; TAPS]) -> [i16; W] {
+        let mut sums = [-2 * CENTRE as i16; W];
+        for (tap, row) in self.0.iter().zip(taps) {
+            for (sum, v) in sums.iter_mut().zip(row) {
+                *sum += tap * v.to_i32() as i16;
+            }
+        }
+        for sum in &mut sums {
+            *sum >>= 1;
+        }
+        sums
+    }
+}
+
+/// The filter of 8 taps between two samples, for samples of 10 bits. The sums, shifted by 2, do not
+/// fit in 16 bits before that: multiples of 4 are left out of the shift, and the rest fits.
+#[derive(Clone, Copy)]
+struct Middle;
+
+impl<S: PlaneSample> Filter<8, S> for Middle {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[S; W]; 8]) -> [i16; W] {
+        let mut out = [0; W];
+        for x in 0..W {
+            // -1, 4, -11, 40, 40, -11, 4, -1
+            let at = |t: usize| (taps[t][x].to_i32() + taps[7 - t][x].to_i32()) as i16;
+            out[x] = at(1) + 10 * at(3) - CENTRE as i16 + ((-11 * at(2) - at(0)) >> 2);
+        }
+        out
+    }
+}
+
+/// Like [`Middle`], for a quarter of a sample, or for three when `TURNED`.
+#[derive(Clone, Copy)]
+struct Quarter<const TURNED: bool>;
+
+impl<const TURNED: bool, S: PlaneSample> Filter<8, S> for Quarter<TURNED> {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[S; W]; 8]) -> [i16; W] {
+        let mut out = [0; W];
+        for x in 0..W {
+            // -1, 4, -10, 58, 17, -5, 1, 0
+            let at = |t: usize| taps[if TURNED { 7 - t } else { t }][x].to_i32() as i16;
+            let rest = 2 * at(3) + 17 * at(4) - 10 * at(2) - 5 * at(5) + at(6) - at(0);
+            out[x] = at(1) + 14 * at(3) - CENTRE as i16 + (rest >> 2);
+        }
+        out
+    }
+}
+
 /// A filter of 16 bits, whose sums are shifted, and less than those of the spec by `centre`.
 #[derive(Clone, Copy)]
 struct Deep<const TAPS: usize, F> {
@@ -255,6 +315,80 @@ fn add_pairs(v: &[i16; 8], factors: &[i16; 8]) -> [i32; 4] {
     })
 }
 
+/// `v` times `by`, over 65536.
+#[inline(always)]
+fn high(v: i16, by: i16) -> i16 {
+    (i32::from(v) * i32::from(by) >> 16) as i16
+}
+
+/// The sum of a filter over 64, from its low 16 bits and what it is `near` to: only what is left
+/// between them has to fit in 16 bits.
+#[inline(always)]
+fn over_64(low: i16, near: i16) -> i16 {
+    near + (low.wrapping_sub(near << 6) >> 6)
+}
+
+/// The filter of 8 taps between two samples, for predictions, of at most 14 336 in absolute value.
+#[derive(Clone, Copy)]
+struct DownMiddle;
+
+impl Filter<8, i16> for DownMiddle {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[i16; W]; 8]) -> [i16; W] {
+        let mut out = [0; W];
+        for x in 0..W {
+            // -1, 4, -11, 40, 40, -11, 4, -1
+            let [a, b, c, d] = [0, 1, 2, 3].map(|t| taps[t][x].wrapping_add(taps[7 - t][x]));
+            let low = d.wrapping_mul(40).wrapping_sub(c.wrapping_mul(11));
+            let low = low.wrapping_add(b << 2).wrapping_sub(a);
+            let near = (d >> 1) + (d >> 3) + (b >> 4) - high(c, 11 << 10);
+            out[x] = over_64(low, near);
+        }
+        out
+    }
+}
+
+/// Like [`DownMiddle`], for a quarter of a sample, or for three when `TURNED`.
+#[derive(Clone, Copy)]
+struct DownQuarter<const TURNED: bool>;
+
+impl<const TURNED: bool> Filter<8, i16> for DownQuarter<TURNED> {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[i16; W]; 8]) -> [i16; W] {
+        let mut out = [0; W];
+        for x in 0..W {
+            // -1, 4, -10, 58, 17, -5, 1, 0
+            let at = |t: usize| taps[if TURNED { 7 - t } else { t }][x];
+            let part = |t: usize, tap: i16| at(t).wrapping_mul(tap);
+            let low = (at(1) << 2)
+                .wrapping_sub(part(2, 10))
+                .wrapping_add(part(3, 58))
+                .wrapping_add(part(4, 17))
+                .wrapping_sub(part(5, 5))
+                .wrapping_add(at(6).wrapping_sub(at(0)));
+            let near = at(3) - high(at(3), 6 << 10) + (at(1) >> 4) + high(at(4), 17 << 10)
+                - high(at(2), 10 << 10)
+                - high(at(5), 5 << 10);
+            out[x] = over_64(low, near);
+        }
+        out
+    }
+}
+
+/// Whether the only fast multiplication is `pmaddwd`.
+const IN_PAIRS: bool = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")));
+
+/// `filter` in the form of [`Pairs`].
+#[inline(always)]
+fn pairs<const TAPS: usize, F>(filter: Deep<TAPS, F>) -> Pairs<TAPS, F> {
+    let taps = |p: usize| std::array::from_fn(|i| filter.taps[(2 * p + i % 2) % TAPS]);
+    Pairs {
+        taps: std::array::from_fn(taps),
+        filter,
+        zero: [0; 4],
+    }
+}
+
 /// Filters a block with a [`Deep`] filter, in the form that suits the processor.
 #[inline(always)]
 fn deep<const TAPS: usize, S: Copy, O>(
@@ -264,16 +398,36 @@ fn deep<const TAPS: usize, S: Copy, O>(
     filter: Deep<TAPS, impl Fn(S) -> i16 + Copy>,
     finish: impl Finish<O>,
 ) {
-    if cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) {
-        let taps = |p: usize| std::array::from_fn(|i| filter.taps[(2 * p + i % 2) % TAPS]);
-        let filter = Pairs {
-            filter,
-            taps: std::array::from_fn(taps),
-            zero: [0; 4],
-        };
-        block(from, to, size, &filter, finish);
+    if IN_PAIRS {
+        block(from, to, size, &pairs(filter), finish);
     } else {
         block(from, to, size, filter, finish);
+    }
+}
+
+/// Filters rows of predictions down. Their taps have a sum of 64: [`CENTRE`] stays as it is.
+#[inline(always)]
+fn predictions<const TAPS: usize, O>(
+    from: Source<'_, i16>,
+    taps: [i16; TAPS],
+    to: Destination<'_, O>,
+    size: (usize, usize),
+    finish: impl Finish<O>,
+) {
+    if IN_PAIRS && TAPS == 8 {
+        match taps[3] {
+            58 => block::<8, _, _>(from, to, size, DownQuarter::<false>, finish),
+            40 => block::<8, _, _>(from, to, size, DownMiddle, finish),
+            _ => block::<8, _, _>(from, to, size, DownQuarter::<true>, finish),
+        }
+    } else {
+        let filter = Deep {
+            taps,
+            shift: 6,
+            centre: 0,
+            value: |v: i16| v,
+        };
+        deep(from, to, size, filter, finish);
     }
 }
 
@@ -287,9 +441,17 @@ fn samples<const TAPS: usize, T: PlaneSample, O>(
     size: (usize, usize),
     finish: impl Finish<O>,
 ) {
-    if bit_depth == 8 {
+    if size_of::<T>() == 1 || bit_depth == 8 {
         let filter = Narrow(taps.map(|tap| tap.unsigned_abs() as u8));
         block(from, to, size, filter, finish);
+    } else if IN_16_BITS && bit_depth == 10 && TAPS == 4 {
+        block(from, to, size, Halves(taps.map(|tap| tap / 2)), finish);
+    } else if IN_16_BITS && bit_depth == 10 {
+        match taps[3] {
+            58 => block::<8, _, _>(from, to, size, Quarter::<false>, finish),
+            40 => block::<8, _, _>(from, to, size, Middle, finish),
+            _ => block::<8, _, _>(from, to, size, Quarter::<true>, finish),
+        }
     } else {
         let filter = Deep {
             taps,
@@ -357,14 +519,7 @@ fn interpolate<const TAPS: usize, T: PlaneSample, O>(
                 stride: w,
                 down: true,
             };
-            // The taps have a sum of 64: `CENTRE` stays as it is.
-            let filter = Deep {
-                taps: cy,
-                shift: 6,
-                centre: 0,
-                value: |v: i16| v,
-            };
-            deep(from, to, (w, h), filter, finish);
+            predictions(from, cy, to, (w, h), finish);
         }
     }
 }
@@ -576,6 +731,61 @@ impl Prediction for i16 {
 mod tests {
     use super::*;
     use crate::inter::{Kept, ROWS, predict_from_plane};
+
+    /// The filters of 10 bits give the sums of the spec, on extreme samples.
+    #[test]
+    fn filters_of_10_bits_are_those_of_32_bits() {
+        fn check<const TAPS: usize>(taps: [i32; TAPS], filter: impl Filter<TAPS, u16>) {
+            let taps = taps.map(|tap| tap as i16);
+            let deep = Deep {
+                taps,
+                shift: 2,
+                centre: CENTRE,
+                value: |v: u16| v as i16,
+            };
+            for bits in 0..1usize << TAPS {
+                let ends: [_; TAPS] = std::array::from_fn(|t| (bits >> t & 1) as u16 * 1023);
+                let rows = ends.map(|end| std::array::from_fn(|x: usize| end ^ x as u16));
+                let rows: [&[u16; 8]; TAPS] = std::array::from_fn(|t| &rows[t]);
+                assert_eq!(filter.row(rows), deep.row(rows), "{taps:?} {bits:b}");
+            }
+        }
+        for taps in &crate::inter::CHROMA_FILTER[1..] {
+            check(*taps, Halves(taps.map(|tap| tap as i16 / 2)));
+        }
+        let [_, one, two, three] = crate::inter::LUMA_FILTER;
+        check(one, Quarter::<false>);
+        check(two, Middle);
+        check(three, Quarter::<true>);
+    }
+
+    /// The filters of predictions give the sums of the spec, on extreme predictions.
+    #[test]
+    fn filters_of_predictions_are_those_of_32_bits() {
+        fn check(taps: [i32; 8], filter: impl Filter<8, i16>) {
+            let deep = Deep {
+                taps: taps.map(|tap| tap as i16),
+                shift: 6,
+                centre: 0,
+                value: |v: i16| v,
+            };
+            for bits in 0..256usize {
+                for less in 0..8 {
+                    let ends: [i16; 8] = std::array::from_fn(|t| {
+                        let end = 14336 - less * (t as i16 * 5 % 7);
+                        if bits >> t & 1 == 0 { end } else { -end }
+                    });
+                    let rows = ends.map(|end| std::array::from_fn(|x: usize| end / (x as i16 + 1)));
+                    let rows: [&[i16; 8]; 8] = std::array::from_fn(|t| &rows[t]);
+                    assert_eq!(filter.row(rows), deep.row(rows), "{taps:?} {bits:b}");
+                }
+            }
+        }
+        let [_, one, two, three] = crate::inter::LUMA_FILTER;
+        check(one, DownQuarter::<false>);
+        check(two, DownMiddle);
+        check(three, DownQuarter::<true>);
+    }
 
     /// Predictions in 16 bits give the samples of those in 32 bits, on random and extreme planes.
     #[test]
