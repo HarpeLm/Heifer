@@ -337,13 +337,13 @@ fn decode_sequence_frame_impl(
     frames.last = sample;
     let total = sample - start + 1;
     for step in start..sample {
-        frames.decode_next(false)?;
+        frames.decode_next()?;
         if let Some(c) = &control {
             c.report(step - start + 1, total);
         }
     }
-    let img = frames.decode_next(true)?.into_iter().next();
-    let img = img.ok_or_else(skipped)?;
+    let pictures = frames.decode_next()?.ok_or_else(skipped)?;
+    let img = frame_image(&pictures, &frames.track, frames.threads)?;
     if let Some(c) = &control {
         c.report(total, total);
     }
@@ -642,8 +642,9 @@ struct TrackFrames<'a> {
     rank: Vec<usize>,
     /// Next frame to return, in display order.
     shown: usize,
-    /// Decoded frames waiting for their turn: sample index and image of each view.
-    pending: Vec<(usize, Vec<Image>)>,
+    /// Decoded frames waiting for their turn, `None` for one skipped: as decoded, they take a fifth of
+    /// the memory of images.
+    pending: Vec<(usize, Option<Pictures>)>,
     /// Pixels of the frames in `pending`.
     pending_pixels: u64,
     /// Groups of pictures decoded on other threads, when the sequence allows it.
@@ -697,6 +698,15 @@ pub(crate) struct Pictures {
 }
 
 impl Pictures {
+    /// Those of all views.
+    pub(crate) fn pixels(&self) -> u64 {
+        let pictures = std::iter::once(&self.main).chain(&self.views);
+        let views = pictures.map(NativeFrame::as_view);
+        views
+            .map(|v| u64::from(v.width()) * u64::from(v.height()))
+            .sum()
+    }
+
     // Only the video decoders make them.
     #[cfg_attr(not(any(feature = "heic", feature = "avif")), allow(dead_code))]
     pub(crate) fn new(main: NativeFrame) -> Self {
@@ -711,9 +721,6 @@ impl Pictures {
 
 /// A frame sent back by a group-of-pictures thread: its sample index and decoded pictures.
 type DecodedFrame = (usize, Result<Pictures, Error>);
-
-/// A frame in decoding order, with its sample index, converted to an image for each view.
-type Decoded = (usize, Result<Vec<Image>, Error>);
 
 /// Closed groups of pictures decoded on worker threads, each sending its frames back in
 /// decoding order. At most `running_max` groups are decoded at once, so that their frames,
@@ -1161,11 +1168,6 @@ fn first(mut images: Vec<Image>) -> Image {
     images.swap_remove(0)
 }
 
-fn pixels(images: &[Image]) -> u64 {
-    let pixels = |image: &Image| u64::from(image.width) * u64::from(image.height);
-    images.iter().map(pixels).sum()
-}
-
 /// The image of the first view of a decoded frame of `track`, with its alpha plane if any.
 pub(crate) fn frame_image(
     pictures: &Pictures,
@@ -1268,7 +1270,7 @@ impl<'a> TrackFrames<'a> {
     /// decodes up to it, so that `sample` is decoded next.
     fn rewind(&mut self, sample: usize) -> Result<(), Error> {
         for _ in self.restart(sample)?..sample {
-            self.decode_next(false)?;
+            self.decode_next()?;
         }
         Ok(())
     }
@@ -1299,9 +1301,9 @@ impl<'a> TrackFrames<'a> {
         Ok(start)
     }
 
-    /// Decodes the next sample; converts it to images when `convert`. There is none for a picture
-    /// to skip, whose references come before the start of decoding.
-    fn decode_next(&mut self, convert: bool) -> Result<Vec<Image>, Error> {
+    /// Decodes the next sample: `None` for a picture to skip, whose references come before the
+    /// start of decoding.
+    fn decode_next(&mut self) -> Result<Option<Pictures>, Error> {
         if let Some(c) = &self.control {
             c.check()?;
         }
@@ -1335,7 +1337,7 @@ impl<'a> TrackFrames<'a> {
                 let _ =
                     decode_sample_frame_or_skip(&alpha_cfg, alpha_dec, alpha_data, index, false)?;
             }
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if let Some((alpha_track, alpha_dec)) = &mut self.alpha {
             let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
@@ -1349,16 +1351,12 @@ impl<'a> TrackFrames<'a> {
             let alpha = decode_sample_frame(&alpha_cfg, alpha_dec, alpha_data, index, false)?;
             pictures.alpha = Some(alpha.main);
         }
-        if convert {
-            frame_images(&pictures, &self.track, self.threads)
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(Some(pictures))
     }
 
     /// The next frame in decoding order, with its sample index: from the worker threads, or
     /// decoded here.
-    fn next_decoded(&mut self) -> Option<Decoded> {
+    fn next_decoded(&mut self) -> Option<(usize, Result<Option<Pictures>, Error>)> {
         if let Some(c) = &self.control
             && let Err(e) = c.check()
         {
@@ -1373,16 +1371,13 @@ impl<'a> TrackFrames<'a> {
                 self.max_pixels,
                 self.control.as_ref(),
             )?;
-            return Some((
-                index,
-                result.and_then(|p| frame_images(&p, &self.track, self.threads)),
-            ));
+            return Some((index, result.map(Some)));
         }
         if self.next >= self.track.samples.len() {
             return None;
         }
         let index = self.next;
-        Some((index, self.decode_next(true)))
+        Some((index, self.decode_next()))
     }
 
     /// The next frame in display order, without images when it had to be skipped.
@@ -1406,22 +1401,28 @@ impl<'a> TrackFrames<'a> {
         // Decode in decoding order until the frame shown next is ready.
         loop {
             if let Some(k) = self.pending.iter().position(|(i, _)| *i == sample) {
-                let images = self.pending.swap_remove(k).1;
-                self.pending_pixels -= pixels(&images);
+                let pictures = self.pending.swap_remove(k).1;
+                self.pending_pixels -= pictures.as_ref().map_or(0, Pictures::pixels);
+                let images = pictures.map(|p| frame_images(&p, &self.track, self.threads));
+                let images = images.unwrap_or(Ok(Vec::new()));
+                if images.is_err() {
+                    self.shown = self.order.len();
+                    return Some(images);
+                }
                 if let Some(c) = &self.control {
                     c.report(self.shown, self.order.len());
                 }
-                return Some(Ok(images));
+                return Some(images);
             }
             match self.next_decoded() {
                 None => return Some(Err(Error::Invalid("frame missing from the decoding order"))),
                 // Keep it only if it is shown later in this pass: not a frame left out by the
                 // edit list or by `ctts`, nor one shown again later after a rewind.
-                Some((index, Ok(images))) => {
+                Some((index, Ok(pictures))) => {
                     let rank = self.rank[index];
                     if index == sample || (rank != usize::MAX && rank > self.rank[sample]) {
-                        self.pending_pixels += pixels(&images);
-                        self.pending.push((index, images));
+                        self.pending_pixels += pictures.as_ref().map_or(0, Pictures::pixels);
+                        self.pending.push((index, pictures));
                         // `ctts` can put the last frame first: every other one would be held,
                         // and each lookup in `pending` would scan them all.
                         if self.pending_pixels > self.max_pixels.saturating_mul(4)
@@ -1532,7 +1533,7 @@ mod tests {
             let t = main_track(&bytes).unwrap().unwrap();
             let mut frames = TrackFrames::new(&bytes[..], t, false, &options, None, false).unwrap();
             frames.last = last;
-            frames.decode_next(true).unwrap();
+            frames.decode_next().unwrap();
             match frames.decoder {
                 TrackDecoder::Hevc(decoder) => decoder.pictures_ahead(),
                 #[cfg(feature = "avif")]
@@ -1620,8 +1621,8 @@ mod tests {
         assert_eq!(images, all[all.len() - images.len()..]);
         let mut frames = TrackFrames::new(&bytes[..], cut, false, &options, None, true).unwrap();
         frames.restart(1).unwrap();
-        frames.decode_next(false).unwrap();
-        assert!(frames.decode_next(true).unwrap().is_empty());
+        frames.decode_next().unwrap();
+        assert!(frames.decode_next().unwrap().is_none());
     }
 
     #[test]
