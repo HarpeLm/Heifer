@@ -97,6 +97,13 @@ impl FilterInfo {
         MotionField::from_blocks(self.w4, motion, poc)
     }
 
+    /// The motion that the pictures that use this one as collocated picture read.
+    pub(crate) fn collocated(&self, poc: i32) -> MotionField {
+        let motion = MotionField::by_lines(self.w4 as u32 * 4, self.h4 as u32 * 4, poc);
+        motion.add_lines(0, u32::MAX, &self.motion);
+        motion
+    }
+
     /// Whether the deblocking filter keeps the samples of a unit.
     #[inline]
     fn is_kept(&self, unit: usize) -> bool {
@@ -138,17 +145,24 @@ impl FilterInfo {
 /// pictures they point to.
 pub use crate::inter::ColMotion as EdgeMotion;
 
-/// Boundary strength of the edge between units `p` and `iq` (§8.7.2.4); `transform_edge`
-/// tells whether the edge is a transform block edge.
+/// Boundary strength of the edge between units `p` and `iq` (§8.7.2.4); `transform_edge` and
+/// `prediction_edge` tell whether it is one of a transform block, and of a prediction block.
 #[inline]
-fn boundary_strength(info: &FilterInfo, ip: usize, iq: usize, transform_edge: bool) -> i32 {
+fn boundary_strength(
+    info: &FilterInfo,
+    ip: usize,
+    iq: usize,
+    transform_edge: bool,
+    prediction_edge: bool,
+) -> i32 {
     if info.intra[ip] || info.intra[iq] {
         return 2;
     }
     if transform_edge && (info.coded[ip] || info.coded[iq]) {
         return 1;
     }
-    if info.motion.is_empty() {
+    // A prediction block has the same motion everywhere.
+    if info.motion.is_empty() || !prediction_edge {
         return 0;
     }
     motion_strength(info.motion[ip], info.motion[iq])
@@ -670,7 +684,8 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
                     return [0; 2];
                 }
             }
-            bs = boundary_strength(info, ip, iq, edge & edge_bit != 0);
+            let [transform, prediction] = [edge_bit, edge_bit << 2].map(|bit| edge & bit != 0);
+            bs = boundary_strength(info, ip, iq, transform, prediction);
             if bs == 0 {
                 return [0; 2];
             }
@@ -1149,13 +1164,16 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
         let ip = iq - back;
         let mut slice = 0;
         if !still {
-            let at = |i: usize| ((i % w4) as u32 * 4, (i / w4) as u32 * 4);
-            let ((xq, yq), (xp, yp)) = (at(iq), at(ip));
             // Chroma is only filtered across edges of intra blocks (bS = 2).
-            if !(info.intra[ip] || info.intra[iq])
-                || !(all_edges_filtered || edge_filtered(info, sps, pps, layout, xq, yq, xp, yp))
-            {
+            if !(info.intra[ip] || info.intra[iq]) {
                 return 0;
+            }
+            if !all_edges_filtered {
+                let at = |i: usize| ((i % w4) as u32 * 4, (i / w4) as u32 * 4);
+                let ((xq, yq), (xp, yp)) = (at(iq), at(ip));
+                if !edge_filtered(info, sps, pps, layout, xq, yq, xp, yp) {
+                    return 0;
+                }
             }
             slice = usize::from(info.slice[iq]);
         }
@@ -1218,6 +1236,10 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
         } else {
             1
         };
+        let above = if VERTICAL { 0 } else { w4 };
+        if !still && !info.intra[row - above..row + here * w4].contains(&true) {
+            continue;
+        }
         marks.fill(0);
         for u in 0..here {
             for (mark, &edges) in marks.iter_mut().zip(&info.edges[row + u * w4..][..w4]) {
