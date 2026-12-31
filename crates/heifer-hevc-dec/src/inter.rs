@@ -8,6 +8,7 @@
 
 use std::sync::OnceLock;
 
+use crate::filters::EdgeMotion;
 use crate::recon::{Frame, PlaneSample};
 
 /// A motion vector, in quarter luma samples.
@@ -211,12 +212,12 @@ impl MotionField {
     /// Adds the lines of blocks of the first `end` lines of samples but for the first `known` of
     /// them, from the motion of every 4×4 block, empty for a picture without any. Returns how many
     /// are there.
-    pub(crate) fn add_lines(&self, known: usize, end: u32, blocks: &[ColMotion]) -> usize {
+    pub(crate) fn add_lines(&self, known: usize, end: u32, blocks: &[EdgeMotion]) -> usize {
         let last = (end.div_ceil(16) as usize).min(self.lines.len());
         for (at, line) in self.lines.iter().enumerate().take(last).skip(known) {
             let units = blocks.get(4 * at * self.w4..).unwrap_or_default();
             let units = units.iter().take(self.w4).step_by(4);
-            let _ = line.set(units.copied().collect());
+            let _ = line.set(units.map(|m| m.collocated(self.poc)).collect());
         }
         last.max(known)
     }
