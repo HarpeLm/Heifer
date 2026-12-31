@@ -49,7 +49,8 @@ pub struct FilterInfo {
     /// The unit belongs to a luma transform block with non-zero coefficients of an inter coding unit:
     /// the edges of the intra ones do not depend on it.
     pub coded: Vec<bool>,
-    /// Motion of the unit, for the boundary strength of inter blocks.
+    /// Motion of the unit, for the boundary strength of inter blocks: down to the last row of CTBs
+    /// that has some.
     pub motion: Vec<EdgeMotion>,
     /// `QpY` of the coding unit covering each unit.
     pub qp_y: Vec<i8>,
@@ -198,11 +199,11 @@ fn boundary_strength(
     if transform_edge && (info.coded[ip] || info.coded[iq]) {
         return 1;
     }
-    // A prediction block has the same motion everywhere.
-    if info.motion.is_empty() || !prediction_edge {
-        return 0;
+    // A prediction block has the same motion everywhere. That of a damaged picture may be missing.
+    match (info.motion.get(ip), info.motion.get(iq)) {
+        (Some(&p), Some(&q)) if prediction_edge => motion_strength(p, q),
+        _ => 0,
     }
-    motion_strength(info.motion[ip], info.motion[iq])
 }
 
 /// Boundary strength between two inter blocks from their motion (§8.7.2.4): 1 when they use
