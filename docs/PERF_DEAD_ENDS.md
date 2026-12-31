@@ -335,6 +335,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Une fonction par filtre de luminance, dont le compilateur connaît les coefficients (2026-12-31) | M5 +7 à +11 % ; x86-64 0 à -0,5 % | sur x86-64, 4 fois moins de multiplications et 20 % d'instructions en moins, qui ne coûtaient rien | |
 | 20 ou 30 images en vol au lieu de 15 pour 10 threads (2026-12-31) | 0, mémoire +20 et +60 % | les threads sont déjà occupés à 8 ou 9 sur 10 | |
 | Lignes finies publiées par 32 au lieu de 64 (2026-12-31) | +2 à +4 % à 10 threads | les filtres en finissent 64 à la fois ; plus de réveils | des CTB de 16 ou 32 |
+| x86-64 compilé pour AVX2 : transformées par le chemin d'ARM au lieu de `pairs` (2026-12-31) | 0 à +1 % | LLVM réunit deux groupes de 4 valeurs dans `add_products`, deux fois plus lent qu'en SSE2 (5 % du temps au lieu de 2,6), mais les produits de 32 bits de l'autre chemin coûtent autant ; ces binaires ne gagnent que 1 à 3 % sur ceux par défaut | une passe sur 8 colonnes, si des utilisateurs compilent pour AVX2 |
 
 ## HEIC, encodeur
 
