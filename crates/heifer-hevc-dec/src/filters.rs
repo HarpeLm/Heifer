@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use crate::Cancel;
-use crate::inter::MotionField;
+use crate::inter::{ColMotion, MotionField};
 use crate::params::{Pps, Sps};
 use crate::recon::{Lane, PlaneSample};
 use crate::scan::CtbLayout;
@@ -92,8 +92,8 @@ impl FilterInfo {
 
     /// The motion of every 4×4 luma block, for the pictures that use this one as collocated picture.
     pub(crate) fn into_motion(self, poc: i32) -> MotionField {
-        let mut motion = self.motion;
-        motion.resize(self.w4 * self.h4, EdgeMotion::default());
+        let mut motion: Vec<_> = self.motion.iter().map(|m| m.collocated(poc)).collect();
+        motion.resize(self.w4 * self.h4, ColMotion::INTRA);
         MotionField::from_blocks(self.w4, motion, poc)
     }
 
@@ -143,7 +143,44 @@ impl FilterInfo {
 
 /// Motion of a 4×4 unit as the deblocking filter compares it: the vectors and the POC of the
 /// pictures they point to.
-pub use crate::inter::ColMotion as EdgeMotion;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EdgeMotion {
+    pub mv: [[i16; 2]; 2],
+    refs: [Reference; 2],
+}
+
+/// The picture that a vector points to: its POC but for its two highest bits, whether it is a
+/// long-term reference, and whether there is a vector at all. 0 without one.
+type Reference = u32;
+const USED: Reference = 1;
+const LONG_TERM: Reference = 2;
+
+impl EdgeMotion {
+    /// `refs` are the POC of the pictures, and whether they are long-term references.
+    pub(crate) fn new(mv: [[i16; 2]; 2], refs: [Option<(i32, bool)>; 2]) -> Self {
+        let reference =
+            |(poc, long_term)| (poc as u32) << 2 | if long_term { LONG_TERM } else { 0 } | USED;
+        Self {
+            mv: [0, 1].map(|l| if refs[l].is_some() { mv[l] } else { [0; 2] }),
+            refs: refs.map(|r| r.map_or(0, reference)),
+        }
+    }
+
+    /// The same for the pictures after that one, whose POC is `poc`: it tells the bits left out, as
+    /// references are less than 2^15 pictures away.
+    pub(crate) fn collocated(self, poc: i32) -> ColMotion {
+        let known = |r: Reference| r & USED != 0;
+        let of = |r: Reference| {
+            let away = (r & !3).wrapping_sub((poc as u32) << 2) as i32 >> 2;
+            poc.wrapping_add(away)
+        };
+        ColMotion {
+            mv: self.mv,
+            ref_poc: self.refs.map(|r| known(r).then(|| of(r))),
+            ref_lt: self.refs.map(|r| r & LONG_TERM != 0),
+        }
+    }
+}
 
 /// Boundary strength of the edge between units `p` and `iq` (§8.7.2.4); `transform_edge` and
 /// `prediction_edge` tell whether it is one of a transform block, and of a prediction block.
@@ -173,20 +210,20 @@ fn boundary_strength(
 /// integer sample apart; 0 otherwise.
 #[inline]
 fn motion_strength(p: EdgeMotion, q: EdgeMotion) -> i32 {
-    if p == q && p.ref_poc != [None; 2] {
+    if p == q && p.refs != [0; 2] {
         return 0;
     }
     let far = |a: [i16; 2], b: [i16; 2]| {
         (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
             || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
     };
-    // The (POC, vector) pairs of the lists used, without allocating.
+    // The (picture, vector) pairs of the lists used, without allocating.
     let vectors = |m: &EdgeMotion| {
         let mut v = [(0, [0i16; 2]); 2];
         let mut n = 0;
         for l in 0..2 {
-            if let Some(poc) = m.ref_poc[l] {
-                v[n] = (poc, m.mv[l]);
+            if m.refs[l] != 0 {
+                v[n] = (m.refs[l] & !LONG_TERM, m.mv[l]);
                 n += 1;
             }
         }
@@ -1737,11 +1774,8 @@ mod tests {
     use super::*;
 
     fn m(l0: Option<(i32, [i16; 2])>, l1: Option<(i32, [i16; 2])>) -> EdgeMotion {
-        EdgeMotion {
-            mv: [l0.map_or([0; 2], |v| v.1), l1.map_or([0; 2], |v| v.1)],
-            ref_poc: [l0.map(|v| v.0), l1.map(|v| v.0)],
-            ref_lt: [false; 2],
-        }
+        let mv = [l0, l1].map(|v| v.map_or([0; 2], |v| v.1));
+        EdgeMotion::new(mv, [l0, l1].map(|v| v.map(|v| (v.0, false))))
     }
 
     #[test]
