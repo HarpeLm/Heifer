@@ -20,9 +20,9 @@ const BAND: u32 = 64;
 /// Lines that the first band lacks: once a row of CTBs is decoded, its last ones still wait for the
 /// filters.
 const LATE: u32 = 10;
-/// Lines of the band before that a band starts with: most blocks are then in a single one, with what
-/// the filters read around them.
-const MORE: u32 = 24;
+/// Lines of the band before that a band starts with, more than the filters read around a sample:
+/// each line of a block is then made from a single one.
+const MORE: u32 = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -261,9 +261,13 @@ impl<T> Bands<'_, T> {
 
 impl<T> Lines<T> for Bands<'_, T> {
     #[inline]
-    fn from(&self, y: usize, count: usize, stride: usize) -> Option<&[T]> {
-        let (band, first) = self.place(y + count - 1);
-        (y >= first).then(|| &band[(y - first) * stride..])
+    fn from(&self, y: usize, count: usize, stride: usize) -> (&[T], usize) {
+        // The last band that has line `y`, if the others do not all come before.
+        let last = (y + count - 1 + self.late) / self.lines;
+        let at = last.min((y + self.late + self.more) / self.lines);
+        let first = (at * self.lines).saturating_sub(self.late + self.more);
+        let lines = ((at + 1) * self.lines - self.late - y).min(count);
+        (&self.band(at)[(y - first) * stride..], lines)
     }
 
     #[inline]
