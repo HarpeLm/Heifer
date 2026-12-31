@@ -581,6 +581,14 @@ impl<'a> Picture<'a> {
     }
 }
 
+/// The units of a grid of `len` down to the end of the row of CTBs of line `y`: grids of motion are
+/// large, and clearing each row just before its blocks fill it keeps it in the cache.
+#[inline]
+pub(crate) fn units_down_to(y: u32, sps: &Sps, width: usize, len: usize) -> usize {
+    let lines = (y | (sps.ctb_size() - 1)) + 1;
+    ((lines >> 2) as usize * width).min(len)
+}
+
 /// `end`, or the rows of a grid of `len` units if it has fewer: divides only then.
 #[inline]
 pub(crate) fn rows_in(end: usize, width: usize, len: usize) -> usize {
@@ -680,8 +688,7 @@ pub fn decode_slice_segment(
     if !pic.is_set {
         pic.set_grids();
     }
-    if refs.is_some() && pic.motion.is_empty() {
-        pic.motion.resize(pic.qp_y.len(), Motion::NONE);
+    if refs.is_some() && pic.skip.is_empty() {
         pic.skip.resize(pic.qp_y.len(), false);
     }
     let mut p = Parser::new(pic, header, slice_qp_y, data, refs)?;
@@ -1404,6 +1411,10 @@ impl Parser<'_, '_> {
             y: g.y.wrapping_add_signed(self.y_offset),
             ..*g
         };
+        let units = units_down_to(g.y, self.sps, self.pic.w4, self.pic.qp_y.len());
+        if self.pic.motion.len() < units {
+            self.pic.motion.resize(units, Motion::NONE);
+        }
         let merge = skip || self.flag(ctx::MERGE_FLAG);
         let motion = if merge {
             let mut merge_idx = 0;
