@@ -130,7 +130,14 @@ fn alone_plane(frame: &Frame, id: usize) -> Frame {
 fn decode(data: &[u8], threads: usize) -> Result<Vec<Frame>, String> {
     let mut decoder = SequenceDecoder::new(DecodeOptions::new().with_max_threads(threads));
     let mut frames = Vec::new();
-    for unit in access_units(data) {
+    let units = access_units(data);
+    for (i, unit) in units.iter().enumerate() {
+        // Several pictures at once, when there are threads for them.
+        while let Some(next) = units.get(i + decoder.pictures_ahead()) {
+            if !decoder.decode_ahead(next) {
+                break;
+            }
+        }
         frames.extend(
             decoder
                 .decode_in_display_order(unit)
