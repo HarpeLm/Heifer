@@ -338,7 +338,8 @@ impl Filter<8, i16> for DownMiddle {
         let mut out = [0; W];
         for x in 0..W {
             // -1, 4, -11, 40, 40, -11, 4, -1
-            let [a, b, c, d] = [0, 1, 2, 3].map(|t| taps[t][x].wrapping_add(taps[7 - t][x]));
+            let both = |t: usize| taps[t][x].wrapping_add(taps[7 - t][x]);
+            let (a, b, c, d) = (both(0), both(1), both(2), both(3));
             let low = d.wrapping_mul(40).wrapping_sub(c.wrapping_mul(11));
             let low = low.wrapping_add(b << 2).wrapping_sub(a);
             let near = (d >> 1) + (d >> 3) + (b >> 4) - high(c, 11 << 10);
