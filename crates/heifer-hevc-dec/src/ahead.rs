@@ -224,7 +224,7 @@ impl RowsPicture {
     pub(crate) fn plane<'a, T>(&self, bands: &'a BandsOf<T>, c: usize) -> Bands<'a, T> {
         Bands {
             bands,
-            lines: self.band[c] as usize,
+            log2_lines: self.band[c].ilog2(),
             late: self.late[c] as usize,
             more: self.more[c] as usize,
             c,
@@ -236,7 +236,8 @@ impl RowsPicture {
 #[derive(Clone, Copy)]
 pub(crate) struct Bands<'a, T> {
     bands: &'a [OnceLock<[Vec<T>; 3]>],
-    lines: usize,
+    /// Its logarithm: each block would take many divisions.
+    log2_lines: u32,
     late: usize,
     more: usize,
     c: usize,
@@ -246,9 +247,9 @@ impl<T> Bands<'_, T> {
     /// The band of line `y`, and the first line there.
     #[inline]
     fn place(&self, y: usize) -> (&[T], usize) {
-        let at = (y + self.late) / self.lines;
+        let at = (y + self.late) >> self.log2_lines;
         // The first band starts with the picture.
-        let first = (at * self.lines).saturating_sub(self.late + self.more);
+        let first = (at << self.log2_lines).saturating_sub(self.late + self.more);
         (self.band(at), first)
     }
 
@@ -263,10 +264,10 @@ impl<T> Lines<T> for Bands<'_, T> {
     #[inline]
     fn from(&self, y: usize, count: usize, stride: usize) -> (&[T], usize) {
         // The last band that has line `y`, if the others do not all come before.
-        let last = (y + count - 1 + self.late) / self.lines;
-        let at = last.min((y + self.late + self.more) / self.lines);
-        let first = (at * self.lines).saturating_sub(self.late + self.more);
-        let lines = ((at + 1) * self.lines - self.late - y).min(count);
+        let last = (y + count - 1 + self.late) >> self.log2_lines;
+        let at = last.min((y + self.late + self.more) >> self.log2_lines);
+        let first = (at << self.log2_lines).saturating_sub(self.late + self.more);
+        let lines = (((at + 1) << self.log2_lines) - self.late - y).min(count);
         (&self.band(at)[(y - first) * stride..], lines)
     }
 
