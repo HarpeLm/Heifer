@@ -7,6 +7,15 @@ use crate::hevc::{CropWindow, DecodedFrameView, Frame, Frame8};
 
 use crate::image::{Image, Sample};
 
+/// `(a + b + 1) / 2`, rounded down, whose sum may not fit in 32 bits.
+#[inline(always)]
+fn middle(a: i32, b: i32) -> i32 {
+    (a | b) - ((a ^ b) >> 1)
+}
+
+/// Fractional bits of the conversion.
+const FRAC: u32 = 14;
+
 /// The R, G and B contributions of chroma along a row.
 #[derive(Debug, Default)]
 struct ChromaTerms {
@@ -33,7 +42,7 @@ impl ChromaTerms {
             let (pairs, rest) = out.split_at_mut(interpolated);
             for ((o, &a), &b) in pairs.chunks_exact_mut(2).zip(t).zip(&t[1..]) {
                 o[0] = a;
-                o[1] = (a + b + 1) >> 1;
+                o[1] = middle(a, b);
             }
             rest.fill(t[t.len() - 1]);
         }
@@ -47,9 +56,57 @@ impl ChromaTerms {
             (&mut self.b, &a.b, &b.b),
         ] {
             for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-                *o = (a + b + 1) >> 1;
+                *o = middle(a, b);
             }
         }
+    }
+}
+
+/// Pixels converted at once.
+const BLOCK: usize = 32;
+
+/// A block of pixels, from luma and the terms of chroma: each step is a loop apart, that the
+/// compiler makes vectors of.
+#[inline(never)]
+fn block<P: Copy + Into<i32>, S: Sample>(
+    luma: &[P; BLOCK],
+    terms: [&[i32; BLOCK]; 3],
+    [y_mul, y_bias]: [i32; 2],
+    last: i16,
+    alpha: S,
+    out: &mut [S; 4 * BLOCK],
+) {
+    let y_mul = y_mul as i16;
+    let mut y = [0i32; BLOCK];
+    for (y, &v) in y.iter_mut().zip(luma) {
+        *y = i32::from(y_mul) * i32::from(v.into() as i16) + y_bias;
+    }
+    let mut rgb = [[0u16; BLOCK]; 3];
+    channel(&y, terms[0], |y, t| y + t, last, &mut rgb[0]);
+    channel(&y, terms[1], |y, t| y - t, last, &mut rgb[1]);
+    channel(&y, terms[2], |y, t| y + t, last, &mut rgb[2]);
+    let [r, g, b] = &rgb;
+    for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *px = [
+            S::from_u16(r[i]),
+            S::from_u16(g[i]),
+            S::from_u16(b[i]),
+            alpha,
+        ];
+    }
+}
+
+#[inline(always)]
+fn channel(
+    y: &[i32; BLOCK],
+    terms: &[i32; BLOCK],
+    add: impl Fn(i32, i32) -> i32,
+    last: i16,
+    out: &mut [u16; BLOCK],
+) {
+    for i in 0..BLOCK {
+        let v = (add(y[i], terms[i]) >> FRAC).clamp(-32768, 32767) as i16;
+        out[i] = v.min(last) as u16 ^ (1 << 15);
     }
 }
 
@@ -654,25 +711,36 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     if params.matrix != 0 || (sx, sy) != (1, 1) {
         // Fixed point with FRAC fractional bits. Every step is a plain loop over a row, with the
         // chroma terms kept apart per channel: that is what the compiler vectorizes.
-        const FRAC: u32 = 14;
         const HALF: i32 = 1 << (FRAC - 1);
         let scale = max_out * f64::from(1u32 << FRAC);
         let fixed = |v: f64| (v * scale).round() as i32;
         let y_base = y_off as i32;
         let y_mul = fixed(1.0 / y_scale);
-        let y_bias = HALF - y_mul * y_base;
+        // 2^15 less than the pixel, which then saturates in `i16`: one instruction for both bounds.
+        let y_bias = HALF - y_mul * y_base - (1 << (FRAC + 15));
         // Full range at the output depth: luma is added as it is, in 16-bit lanes.
         let same_scale = y_base == 0 && y_mul == 1 << FRAC && out_depth <= 12;
         let c_base = c_mid as i32;
+        // The terms of 1-bit chroma, of uncompressed images, could go over 32 bits with a luma of 16.
+        // The pixels are the same past this, the smallest or the largest.
+        const LARGEST: i32 = 1_400_000_000;
+        let term = |v: f64| fixed(v).min(LARGEST / c_base);
         let (r_mul, b_mul, gr_mul, gb_mul) = (
-            fixed(2.0 * (1.0 - kr) / c_scale),
-            fixed(2.0 * (1.0 - kb) / c_scale),
-            fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale),
-            fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale),
+            term(2.0 * (1.0 - kr) / c_scale),
+            term(2.0 * (1.0 - kb) / c_scale),
+            term(kr * 2.0 * (1.0 - kr) / kg / c_scale),
+            term(kb * 2.0 * (1.0 - kb) / kg / c_scale),
         );
         let c_mul = fixed(1.0 / c_scale);
         let max = (1i32 << out_depth) - 1;
-        let to_out = |v: i32| S::from_u16((v >> FRAC).clamp(0, max) as u16);
+        let last = (max - (1 << 15)) as i16;
+        let to_out = |v: i32| {
+            let v = (v >> FRAC).clamp(-32768, 32767) as i16;
+            S::from_u16(v.min(last) as u16 ^ (1 << 15))
+        };
+        // Blocks take factors of luma of 16 bits. LLVM makes better vectors of the plain loop for ARM,
+        // and none for SSE2.
+        let blocks = cfg!(target_arch = "x86_64") && y_mul < 1 << 15 && bd_y < 16;
         let last_row = (height.saturating_sub(1) / sy as usize).min(chh as usize - 1);
         let last_column = (width.saturating_sub(1) / sx as usize).min(cwu - 1);
         let chroma_cols = last_column + 1;
@@ -690,7 +758,8 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 let terms = t.r.iter_mut().zip(&mut t.g).zip(&mut t.b);
                 for (((r, g), b), (&cg, &co)) in terms.zip(cb_row.iter().zip(cr_row)) {
                     let (cg, co) = (cg.into() - c_base, co.into() - c_base);
-                    (*r, *g, *b) = (c_mul * (co - cg), -c_mul * cg, -c_mul * (cg + co));
+                    let term = |v: i32| c_mul.saturating_mul(v).clamp(-LARGEST, LARGEST);
+                    (*r, *g, *b) = (term(co - cg), term(-cg), term(-cg - co));
                 }
                 return;
             }
@@ -756,12 +825,24 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 } else {
                     terms
                 };
-                let columns = out_row[..width * 4]
-                    .chunks_exact_mut(4)
-                    .zip(luma)
-                    .zip(&wide.r)
-                    .zip(&wide.g)
-                    .zip(&wide.b);
+                let row = &mut out_row[..width * 4];
+                let mut done = 0;
+                if blocks {
+                    let blocks = (row.as_chunks_mut().0.iter_mut())
+                        .zip(luma.as_chunks().0)
+                        .zip(wide.r.as_chunks().0)
+                        .zip(wide.g.as_chunks().0)
+                        .zip(wide.b.as_chunks().0);
+                    for ((((out, luma), r), g), b) in blocks {
+                        block(luma, [r, g, b], [y_mul, y_bias], last, alpha, out);
+                    }
+                    done = width / BLOCK * BLOCK;
+                }
+                let columns = (row[4 * done..].chunks_exact_mut(4))
+                    .zip(&luma[done..])
+                    .zip(&wide.r[done..])
+                    .zip(&wide.g[done..])
+                    .zip(&wide.b[done..]);
                 if same_scale {
                     for ((((px, &yv), &r), &g), &b) in columns {
                         // The luma term has no fractional bits: only the chroma ones are rounded.
@@ -896,6 +977,64 @@ mod tests {
                 let y = i32::from(luma(i)) << 14;
                 let rgb = terms.map(|t| ((y + (1 << 13) + t) >> 14).clamp(0, max) as u16);
                 assert_eq!(px, [rgb[0], rgb[1], rgb[2], max as u16], "{depth} {i}");
+            }
+        }
+    }
+
+    /// The farthest chroma from grey, whose terms are the largest sums.
+    #[test]
+    fn extreme_colours_fit_in_32_bits() {
+        for (depth, full_range, matrix) in [([16, 16], false, 9), ([16, 16], true, 9)]
+            .into_iter()
+            .chain([([16, 8], false, 9), ([16, 2], true, 9), ([16, 1], true, 9)])
+            .chain([([16, 16], false, 8), ([16, 1], true, 8), ([1, 16], true, 9)])
+        {
+            let [luma, chroma] = depth.map(|depth: u8| ((1u32 << depth) - 1) as u16);
+            for i in 0..8 {
+                let pick = |bit: i32, max| if i >> bit & 1 == 0 { 0 } else { max };
+                let (y, cb, cr) = (pick(0, luma), pick(1, chroma), pick(2, chroma));
+                let frame = Frame {
+                    widths: [4, 2, 2],
+                    heights: [4, 2, 2],
+                    planes: [vec![y; 16], vec![cb; 4], vec![cr; 4]],
+                    bit_depth: depth,
+                    chroma_format: 1,
+                    full_range,
+                    matrix_coeffs: matrix,
+                };
+                let params = ColorParams::from_frame(&frame);
+                let unit = |depth: u8| 2f64.powi(i32::from(depth) - 8);
+                let [ranges, mids] = [1.0, 0.5].map(|half| {
+                    depth
+                        .map(|depth| half * 2f64.powi(i32::from(depth)))
+                        .map(f64::floor)
+                });
+                let (y, c_scale) = if full_range {
+                    (f64::from(y) / (ranges[0] - 1.0), ranges[1] - 1.0)
+                } else {
+                    let black = 16.0 * unit(depth[0]);
+                    (
+                        (f64::from(y) - black) / (219.0 * unit(depth[0])),
+                        224.0 * unit(depth[1]),
+                    )
+                };
+                let [cb, cr] = [cb, cr].map(|c| (f64::from(c) - mids[1]) / c_scale);
+                let rgb = if matrix == 8 {
+                    [y - cb + cr, y + cb, y - cb - cr]
+                } else {
+                    let (kr, kb) = kr_kb(u16::from(matrix));
+                    let (r, b) = (y + 2.0 * (1.0 - kr) * cr, y + 2.0 * (1.0 - kb) * cb);
+                    [r, (y - kr * r - kb * b) / (1.0 - kr - kb), b]
+                };
+                let image: Image = frame_to_rgba(&frame, params);
+                let max = f64::from((1u32 << image.bit_depth) - 1);
+                for px in image.data.chunks_exact(4) {
+                    for (&found, v) in px.iter().zip(rgb) {
+                        let expected = (v * max).clamp(0.0, max);
+                        let apart = (f64::from(found) - expected).abs();
+                        assert!(apart <= 3.0, "{depth:?} {i}: {found}, not {expected}");
+                    }
+                }
             }
         }
     }
