@@ -3,6 +3,8 @@
 //! The predictions of the spec can go just above what 16 bits hold: they are kept less [`CENTRE`].
 //! The taps of a filter have a sum of 64, so that the second filter keeps this as it is.
 
+use std::hint::black_box;
+
 use crate::inter::{Fraction, Goal, Prediction, Weight};
 use crate::recon::PlaneSample;
 
@@ -182,41 +184,75 @@ impl<const TAPS: usize, S: Copy, F: Fn(S) -> i16 + Copy> Filter<TAPS, S> for Dee
     }
 }
 
-/// [`Deep`] for SSE2, whose only fast multiplication, `pmaddwd`, makes two products and their sum.
+/// A filter for SSE2, whose only fast multiplication, `pmaddwd`, makes two products and their sum.
 struct Pairs<const TAPS: usize, F> {
+    filter: Deep<TAPS, F>,
     /// Each two taps, four times.
     taps: [[i16; 8]; 4],
-    shift: u8,
-    centre: i32,
-    value: F,
+    /// What LLVM does not know to be 0: it would add the products one by one.
+    zero: [i32; 4],
 }
 
 impl<const TAPS: usize, S: Copy, F: Fn(S) -> i16 + Copy> Filter<TAPS, S> for &Pairs<TAPS, F> {
     #[inline(always)]
     fn row<const W: usize>(self, taps: [&[S; W]; TAPS]) -> [i16; W] {
+        let Deep {
+            shift,
+            centre,
+            value,
+            ..
+        } = self.filter;
+        // They all fit: with `clamp`, it is one instruction.
+        let narrow = |v: i32| ((v >> shift) - centre).clamp(-32768, 32767) as i16;
         let mut out = [0; W];
-        for (n, out) in out.chunks_mut(8).enumerate() {
-            let mut sums = [[0i32; 4]; 2];
-            for (pair, factors) in taps.as_chunks::<2>().0.iter().zip(&self.taps) {
-                for (half, sums) in sums.iter_mut().enumerate() {
-                    // Four values of the first tap and of the second, in turns.
-                    let v: [i16; 8] = std::array::from_fn(|i| {
-                        let v = pair[i % 2].get(8 * n + 4 * half + i / 2);
-                        v.map_or(0, |&v| (self.value)(v))
-                    });
-                    let product = |i: usize| i32::from(v[i]) * i32::from(factors[i]);
-                    for (i, sum) in sums.iter_mut().enumerate() {
-                        *sum += product(2 * i) + product(2 * i + 1);
-                    }
+        for n in 0..W.div_ceil(8) {
+            let mut sums = [self.zero; 2];
+            for (pair, factors) in taps.as_chunks().0.iter().zip(&self.taps) {
+                let [a, b] = pair.map(|tap| eight(tap, 8 * n, value));
+                for (sums, v) in sums.iter_mut().zip(in_turns(&a, &b)) {
+                    let products = add_pairs(&v, factors);
+                    *sums = std::array::from_fn(|i| sums[i] + products[i]);
                 }
             }
-            for (out, sum) in out.iter_mut().zip(sums.as_flattened()) {
-                // They all fit: with `clamp`, it is one instruction.
-                *out = ((sum >> self.shift) - self.centre).clamp(-32768, 32767) as i16;
+            if W < 8 {
+                sums[0] = black_box(sums[0]);
+            }
+            for i in 0..W.min(8) {
+                out[8 * n + i] = narrow(sums[i / 4][i % 4]);
             }
         }
         out
     }
+}
+
+/// The eight values from `at` on, 0 after the last.
+#[inline(always)]
+fn eight<S: Copy, const W: usize>(row: &[S; W], at: usize, value: impl Fn(S) -> i16) -> [i16; 8] {
+    std::array::from_fn(|i| row.get(at + i).map_or(0, |&v| value(v)))
+}
+
+/// The values of `a` and `b` in turns.
+#[inline(always)]
+fn in_turns(a: &[i16; 8], b: &[i16; 8]) -> [[i16; 8]; 2] {
+    let half = |h: usize| {
+        std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                a[h + i / 2]
+            } else {
+                b[h + i / 2]
+            }
+        })
+    };
+    [half(0), half(4)]
+}
+
+/// The products of `v` and `factors`, each two of them added.
+#[inline(always)]
+fn add_pairs(v: &[i16; 8], factors: &[i16; 8]) -> [i32; 4] {
+    std::array::from_fn(|i| {
+        i32::from(v[2 * i]) * i32::from(factors[2 * i])
+            + i32::from(v[2 * i + 1]) * i32::from(factors[2 * i + 1])
+    })
 }
 
 /// Filters a block with a [`Deep`] filter, in the form that suits the processor.
@@ -230,11 +266,10 @@ fn deep<const TAPS: usize, S: Copy, O>(
 ) {
     if cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) {
         let taps = |p: usize| std::array::from_fn(|i| filter.taps[(2 * p + i % 2) % TAPS]);
-        let filter = Pairs::<TAPS, _> {
+        let filter = Pairs {
+            filter,
             taps: std::array::from_fn(taps),
-            shift: filter.shift,
-            centre: filter.centre,
-            value: filter.value,
+            zero: [0; 4],
         };
         block(from, to, size, &filter, finish);
     } else {
