@@ -2279,7 +2279,7 @@ impl Samples<'_> {
 }
 
 /// A reference picture and its explicit weights.
-type UsedReference<'a> = (Samples<'a>, Option<crate::slice::PredWeight>);
+type UsedReference<'a> = (Samples<'a>, Option<&'a crate::slice::PredWeight>);
 
 /// The explicit weights of component `c`, unless they change nothing.
 fn explicit_weights(used: &[Option<UsedReference<'_>>; 2], c: usize) -> [Option<inter::Weight>; 2] {
@@ -4355,7 +4355,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
             let weight = match &self.weights[list] {
                 Some(w) => Some(
-                    *w.get(i)
+                    w.get(i)
                         .ok_or(Error::Invalid("reference index outside the weight table"))?,
                 ),
                 None => None,
