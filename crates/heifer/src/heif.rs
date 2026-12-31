@@ -1256,7 +1256,8 @@ pub(crate) fn item_has_alpha_inner(
     let own_cache = (depth == 0 && cache.is_none()).then(|| HevcConfigCache::new_meta_only(file));
     let cache = cache.or(own_cache.as_ref());
     if depth == 0 {
-        check_derived_graph(file, id, MAX_PIXELS, u64::MAX, control, cache)?;
+        // Nothing is decoded here: the limits on pixels are those of whoever decodes.
+        check_derived_graph(file, id, u64::MAX, u64::MAX, control, cache)?;
     }
     let item = file.item(id)?;
     if has_alpha_aux(file, id, cache)? {
@@ -1383,7 +1384,8 @@ fn item_core_info_inner(
         .then(|| HevcConfigCache::new_meta_only(file));
     let cache = cache.or(own_cache.as_ref()).expect("cache initialized");
     if depth == 0 {
-        check_derived_graph(file, id, MAX_PIXELS, u64::MAX, control, Some(cache))?;
+        // Nothing is decoded here: the limits on pixels are those of whoever decodes.
+        check_derived_graph(file, id, u64::MAX, u64::MAX, control, Some(cache))?;
     }
     let item = file.item(id)?;
     let (mut w, mut h, bit_depth, mut has_alpha) = match &item.item_type.0 {
@@ -4829,6 +4831,27 @@ mod tests {
             &cache,
         );
         assert!(matches!(result, Err(Error::Invalid(_))));
+    }
+
+    /// `Options::max_pixels` can allow more than the default limit, so the headers must be readable.
+    #[test]
+    fn info_of_images_beyond_the_default_limit() {
+        use heifer_isobmff::boxes::HevcConfig;
+        use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+        let mut writer = HeifWriter::new();
+        let tiles = [0; 3].map(|_| {
+            let config = HevcConfig::new(1, 90, 1, 8, Vec::new());
+            writer.add_image(&ImageSpec::new(16384, 16384, config, &[]))
+        });
+        let grid = writer.add_grid(1, 3, 3 * 16384, 16384, &tiles, None, None);
+        writer.set_primary(grid);
+        let data = writer.finish();
+        let info = read_info(&data).unwrap();
+        assert_eq!((info.width, info.height), (3 * 16384, 16384));
+        assert!(matches!(
+            decode_rgba8(&data, &Options::default()),
+            Err(Error::LimitExceeded(_))
+        ));
     }
 
     #[cfg(feature = "heic")]
