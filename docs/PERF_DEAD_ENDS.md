@@ -229,7 +229,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | `row_terms` en une passe (`color-02`) ; boucle 4:4:4 fusionnée (`color-03`) | -0,4 %, +2,2 % à 10 threads ; dans le bruit | | |
 | Produit de la luminance en 16 bits dans la boucle par ligne (2026-12-31) | M5 0 | | |
 | Lignes converties par blocs de 16 ou 32 pixels, sur M5 (2026-12-31) | +11 à +36 % | LLVM vectorise mieux la boucle entière pour ARM | gardé sur x86-64 sans AVX2 : -5 à -7 % sur la lecture entière |
-| Couleurs agrandies par groupes de 4, par blocs, ou en deux boucles (milieux, puis mélange) (2026-12-31) | M5 +3 à +9 %, +43 à +58 %, +2 à +4 % | sur x86-64, LLVM n'écrit plus de vecteurs dans les deux premiers cas, et des vecteurs de 2 valeurs dans la boucle actuelle | une forme que LLVM lit par 4 valeurs sur SSE2 : 6 % du temps y passe |
+| Couleurs agrandies par groupes de 4, par blocs, ou en deux boucles (milieux, puis mélange) (2026-12-31) | M5 +3 à +9 %, +43 à +58 %, +2 à +4 % | sur x86-64, LLVM n'écrit plus de vecteurs dans les deux premiers cas, et des vecteurs de 2 valeurs dans la boucle actuelle | fait le soir même : échantillons agrandis sur 16 bits avant les facteurs, 2 lignes au lieu de 3 |
+| Image convertie par 16 lignes dans un petit tampon, puis ajoutées, pour ne pas effacer la mémoire avant (2026-12-31) | 0 à +1,6 % sur les vidéos (M5, 1 thread) ; +20 % en 16 bits sur la conversion seule | la copie coûte autant que l'effacement | |
+| Pixels par blocs de 8, 16, 64 ou 128 au lieu de 32 (x86-64 sans AVX2) (2026-12-31) | 64 et 128 : +43 à +91 % sur la conversion ; 8 et 16 : moins de vecteurs, non chronométrés | à 64, LLVM garde des boucles, mais elles sont bien plus lentes | |
 | Image de sortie effacée par petits groupes de lignes, juste avant de les écrire, sur 1 thread (2026-12-31) | Linux -3 %, M5 0 à +1 % | macOS donne de la mémoire déjà effacée | 30 lignes de plus, non gardé |
 
 ## AV1, encodeur
