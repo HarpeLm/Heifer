@@ -10,10 +10,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::Error;
-use crate::filters::EdgeMotion;
+use crate::filters::FilterInfo;
 use crate::inter::{Lines, MotionField};
 use crate::params::Sps;
-use crate::recon::{Frame, PlaneSample};
+use crate::recon::{CropWindow, DecodedFrame, Frame, Frame8, PlaneSample};
 
 /// Lines of luma in a band: as many as the largest CTB, and as the filters do at once.
 const BAND: u32 = 64;
@@ -123,9 +123,8 @@ fn copy_bands<T>(
 /// A filtered picture at its coded size, that others may refer to before it is whole.
 #[derive(Debug)]
 pub(crate) struct RowsPicture {
-    pub(crate) widths: [u32; 3],
-    pub(crate) heights: [u32; 3],
-    pub(crate) bit_depth: [u8; 2],
+    /// Its size and its format, without any sample.
+    pub(crate) format: Frame,
     /// Lines of each component in a band, and those that the first one lacks.
     band: [u32; 3],
     late: [u32; 3],
@@ -144,24 +143,22 @@ impl RowsPicture {
             sps.pic_width_in_luma_samples,
             sps.pic_height_in_luma_samples,
         );
-        let mut size = Frame::default();
-        size.reset(sps, false);
+        let mut format = Frame::default();
+        format.reset(sps, false);
         let sh = sps.chroma_subsampling().1;
         Self {
-            widths: size.widths,
-            heights: size.heights,
-            bit_depth: size.bit_depth,
             band: [BAND, BAND / sh, BAND / sh],
             late: [LATE, LATE / sh, LATE / sh],
             more: [MORE, MORE / sh, MORE / sh],
             bands: {
                 let count = 0..(height + LATE).div_ceil(BAND);
-                if size.bit_depth == [8; 2] {
+                if format.bit_depth == [8; 2] {
                     AllBands::Narrow(count.map(|_| OnceLock::new()).collect())
                 } else {
                     AllBands::Wide(count.map(|_| OnceLock::new()).collect())
                 }
             },
+            format,
             motion: MotionField::by_lines(width, height, poc),
             closed: Mutex::new(false),
             changed: Condvar::new(),
@@ -218,6 +215,58 @@ impl RowsPicture {
 
     pub(crate) fn bands(&self) -> &AllBands {
         &self.bands
+    }
+
+    /// Whether all its lines are there.
+    pub(crate) fn is_whole(&self) -> bool {
+        match &self.bands {
+            AllBands::Narrow(bands) => bands.iter().all(|band| band.get().is_some()),
+            AllBands::Wide(bands) => bands.iter().all(|band| band.get().is_some()),
+        }
+    }
+
+    /// The picture at its coded size, once it [is whole](Self::is_whole).
+    pub(crate) fn to_decoded(&self) -> DecodedFrame {
+        match &self.bands {
+            AllBands::Narrow(bands) => DecodedFrame::U8(Frame8 {
+                widths: self.format.widths,
+                heights: self.format.heights,
+                planes: self.samples(bands, self.format.full_window()),
+                bit_depth: self.format.bit_depth,
+                chroma_format: self.format.chroma_format,
+                full_range: self.format.full_range,
+                matrix_coeffs: self.format.matrix_coeffs,
+            }),
+            AllBands::Wide(_) => DecodedFrame::U16(self.to_frame(self.format.full_window())),
+        }
+    }
+
+    /// The part `crop` in 16-bit samples, once the picture [is whole](Self::is_whole).
+    pub(crate) fn to_frame(&self, crop: CropWindow) -> Frame {
+        Frame {
+            widths: crop.widths,
+            heights: crop.heights,
+            planes: match &self.bands {
+                AllBands::Narrow(bands) => self.samples(bands, crop),
+                AllBands::Wide(bands) => self.samples(bands, crop),
+            },
+            ..self.format
+        }
+    }
+
+    /// The samples of its `bands` inside `crop`.
+    fn samples<T: Copy, U: From<T>>(&self, bands: &BandsOf<T>, crop: CropWindow) -> [Vec<U>; 3] {
+        [0, 1, 2].map(|c| {
+            let [x, y, width, height] =
+                [crop.x[c], crop.y[c], crop.widths[c], crop.heights[c]].map(|v| v as usize);
+            let (lines, stride) = (self.plane(bands, c), self.format.widths[c] as usize);
+            let mut plane = Vec::with_capacity(width * height);
+            for y in (y..y + height).filter(|_| width > 0) {
+                let line = &lines.line(y, stride)[x..x + width];
+                plane.extend(line.iter().map(|&v| U::from(v)));
+            }
+            plane
+        })
     }
 
     /// Component `c` of its `bands`.
@@ -299,21 +348,28 @@ impl<'a> Publisher<'a> {
     }
 
     /// The motion of the first `end` lines of luma is known.
-    pub(crate) fn motion(&mut self, end: u32, blocks: &[EdgeMotion]) {
-        self.motion = (self.picture.motion).add_lines(self.motion, end, blocks);
+    pub(crate) fn motion(&mut self, end: u32, info: &FilterInfo) {
+        self.motion = (self.picture.motion).add_lines(self.motion, end, info);
         self.picture.notify();
     }
 
-    /// The first `lines` of each plane are finished.
-    pub(crate) fn lines<T: PlaneSample>(&mut self, planes: &[Vec<T>; 3], lines: [u32; 3]) {
+    /// The first `lines` of each plane are finished. `planes` start with line `kept` of each.
+    pub(crate) fn lines<T: PlaneSample>(
+        &mut self,
+        planes: &[Vec<T>; 3],
+        kept: [usize; 3],
+        lines: [u32; 3],
+    ) {
         let (picture, first) = (self.picture, self.bands);
         // The samples of plane `c` in band `at`, if they are finished.
         let samples = |at: usize, c: usize| {
             let (at, lines_of, late) = (at as u32, picture.band[c], picture.late[c]);
-            let end = ((at + 1) * lines_of - late).min(picture.heights[c]);
+            let end = ((at + 1) * lines_of - late).min(picture.format.heights[c]);
             let start = (at * lines_of).saturating_sub(late + picture.more[c]);
-            let range = [start.min(end), end].map(|y| (y * picture.widths[c]) as usize);
-            (lines[c] >= end).then(|| &planes[c][range[0]..range[1]])
+            (lines[c] >= end).then(|| {
+                let line = |y: u32| (y as usize - kept[c]) * picture.format.widths[c] as usize;
+                &planes[c][line(start.min(end))..line(end)]
+            })
         };
         let all = |at: usize| Some([samples(at, 0)?, samples(at, 1)?, samples(at, 2)?]);
         self.bands = match &picture.bands {
@@ -327,6 +383,12 @@ impl<'a> Publisher<'a> {
         if self.bands > first {
             picture.notify();
         }
+    }
+
+    /// The first line of each plane that [`lines`](Self::lines) still needs.
+    pub(crate) fn first_lines(&self) -> [u32; 3] {
+        let (picture, at) = (self.picture, self.bands as u32);
+        [0, 1, 2].map(|c| (at * picture.band[c]).saturating_sub(picture.late[c] + picture.more[c]))
     }
 }
 
