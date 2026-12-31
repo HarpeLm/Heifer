@@ -17,7 +17,10 @@ use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
 use crate::params::{HrdParameters, ParameterSets, Sps, TimingInfo, VpsExtension};
-use crate::recon::{Frame, Reconstructor, ReconstructorBuffers, Samples};
+use crate::recon::{
+    DecodedFrame, DecodedFrameView, Frame, Frame8, Reconstructor, Samples, SequenceBuffers,
+    SequenceFrame,
+};
 use crate::refs::{PocState, RefPic, slice_lists};
 use crate::scan::tiles_fit;
 use crate::sei::{
@@ -25,7 +28,7 @@ use crate::sei::{
     parse_stereo_views,
 };
 use crate::slice::{LongTermRef, SliceHeader, SliceType};
-use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
+use crate::syntax::{Picture, PictureBuffers, Sink, decode_slice_segment};
 use crate::wavefront;
 use crate::{Cancel, Error};
 
@@ -57,7 +60,7 @@ struct DecodedPicture {
 #[derive(Debug)]
 enum Content {
     /// One picture, or three when the colour planes are coded apart.
-    Whole(Vec<(Frame, MotionField)>),
+    Whole(Vec<(DecodedFrame, MotionField)>),
     /// Decoded [ahead](SequenceDecoder::decode_ahead).
     Rows(RowsPicture),
 }
@@ -68,7 +71,7 @@ impl Content {
         match self {
             Self::Whole(planes) => {
                 let (frame, motion) = planes.get(usize::from(colour_plane_id))?;
-                Some((Samples::Whole(frame), motion))
+                Some((frame.samples(), motion))
             }
             Self::Rows(picture) if colour_plane_id == 0 => {
                 Some((Samples::Rows(picture), &picture.motion))
@@ -78,10 +81,15 @@ impl Content {
     }
 }
 
-/// The picture with all its colours, from those coded apart if there are several.
-fn whole(planes: &[(Frame, MotionField)]) -> Cow<'_, Frame> {
-    let [(luma, _), (cb, _), (cr, _)] = planes else {
-        return Cow::Borrowed(&planes[0].0);
+/// The picture with all its colours, if they are coded apart: its planes are then in 16 bits.
+fn joined(planes: &[(DecodedFrame, MotionField)]) -> Option<DecodedFrame> {
+    let [
+        (DecodedFrame::U16(luma), _),
+        (DecodedFrame::U16(cb), _),
+        (DecodedFrame::U16(cr), _),
+    ] = planes
+    else {
+        return None;
     };
     let mut whole = luma.clone();
     whole.chroma_format = 3;
@@ -90,7 +98,7 @@ fn whole(planes: &[(Frame, MotionField)]) -> Cow<'_, Frame> {
         whole.heights[c] = plane.heights[0];
         whole.planes[c].clone_from(&plane.planes[0]);
     }
-    Cow::Owned(whole)
+    Some(DecodedFrame::U16(whole))
 }
 
 /// Per-layer DPB and POC state for non-base layers (`nuh_layer_id > 0`).
@@ -121,6 +129,7 @@ pub struct SequenceDecoder {
     pending_layers: Vec<(i32, u32, Vec<LayerFrame>)>,
     pub(crate) cancel: Cancel,
     ahead: Ahead,
+    buffers: Buffers,
 }
 
 /// What decoding a picture of the base layer reads of those before it.
@@ -363,6 +372,7 @@ impl SequenceDecoder {
         let sets = ParameterSets::of_picture(base, leading, first, self.cancel.flag())?;
         self.state.sets = Arc::new(sets);
         self.decode_nals_or_skip(&units, &nals)?
+            .map(DecodedFrame::into_frame)
             .ok_or(Error::Unimplemented(
                 "RASL picture after a random access point (its references are missing)",
             ))
@@ -380,6 +390,7 @@ impl SequenceDecoder {
         self.extra_layers.clear();
         self.pending.clear();
         self.pending_layers.clear();
+        self.buffers = Buffers::default();
     }
 
     /// Result of the decoded picture hash check for the most recently decoded picture.
@@ -505,6 +516,13 @@ impl SequenceDecoder {
     /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
     /// unavailable.
     pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
+        let frame = self.decode_native_or_skip(stream)?;
+        Ok(frame.map(DecodedFrame::into_frame))
+    }
+
+    /// Like [`decode_or_skip`](Self::decode_or_skip), in the samples that the picture was decoded
+    /// in: those of most 8-bit pictures are in 8 bits.
+    pub fn decode_native_or_skip(&mut self, stream: &[u8]) -> Result<Option<DecodedFrame>, Error> {
         if let Some(decoded) = self.take_ahead(stream) {
             return Ok(decoded);
         }
@@ -601,7 +619,7 @@ impl SequenceDecoder {
     }
 
     /// The picture of `stream`, if it was decoded [ahead](Self::decode_ahead) without any error.
-    fn take_ahead(&mut self, stream: &[u8]) -> Option<Option<Frame>> {
+    fn take_ahead(&mut self, stream: &[u8]) -> Option<Option<DecodedFrame>> {
         let mut flight = self.ahead.flights.pop_front()?;
         let mut picture = None;
         if flight.stream != stream {
@@ -645,26 +663,20 @@ impl SequenceDecoder {
         &mut self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
-    ) -> Result<Option<Frame>, Error> {
+    ) -> Result<Option<DecodedFrame>, Error> {
         let Some(plan) = self.state.plan(&self.options, nals)? else {
             return Ok(None);
         };
         let (_, sps) = self.state.sets.get(plan.pps_id)?;
-        let planes = self.slices(0).decode(
-            units,
-            nals,
-            sps.separate_colour_plane_flag,
-            plan.poc,
-            &self.state.dpb,
-            &[],
-        )?;
-        let frame = whole(&planes);
-        let verified = verify_layer_hash(nals, 0, sps.chroma_format_idc, &frame, &self.options)?;
-        let cropped = if sps.conf_win_offsets == [0; 4] {
-            frame.into_owned()
-        } else {
-            frame.cropped(sps)
-        };
+        let mut buffers = std::mem::take(&mut self.buffers);
+        let (slices, dpb) = (self.slices(0), &self.state.dpb);
+        let planes = slices.decode(units, nals, sps, plan.poc, dpb, &[], &mut buffers)?;
+        let joined = joined(&planes);
+        let frame = joined.as_ref().unwrap_or(&planes[0].0);
+        let format = sps.chroma_format_idc;
+        let verified = verify_layer_hash(nals, 0, format, frame.view(), &self.options)?;
+        let cropped = frame.cropped(sps);
+        self.buffers = buffers;
         self.state.last_hash_check = verified;
         self.state
             .keep(&plan, nals, Arc::new(Content::Whole(planes)));
@@ -773,8 +785,7 @@ impl SequenceDecoder {
                 .as_ref()
                 .is_some_and(|v| v.frame_field_info_present_flag);
             let log2_max_poc_lsb = sps.log2_max_pic_order_cnt_lsb;
-            let conf_win = sps.conf_win_offsets;
-            let planes_apart = sps.separate_colour_plane_flag;
+            let pps_id = usize::from(header.slice_pic_parameter_set_id);
             let chroma_fmt = sps.chroma_format_idc;
             let bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
             let coded_size = (
@@ -830,11 +841,10 @@ impl SequenceDecoder {
                 let Content::Whole(planes) = &**ref_pic else {
                     unreachable!("a picture of the same access unit");
                 };
-                let frame = &planes[0].0;
-                if frame.widths[0] != coded_size.0
-                    || frame.heights[0] != coded_size.1
-                    || frame.bit_depth != bit_depth
-                    || frame.chroma_format != chroma_fmt
+                let frame = planes[0].0.view();
+                if (frame.width(), frame.height()) != coded_size
+                    || frame.bit_depth() != bit_depth
+                    || frame.chroma_format() != chroma_fmt
                 {
                     return Err(Error::Unimplemented(
                         "inter-layer spatial resampling (SHVC)",
@@ -850,6 +860,7 @@ impl SequenceDecoder {
                 .map(|(_, in_il0, pic)| (in_il0, pic))
                 .collect();
 
+            let mut buffers = Buffers::default();
             let stored = {
                 if layer_id == 0 {
                     update_dpb(
@@ -860,8 +871,9 @@ impl SequenceDecoder {
                         log2_max_poc_lsb,
                     )?;
                     let dpb = &self.state.dpb;
+                    let (_, sps) = self.state.sets.get(pps_id)?;
                     let slices = self.slices(0);
-                    slices.decode(&units, &nals, planes_apart, poc, dpb, &il_slice)?
+                    slices.decode(&units, &nals, sps, poc, dpb, &il_slice, &mut buffers)?
                 } else {
                     let pos = self.ensure_extra_layer(layer_id);
                     update_dpb(
@@ -872,25 +884,21 @@ impl SequenceDecoder {
                         log2_max_poc_lsb,
                     )?;
                     let dpb = &self.extra_layers[pos].1.dpb;
+                    let (_, sps) = self.state.sets.get(pps_id)?;
                     let slices = self.slices(layer_id);
-                    slices.decode(&units, &nals, planes_apart, poc, dpb, &il_slice)?
+                    slices.decode(&units, &nals, sps, poc, dpb, &il_slice, &mut buffers)?
                 }
             };
-            let frame = whole(&stored);
-            let verified = verify_layer_hash(&nals, layer_id, chroma_fmt, &frame, &self.options)?;
+            let joined = joined(&stored);
+            let frame = joined.as_ref().unwrap_or(&stored[0].0);
+            let options = &self.options;
+            let verified = verify_layer_hash(&nals, layer_id, chroma_fmt, frame.view(), options)?;
             if layer_id == 0 {
                 self.state.last_hash_check = verified;
             }
 
-            let (_, sps) = self
-                .state
-                .sets
-                .get(usize::from(header.slice_pic_parameter_set_id))?;
-            let cropped = if conf_win == [0; 4] {
-                frame.into_owned()
-            } else {
-                frame.cropped(sps)
-            };
+            let (_, sps) = self.state.sets.get(pps_id)?;
+            let cropped = frame.cropped(sps).into_frame();
             if layer_id == 0 || last_from.is_none() {
                 last_from = Some(LastPicture {
                     poc,
@@ -1168,7 +1176,7 @@ const AHEAD_PIXELS: u64 = 1 << 26;
 const SMALL: u64 = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 12 };
 
 /// The cropped picture, and the hash that it matches.
-type Decoded = Result<(Frame, Option<&'static str>), Error>;
+type Decoded = Result<(DecodedFrame, Option<&'static str>), Error>;
 
 /// The pictures that [`SequenceDecoder::decode_ahead`] took.
 #[derive(Default)]
@@ -1240,12 +1248,20 @@ impl Job {
             layer_id: 0,
         };
         let (nals, poc, dpb) = (&self.nals, self.plan.poc, &self.dpb);
-        slices.decode_plane(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
-        let frame = std::mem::take(&mut buffers.1.frame);
         let (_, sps) = self.sets.get(self.plan.pps_id)?;
         let format = sps.chroma_format_idc;
-        let verified = verify_layer_hash(&self.nals, 0, format, &frame, &self.options)?;
-        Ok((frame.into_cropped(sps), verified))
+        let verify = |view| verify_layer_hash(&self.nals, 0, format, view, &self.options);
+        if is_narrow(sps) {
+            slices.decode_plane::<Frame8>(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
+            let frame = &buffers.1.frame8;
+            let verified = verify(DecodedFrameView::U8(frame, frame.full_window()))?;
+            Ok((DecodedFrame::U8(frame.cropped(sps)), verified))
+        } else {
+            slices.decode_plane::<Frame>(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
+            let frame = std::mem::take(&mut buffers.1.recon.frame);
+            let verified = verify(DecodedFrameView::U16(&frame, frame.full_window()))?;
+            Ok((DecodedFrame::U16(frame.into_cropped(sps)), verified))
+        }
     }
 }
 
@@ -1258,29 +1274,40 @@ struct Slices<'a> {
 }
 
 /// Memory of a picture for the next one on the same thread.
-type Buffers = (PictureBuffers, ReconstructorBuffers);
+type Buffers = (PictureBuffers, SequenceBuffers);
+
+/// Whether 8 bits are enough for the samples.
+fn is_narrow(sps: &Sps) -> bool {
+    [sps.bit_depth_luma, sps.bit_depth_chroma] == [8; 2]
+}
 
 impl Slices<'_> {
-    /// Decodes the slices of the picture whose POC is `poc`.
+    /// Decodes the slices of the picture whose POC is `poc` and SPS `sps`.
+    #[allow(clippy::too_many_arguments)] // those of `decode_plane`
     fn decode(
         &self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
-        planes_apart: bool,
+        sps: &Sps,
         poc: i32,
         dpb: &[DecodedPicture],
         il_refs: &[(bool, &Content)],
-    ) -> Result<Vec<(Frame, MotionField)>, Error> {
+        buffers: &mut Buffers,
+    ) -> Result<Vec<(DecodedFrame, MotionField)>, Error> {
+        if is_narrow(sps) && !sps.separate_colour_plane_flag {
+            self.decode_plane::<Frame8>(units, nals, poc, 0, dpb, il_refs, None, buffers)?;
+            let frame = std::mem::take(&mut buffers.1.frame8);
+            let motion = buffers.1.recon.filter_info.collocated(poc);
+            return Ok(vec![(DecodedFrame::U8(frame), motion)]);
+        }
         // Each colour plane coded apart is a monochrome picture (§8.1.1).
-        let planes = 0..if planes_apart { 3 } else { 1 };
+        let planes = 0..if sps.separate_colour_plane_flag { 3 } else { 1 };
         planes
             .map(|id| {
-                let mut buffers = Buffers::default();
-                self.decode_plane(units, nals, poc, id, dpb, il_refs, None, &mut buffers)?;
-                let ReconstructorBuffers {
-                    frame, filter_info, ..
-                } = buffers.1;
-                Ok((frame, filter_info.into_motion(poc)))
+                self.decode_plane::<Frame>(units, nals, poc, id, dpb, il_refs, None, buffers)?;
+                let frame = std::mem::take(&mut buffers.1.recon.frame);
+                let motion = buffers.1.recon.filter_info.collocated(poc);
+                Ok((DecodedFrame::U16(frame), motion))
             })
             .collect()
     }
@@ -1289,7 +1316,7 @@ impl Slices<'_> {
     /// `buffers`. `units` are those of `nals` as sent, or none to decode them in order. The finished
     /// lines go to `rows`.
     #[allow(clippy::too_many_arguments)] // what tells a picture of a layer from the others
-    fn decode_plane(
+    fn decode_plane<F: SequenceFrame>(
         &self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
@@ -1299,7 +1326,10 @@ impl Slices<'_> {
         il_refs: &[(bool, &Content)],
         mut rows: Option<Publisher<'_>>,
         buffers: &mut Buffers,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        for<'r> Reconstructor<'r, F>: Sink,
+    {
         let layer_id = self.layer_id;
         let pictures: Vec<RefPic> = dpb
             .iter()
@@ -1334,7 +1364,7 @@ impl Slices<'_> {
             }
         }
 
-        let mut state: Option<(Picture<'_>, Reconstructor<'_>)> = None;
+        let mut state: Option<(Picture<'_>, Reconstructor<'_, F>)> = None;
         let mut previous: Option<SliceHeader> = None;
         for (at, nal) in nals.iter().enumerate() {
             if !nal.header.unit_type.is_slice() || nal.header.layer_id != layer_id {
@@ -1355,10 +1385,9 @@ impl Slices<'_> {
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let (pic, recon) = state.get_or_insert_with(|| {
-                let (picture, recon) = std::mem::take(buffers);
                 let mut state = (
-                    Picture::from_unset(sps, pps, picture),
-                    Reconstructor::from_unset(sps, pps, recon, None),
+                    Picture::from_unset(sps, pps, std::mem::take(&mut buffers.0)),
+                    F::begin(sps, pps, &mut buffers.1),
                 );
                 if let Some(rows) = rows.take() {
                     state.1.publish(rows);
@@ -1473,9 +1502,9 @@ impl Slices<'_> {
         if !pic.is_complete() {
             return Err(Error::Invalid("picture is incomplete"));
         }
-        let recon = recon.finish_into_buffers(self.options.skip_loop_filters);
+        F::end(recon, self.options.skip_loop_filters, &mut buffers.1);
         self.cancel.check()?;
-        *buffers = (pic.into_buffers(), recon);
+        buffers.0 = pic.into_buffers();
         Ok(())
     }
 }
@@ -1534,7 +1563,7 @@ fn verify_layer_hash(
     nals: &[NalUnit<'_>],
     layer_id: u8,
     chroma_format_idc: u8,
-    frame: &Frame,
+    frame: DecodedFrameView<'_>,
     options: &DecodeOptions,
 ) -> Result<Option<&'static str>, Error> {
     if !options.verify_hash || options.skip_loop_filters {
@@ -1547,7 +1576,11 @@ fn verify_layer_hash(
         .filter(|n| n.header.unit_type == NalUnitType::SuffixSei && n.header.layer_id == layer_id)
     {
         if let Some(expected) = parse_picture_hash(&nal.rbsp, components)? {
-            if expected.compute_like(frame) != expected {
+            let found = match frame {
+                DecodedFrameView::U8(frame, _) => expected.compute_like_8(frame),
+                DecodedFrameView::U16(frame, _) => expected.compute_like(frame),
+            };
+            if found != expected {
                 return Err(Error::HashMismatch(expected.kind()));
             }
             return Ok(Some(expected.kind()));
@@ -1635,11 +1668,14 @@ mod tests {
             let Content::Whole(planes) = content else {
                 unreachable!();
             };
-            planes[0].0.widths[0] += width;
-            planes[0].0.heights[0] += height;
+            let DecodedFrame::U8(frame) = &mut planes[0].0 else {
+                unreachable!();
+            };
+            frame.widths[0] += width;
+            frame.heights[0] += height;
             assert_eq!(
                 decoder.decode(units[1]),
-                Err(Error::Invalid("reference picture of another size"))
+                Err(Error::Invalid("reference picture of another format"))
             );
         }
     }
