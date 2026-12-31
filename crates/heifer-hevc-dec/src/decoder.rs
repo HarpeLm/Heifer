@@ -106,7 +106,7 @@ impl DecodeWorkspace {
     /// Decoding with this workspace fails with [`Error::Cancelled`] soon after `flag` becomes
     /// `true`: it is read at each row of coding tree blocks.
     pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
-        self.cancel = Cancel(Some(flag));
+        self.cancel = Cancel(Some(flag), None);
     }
 }
 
