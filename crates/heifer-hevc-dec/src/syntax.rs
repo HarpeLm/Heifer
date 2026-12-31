@@ -1458,6 +1458,9 @@ impl Parser<'_, '_> {
         };
         let units = units_down_to(g.y, self.sps, self.pic.w4, self.pic.qp_y.len());
         if self.pic.motion.len() < units {
+            // Row after row, the memory would double each time.
+            let left = self.pic.qp_y.len() - self.pic.motion.len();
+            self.pic.motion.reserve_exact(left);
             self.pic.motion.resize(units, Motion::NONE);
         }
         let merge = skip || self.flag(ctx::MERGE_FLAG);
