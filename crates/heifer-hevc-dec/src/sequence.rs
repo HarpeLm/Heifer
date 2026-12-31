@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::ahead::{Outcome, Place, Places, Publisher, RowsPicture, Workers};
+use crate::ahead::{Outcome, Place, Places, Publisher, RowsPicture, Spare, Workers};
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
@@ -112,8 +112,23 @@ pub struct SequencePicture {
 #[derive(Debug, Clone)]
 enum Shown {
     Whole(Arc<DecodedFrame>),
-    /// Decoded [ahead](SequenceDecoder::decode_ahead): its planes, only if they are asked for.
-    Rows(Arc<RowsPicture>, OnceLock<DecodedFrame>),
+    /// Decoded [ahead](SequenceDecoder::decode_ahead).
+    Rows(Joined),
+}
+
+/// A picture in bands, and its planes if they were asked for.
+#[derive(Debug, Clone)]
+struct Joined {
+    rows: Arc<RowsPicture>,
+    whole: OnceLock<DecodedFrame>,
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        if let Some(whole) = self.whole.take() {
+            self.rows.spare.take_back(whole);
+        }
+    }
 }
 
 impl SequencePicture {
@@ -135,11 +150,33 @@ impl SequencePicture {
     pub fn view(&self) -> DecodedFrameView<'_> {
         let picture = match &self.picture {
             Shown::Whole(picture) => picture,
-            Shown::Rows(picture, whole) => whole.get_or_init(|| picture.to_decoded()),
+            Shown::Rows(picture) => picture.whole.get_or_init(|| picture.rows.to_decoded()),
         };
         match picture {
             DecodedFrame::U8(frame) => DecodedFrameView::U8(frame, self.crop),
             DecodedFrame::U16(frame) => DecodedFrameView::U16(frame, self.crop),
+        }
+    }
+
+    /// Like [`view`](Self::view), but only of some lines around the row `row` of the conformance window,
+    /// which are where they were decoded: nothing is copied. Returns the row that the view starts with,
+    /// `row` or one before, and the one after the last whose samples are there, with the line of chroma
+    /// below. The height of the view goes down to the end of the picture.
+    ///
+    /// ```no_run
+    /// # fn show(_: &heifer_hevc_dec::decoder::DecodedFrameView, _: std::ops::Range<u32>) {}
+    /// # let picture: heifer_hevc_dec::SequencePicture = todo!();
+    /// let mut row = 0;
+    /// while row < picture.crop().heights[0] {
+    ///     let (view, first, end) = picture.view_at(row);
+    ///     show(&view, row - first..end - first);
+    ///     row = end;
+    /// }
+    /// ```
+    pub fn view_at(&self, row: u32) -> (DecodedFrameView<'_>, u32, u32) {
+        match &self.picture {
+            Shown::Whole(_) => (self.view(), 0, self.crop.heights[0]),
+            Shown::Rows(picture) => picture.rows.view_at(row, self.crop),
         }
     }
 
@@ -150,7 +187,7 @@ impl SequencePicture {
                 Ok(picture) => picture.into_frame(self.crop),
                 Err(picture) => picture.to_frame(self.crop),
             },
-            Shown::Rows(picture, _) => picture.to_frame(self.crop),
+            Shown::Rows(picture) => picture.rows.to_frame(self.crop),
         }
     }
 }
@@ -646,7 +683,12 @@ impl SequenceDecoder {
             {
                 return None;
             }
-            let picture = Arc::new(RowsPicture::new(sps, plan.poc));
+            let spare = Spare::new(sps);
+            if spare.format() != self.ahead.spare.format() {
+                self.ahead.spare = Arc::new(spare);
+            }
+            let spare = Arc::clone(&self.ahead.spare);
+            let picture = Arc::new(RowsPicture::new(sps, plan.poc, spare));
             let dpb = state.dpb.clone();
             let content = Content::Rows(Arc::clone(&picture));
             state.keep(&plan, &nals, Arc::new(content));
@@ -1259,6 +1301,8 @@ struct Ahead {
     places: Arc<Places>,
     /// The number of the next picture.
     number: u64,
+    /// The memory of those that are gone.
+    spare: Arc<Spare>,
     /// Stops the work on them.
     stop: Arc<AtomicBool>,
     /// Whether no other is taken before the next random access point.
@@ -1328,8 +1372,11 @@ impl Job {
             return Err(Error::Cancelled);
         }
         let frame = SequencePicture {
-            crop: self.picture.format.crop_window(sps),
-            picture: Shown::Rows(self.picture, OnceLock::new()),
+            crop: self.picture.spare.format().crop_window(sps),
+            picture: Shown::Rows(Joined {
+                rows: self.picture,
+                whole: OnceLock::new(),
+            }),
         };
         let mut verified = None;
         if self.options.verify_hash {
