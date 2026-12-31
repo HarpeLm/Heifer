@@ -1778,6 +1778,20 @@ mod tests {
         EdgeMotion::new(mv, [l0, l1].map(|v| v.map(|v| (v.0, false))))
     }
 
+    /// Those of `Slices::decode_plane`: a picture, and those of two other layers.
+    #[test]
+    fn pictures_of_other_layers_are_others() {
+        for poc in [0, 1, -1, i32::MAX] {
+            let layer = |n: i32| m(Some((poc.wrapping_add((1 << 29) + n), [0; 2])), None);
+            let pictures = [m(Some((poc, [0; 2])), None), layer(0), layer(1)];
+            for (i, &p) in pictures.iter().enumerate() {
+                for (j, &q) in pictures.iter().enumerate() {
+                    assert_eq!(motion_strength(p, q), i32::from(i != j));
+                }
+            }
+        }
+    }
+
     #[test]
     fn bi_predicted_edges() {
         let bi = m(Some((0, [0, 0])), Some((8, [16, 0])));
