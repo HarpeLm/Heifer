@@ -6,7 +6,9 @@ use std::panic::AssertUnwindSafe;
 
 use crate::ahead::{AllBands, Publisher, RowsPicture};
 use crate::decoder::picture_threads;
-use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
+use crate::filters::{
+    self, CODED, EdgeMotion, Edges, FilterContext, FilterInfo, INTER, SliceFilterParams,
+};
 use crate::inter;
 use crate::inter16;
 use crate::pairs::{self, Residual};
@@ -14,7 +16,7 @@ use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::{CtbLayout, is_before};
 use crate::syntax::{
     CodingUnit, PaletteSamples, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock,
-    fill_units, next_mark, reset_grid, rows_in, units_down_to,
+    each_unit, fill_units, next_mark, reset_grid, rows_in, units_down_to,
 };
 use crate::{Cancel, Error};
 
@@ -2315,9 +2317,7 @@ pub struct ReconstructorBuffers {
 /// The deblocking filter's state of an area, saved by [`Reconstructor::save_filter_state`].
 #[derive(Debug, Clone, Default)]
 pub struct FilterState {
-    edges: Vec<u8>,
-    intra: Vec<bool>,
-    coded: Vec<bool>,
+    marks: Vec<u8>,
     motion: Vec<EdgeMotion>,
     qp_y: Vec<i8>,
     no_filter: Vec<bool>,
@@ -2940,7 +2940,7 @@ impl<'a, F> Reconstructor<'a, F> {
         let info = &self.filter_info;
         let (x0, x1) = (x as usize >> 2, ((x + w) as usize).div_ceil(4).min(info.w4));
         for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(info.h4) {
-            out.extend_from_slice(&info.edges[yy * info.w4 + x0..yy * info.w4 + x1]);
+            out.extend_from_slice(&info.marks[yy * info.w4 + x0..yy * info.w4 + x1]);
         }
     }
 
@@ -2950,8 +2950,10 @@ impl<'a, F> Reconstructor<'a, F> {
         let (x0, x1) = (x as usize >> 2, ((x + w) as usize).div_ceil(4).min(info.w4));
         let mut k = 0;
         for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(info.h4) {
-            let row = &mut info.edges[yy * info.w4 + x0..yy * info.w4 + x1];
-            row.copy_from_slice(&saved[k..k + row.len()]);
+            let row = &mut info.marks[yy * info.w4 + x0..yy * info.w4 + x1];
+            for (marks, saved) in row.iter_mut().zip(&saved[k..]) {
+                *marks = *marks & (INTER | CODED) | saved & !(INTER | CODED);
+            }
             k += row.len();
         }
     }
@@ -2966,9 +2968,7 @@ impl<'a, F> Reconstructor<'a, F> {
         for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(info.h4) {
             let r = yy * info.w4 + x0..yy * info.w4 + x1;
             let len = r.len();
-            state.edges.extend_from_slice(&info.edges[r.clone()]);
-            state.intra.extend_from_slice(&info.intra[r.clone()]);
-            state.coded.extend_from_slice(&info.coded[r.clone()]);
+            state.marks.extend_from_slice(&info.marks[r.clone()]);
             state.qp_y.extend_from_slice(&info.qp_y[r.clone()]);
             state
                 .no_filter
@@ -2994,9 +2994,7 @@ impl<'a, F> Reconstructor<'a, F> {
         for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(info.h4) {
             let r = yy * info.w4 + x0..yy * info.w4 + x1;
             let n = r.len();
-            info.edges[r.clone()].copy_from_slice(&state.edges[k..k + n]);
-            info.intra[r.clone()].copy_from_slice(&state.intra[k..k + n]);
-            info.coded[r.clone()].copy_from_slice(&state.coded[k..k + n]);
+            info.marks[r.clone()].copy_from_slice(&state.marks[k..k + n]);
             info.motion[r].copy_from_slice(&state.motion[k..k + n]);
             k += n;
         }
@@ -3024,10 +3022,10 @@ impl<'a, F> Reconstructor<'a, F> {
         let info = &mut self.filter_info;
         let (x4, y4) = (x as usize >> 2, y as usize >> 2);
         for yy in y4..((y + h) as usize).div_ceil(4).min(info.h4) {
-            info.edges[yy * info.w4 + x4] |= 1;
+            info.marks[yy * info.w4 + x4] |= 1;
         }
         for xx in x4..((x + w) as usize).div_ceil(4).min(info.w4) {
-            info.edges[y4 * info.w4 + xx] |= 2;
+            info.marks[y4 * info.w4 + xx] |= 2;
         }
     }
 
@@ -3897,7 +3895,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
             let info = &mut self.filter_info;
             let at = (y >> 2) * info.w4 + (x >> 2);
-            info.edges[at] |= 3;
+            info.marks[at] |= 3;
         }
         true
     }
@@ -4082,7 +4080,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let x4 = tb.x as usize >> 2;
             let x4_end = (tb.x as usize + n).div_ceil(4).min(info.w4);
             let rows = tb.y as usize >> 2..(tb.y as usize + n).div_ceil(4).min(info.h4);
-            fill_units(&mut info.coded, info.w4, x4..x4_end, rows, true);
+            each_unit(&mut info.marks, info.w4, x4..x4_end, rows, |marks| {
+                *marks |= CODED
+            });
         }
     }
 
@@ -4397,12 +4397,21 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (x4, y4) = (pu.x as usize >> 2, pu.y as usize >> 2);
         let motion = EdgeMotion::new(m.mv, pictures);
         let end = ((pu.x + pu.w) as usize).div_ceil(4).min(info.w4);
-        for yy in y4..((pu.y + pu.h) as usize).div_ceil(4).min(info.h4) {
-            info.edges[yy * info.w4 + x4] |= 4;
-            info.motion[yy * info.w4 + x4..yy * info.w4 + end].fill(motion);
+        let y4_end = ((pu.y + pu.h) as usize).div_ceil(4).min(info.h4);
+        for yy in y4..y4_end {
+            let row = yy * info.w4;
+            info.marks[row + x4] |= 4;
+            // The filter only reads the units at the edges, and the next pictures one in four.
+            let row = &mut info.motion[row + x4..row + end];
+            if yy % 4 == 0 || yy == y4 || yy == y4_end - 1 {
+                row.fill(motion);
+            } else {
+                row[0] = motion;
+                row[row.len() - 1] = motion;
+            }
         }
         for xx in x4..end {
-            info.edges[y4 * info.w4 + xx] |= 8;
+            info.marks[y4 * info.w4 + xx] |= 8;
         }
         Ok(())
     }
@@ -4492,7 +4501,13 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (w4, columns, rows) = (info.w4, x4..x4_end, cu.y as usize >> 2..y4_end);
         fill_units(&mut info.qp_y, w4, columns.clone(), rows.clone(), qp);
         if !intra {
-            fill_units(&mut info.intra, w4, columns.clone(), rows.clone(), false);
+            each_unit(
+                &mut info.marks,
+                w4,
+                columns.clone(),
+                rows.clone(),
+                |marks| *marks |= INTER,
+            );
         }
         if no_filter {
             fill_units(&mut info.no_filter, w4, columns.clone(), rows.clone(), true);
