@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use crate::Error;
 use crate::inter::{ColMotion, Lines, MotionField};
 use crate::params::Sps;
-use crate::recon::Frame;
+use crate::recon::{Frame, PlaneSample};
 
 /// Lines of luma in a band: as many as the largest CTB, and as the filters do at once.
 const BAND: u32 = 64;
@@ -299,7 +299,7 @@ impl<'a> Publisher<'a> {
     }
 
     /// The first `lines` of each plane are finished.
-    pub(crate) fn lines(&mut self, planes: &[Vec<u16>; 3], lines: [u32; 3]) {
+    pub(crate) fn lines<T: PlaneSample>(&mut self, planes: &[Vec<T>; 3], lines: [u32; 3]) {
         let (picture, first) = (self.picture, self.bands);
         // The samples of plane `c` in band `at`, if they are finished.
         let samples = |at: usize, c: usize| {
@@ -312,11 +312,11 @@ impl<'a> Publisher<'a> {
         let all = |at: usize| Some([samples(at, 0)?, samples(at, 1)?, samples(at, 2)?]);
         self.bands = match &picture.bands {
             AllBands::Narrow(bands) => copy_bands(bands, first, |at| {
-                Some(all(at)?.map(|plane| plane.iter().map(|&v| v as u8).collect()))
+                Some(all(at)?.map(|plane| plane.iter().map(|&v| v.to_i32() as u8).collect()))
             }),
-            AllBands::Wide(bands) => {
-                copy_bands(bands, first, |at| Some(all(at)?.map(<[u16]>::to_vec)))
-            }
+            AllBands::Wide(bands) => copy_bands(bands, first, |at| {
+                Some(all(at)?.map(|plane| plane.iter().map(|&v| v.to_i32() as u16).collect()))
+            }),
         };
         if self.bands > first {
             picture.notify();
