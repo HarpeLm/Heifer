@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::decoder::DecodedFrame;
 use crate::nal::access_units;
 use crate::{DecodeOptions, Error, Frame, SequenceDecoder};
 
@@ -173,4 +174,19 @@ fn pictures_ahead_are_cancelled() {
         .find_map(|unit| decoder.decode(unit).err());
     assert!(ended.is_none_or(|error| error == Error::Cancelled));
     assert_eq!(decoder.decode(units[0]), Err(Error::Cancelled));
+}
+
+#[test]
+fn pictures_of_8_bits_come_in_8_bits() {
+    let units = access_units(include_bytes!("../tests/data/bframes.hevc"));
+    for threads in [1, 4] {
+        let options = HASHED.with_max_threads(threads);
+        let (mut native, mut wide) = (SequenceDecoder::new(options), SequenceDecoder::new(options));
+        for unit in &units {
+            native.decode_ahead(unit);
+            let frame = native.decode_native_or_skip(unit).unwrap().unwrap();
+            assert!(matches!(&frame, DecodedFrame::U8(frame) if frame.bit_depth == [8; 2]));
+            assert_eq!(frame.into_frame(), wide.decode(unit).unwrap());
+        }
+    }
 }
