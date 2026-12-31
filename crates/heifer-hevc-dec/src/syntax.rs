@@ -350,6 +350,8 @@ pub struct Picture<'a> {
     skip: Vec<bool>,
     /// Motion of each 4×4 block ([`Motion::NONE`] for intra blocks).
     pub motion: Vec<Motion>,
+    /// Blocks before those of `motion`, that are not needed any more.
+    first_moved: usize,
     wpp_saved: Option<PackedContexts>,
     ds_saved: Option<PackedContexts>,
     /// The palette predictors that go with `wpp_saved` and `ds_saved`.
@@ -434,6 +436,7 @@ impl<'a> Picture<'a> {
             qp_y: buf.qp_y,
             skip: buf.skip,
             motion: buf.motion,
+            first_moved: 0,
             wpp_saved: None,
             ds_saved: None,
             palettes_saved: Default::default(),
@@ -456,7 +459,17 @@ impl<'a> Picture<'a> {
         reset_grid(&mut self.qp_y, n);
         self.skip.clear();
         self.motion.clear();
+        self.first_moved = 0;
         self.is_set = true;
+    }
+
+    /// Forgets the motion that the row of CTBs from line `y0` on does not read: all but that of the
+    /// line above. For a picture of one tile.
+    fn forget_motion(&mut self, y0: u32) {
+        let first = (y0 as usize >> 2).saturating_sub(1) * self.w4;
+        let gone = (first - self.first_moved).min(self.motion.len());
+        self.motion.drain(..gone);
+        self.first_moved = first;
     }
 
     /// Releases the internal grid allocations for reuse by [`from_buffers`](Self::from_buffers).
@@ -978,6 +991,9 @@ impl Parser<'_, '_> {
             if row_start {
                 self.pic.cancel.check()?;
                 sink.start_row(cy);
+                if self.pic.single_tile {
+                    self.pic.forget_motion(y0);
+                }
             }
 
             // Context initialization / synchronization (§9.3.1).
@@ -1456,11 +1472,14 @@ impl Parser<'_, '_> {
             y: g.y.wrapping_add_signed(self.y_offset),
             ..*g
         };
-        let units = units_down_to(g.y, self.sps, self.pic.w4, self.pic.qp_y.len());
+        let first_moved = self.pic.first_moved;
+        let units = units_down_to(g.y, self.sps, self.pic.w4, self.pic.qp_y.len()) - first_moved;
         if self.pic.motion.len() < units {
-            // Row after row, the memory would double each time.
-            let left = self.pic.qp_y.len() - self.pic.motion.len();
-            self.pic.motion.reserve_exact(left);
+            if !self.pic.single_tile {
+                // Row after row, the memory would double each time.
+                let left = self.pic.qp_y.len() - self.pic.motion.len();
+                self.pic.motion.reserve_exact(left);
+            }
             self.pic.motion.resize(units, Motion::NONE);
         }
         let merge = skip || self.flag(ctx::MERGE_FLAG);
@@ -1531,14 +1550,14 @@ impl Parser<'_, '_> {
         let (w4, x4, y4) = (self.pic.w4, g.x as usize >> 2, g.y as usize >> 2);
         let x4_end = (x4 + (g.w as usize).div_ceil(4)).min(w4);
         let y4_end = y4 + (g.h as usize).div_ceil(4);
-        let y4_end = rows_in(y4_end, w4, self.pic.motion.len());
+        let y4_end = rows_in(y4_end, w4, first_moved + self.pic.motion.len());
         if x4 < x4_end && y4 < y4_end {
             // The next blocks only read those that they touch.
             let grid = &mut self.pic.motion;
             for yy in y4..y4_end - 1 {
-                grid[yy * w4 + x4_end - 1] = motion;
+                grid[yy * w4 - first_moved + x4_end - 1] = motion;
             }
-            grid[(y4_end - 1) * w4..][x4..x4_end].fill(motion);
+            grid[(y4_end - 1) * w4 - first_moved..][x4..x4_end].fill(motion);
         }
         sink.prediction_unit(&PredictionUnit {
             x: g.x,
@@ -2785,7 +2804,7 @@ impl MotionSource for Parser<'_, '_> {
             return None;
         }
         let yn = yn - i64::from(self.y_offset);
-        let m = self.pic.motion[self.pic.idx(xn as u32, yn as u32)];
+        let m = self.pic.motion[self.pic.idx(xn as u32, yn as u32) - self.pic.first_moved];
         m.is_inter().then_some(m)
     }
 }
