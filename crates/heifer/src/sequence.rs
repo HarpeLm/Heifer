@@ -483,9 +483,9 @@ fn pictures_at_once(track: &Track, alpha: Option<&Track>, options: &Options, vie
     }
     match options.max_memory_bytes {
         0 => usize::MAX,
-        // One by one, pictures take as much memory as 18 of them, and 3 more for each one decoded
+        // One by one, pictures take as much memory as 18 of them, and 2 more for each one decoded
         // with others.
-        bytes => ((bytes / picture_bytes(track)).saturating_sub(18) / 3) as usize,
+        bytes => ((bytes / picture_bytes(track)).saturating_sub(18) / 2) as usize,
     }
 }
 
@@ -701,10 +701,7 @@ impl Pictures {
     /// Those of all views.
     pub(crate) fn pixels(&self) -> u64 {
         let pictures = std::iter::once(&self.main).chain(&self.views);
-        let views = pictures.map(NativeFrame::as_view);
-        views
-            .map(|v| u64::from(v.width()) * u64::from(v.height()))
-            .sum()
+        pictures.map(NativeFrame::pixels).sum()
     }
 
     // Only the video decoders make them.
@@ -1545,11 +1542,11 @@ mod tests {
         // None after the only frame to show, and none for a frame alone.
         assert_eq!(ahead(options(4), 1), 1);
         assert_eq!(ahead(options(4), 0), 0);
-        // As many as the memory budget has room for: 20 pictures, or 30 for four at once.
+        // As many as the memory budget has room for: 20 pictures, or 26 for four at once.
         let picture = picture_bytes(&main_track(&bytes).unwrap().unwrap());
         let budget = |pictures| options(4).with_max_memory_bytes(pictures * picture);
         assert_eq!(ahead(budget(20), 23), 0);
-        assert_eq!(ahead(budget(30), 23), 3);
+        assert_eq!(ahead(budget(26), 23), 3);
         // Groups of pictures when these are small.
         let groups = |width, threads| {
             let mut t = main_track(&bytes).unwrap().unwrap();
