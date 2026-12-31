@@ -5,6 +5,7 @@
 //! motion on both sides.
 
 use std::collections::BTreeMap;
+use std::hint::select_unpredictable;
 use std::sync::{Mutex, PoisonError};
 
 use crate::Cancel;
@@ -42,13 +43,8 @@ pub struct FilterInfo {
     /// Height of the grid (in 4×4 units).
     pub h4: usize,
     /// Bit 0: transform/coding block edge on the left of the unit; bit 1: on the top. Bits 2
-    /// and 3: the same for prediction block edges.
-    pub edges: Vec<u8>,
-    /// The unit belongs to an intra coding unit.
-    pub intra: Vec<bool>,
-    /// The unit belongs to a luma transform block with non-zero coefficients of an inter coding unit:
-    /// the edges of the intra ones do not depend on it.
-    pub coded: Vec<bool>,
+    /// and 3: the same for prediction block edges. Then [`INTER`] and [`CODED`].
+    pub marks: Vec<u8>,
     /// Motion of the unit, for the boundary strength of inter blocks: down to the last row of CTBs
     /// that has some.
     pub motion: Vec<EdgeMotion>,
@@ -68,6 +64,12 @@ pub struct FilterInfo {
     pub sao: Vec<SaoParams>,
 }
 
+/// The mark of a unit of an inter coding unit.
+pub(crate) const INTER: u8 = 16;
+/// That of a luma transform block with non-zero coefficients in an inter coding unit: the edges of
+/// the intra ones do not depend on it.
+pub(crate) const CODED: u8 = 32;
+
 impl FilterInfo {
     /// Starts a picture. [`reset_grids`](Self::reset_grids) follows, before the first block.
     pub(crate) fn start(&mut self, sps: &Sps) {
@@ -81,10 +83,7 @@ impl FilterInfo {
     /// Clears and sizes what each block sets, for a picture of `ctbs` CTBs.
     pub(crate) fn reset_grids(&mut self, ctbs: usize) {
         let n = self.w4 * self.h4;
-        reset_grid(&mut self.edges, n);
-        self.intra.clear();
-        self.intra.resize(n, true);
-        reset_grid(&mut self.coded, n);
+        reset_grid(&mut self.marks, n);
         reset_grid(&mut self.qp_y, n);
         reset_grid(&mut self.no_filter, n);
         reset_grid(&mut self.slice, n);
@@ -119,8 +118,7 @@ impl FilterInfo {
     pub(crate) fn last_units(&self) -> Self {
         let start = self.qp_y.len() - self.w4;
         Self {
-            intra: self.intra[start..].to_vec(),
-            coded: self.coded[start..].to_vec(),
+            marks: self.marks[start..].to_vec(),
             motion: self.motion.get(start..).unwrap_or_default().to_vec(),
             qp_y: self.qp_y[start..].to_vec(),
             no_filter: self.no_filter[start..].to_vec(),
@@ -131,8 +129,7 @@ impl FilterInfo {
     /// Puts the units given by [`last_units`](Self::last_units) from unit `start` on.
     pub(crate) fn set_units(&mut self, start: usize, units: &Self) {
         let line = start..start + self.w4;
-        self.intra[line.clone()].copy_from_slice(&units.intra);
-        self.coded[line.clone()].copy_from_slice(&units.coded);
+        self.marks[line.clone()].copy_from_slice(&units.marks);
         self.qp_y[line.clone()].copy_from_slice(&units.qp_y);
         self.no_filter[line.clone()].copy_from_slice(&units.no_filter);
         // Only P and B blocks have motion.
@@ -183,34 +180,33 @@ impl EdgeMotion {
     }
 }
 
-/// Boundary strength of the edge between units `p` and `iq` (§8.7.2.4); `transform_edge` and
-/// `prediction_edge` tell whether it is one of a transform block, and of a prediction block.
+/// Boundary strength of the edge between units `ip` and `iq` (§8.7.2.4); `transform` and `prediction`
+/// are the marks of `iq` that tell whether it is one of a transform block, and of a prediction block.
+/// Nothing foretells it: no branch depends on the blocks.
 #[inline]
 fn boundary_strength(
     info: &FilterInfo,
     ip: usize,
     iq: usize,
-    transform_edge: bool,
-    prediction_edge: bool,
-) -> i32 {
-    if info.intra[ip] || info.intra[iq] {
-        return 2;
-    }
-    if transform_edge && (info.coded[ip] || info.coded[iq]) {
-        return 1;
-    }
+    transform: u8,
+    prediction: u8,
+) -> usize {
+    let (p, q) = (info.marks[ip], info.marks[iq]);
     // A prediction block has the same motion everywhere. That of a damaged picture may be missing.
-    match (info.motion.get(ip), info.motion.get(iq)) {
-        (Some(&p), Some(&q)) if prediction_edge => motion_strength(p, q),
-        _ => 0,
-    }
+    let moved = match (info.motion.get(ip), info.motion.get(iq)) {
+        (Some(&p), Some(&q)) => motion_strength(p, q),
+        _ => false,
+    };
+    let coded = (q & transform != 0) & ((p | q) & CODED != 0);
+    let strength = usize::from(coded | ((q & prediction != 0) & moved));
+    select_unpredictable(p & q & INTER == 0, 2, strength)
 }
 
-/// Boundary strength between two inter blocks from their motion (§8.7.2.4): 1 when they use
+/// Boundary strength between two inter blocks from their motion (§8.7.2.4): `true` when they use
 /// different reference pictures, a different number of vectors, or vectors at least one
-/// integer sample apart; 0 otherwise.
+/// integer sample apart.
 #[inline]
-fn motion_strength(p: EdgeMotion, q: EdgeMotion) -> i32 {
+fn motion_strength(p: EdgeMotion, q: EdgeMotion) -> bool {
     let near = |i: usize, j: usize| {
         let (a, b) = (p.mv[i], q.mv[j]);
         let close = |k: usize| (i32::from(a[k]) - i32::from(b[k])).abs() < 4;
@@ -218,7 +214,7 @@ fn motion_strength(p: EdgeMotion, q: EdgeMotion) -> i32 {
     };
     // Vectors that point to the same picture match, in one order or the other. Those that are not
     // there are all the same.
-    i32::from(!((near(0, 0) & near(1, 1)) | (near(0, 1) & near(1, 0))))
+    !((near(0, 0) & near(1, 1)) | (near(0, 1) & near(1, 0)))
 }
 
 /// `β′` for Q = 16..=51 (Table 8-12); 0 below 16.
@@ -317,8 +313,8 @@ impl FilterContext<'_> {
 /// The thresholds of deblocking in a slice, by the mean `QpY` of the two sides of an edge, plus 64.
 #[derive(Debug)]
 struct Thresholds {
-    /// β and tC of luma, for the boundary strengths 1 and 2.
-    luma: [[[i16; 2]; 128]; 2],
+    /// β and tC of luma, for the boundary strengths 0, without a filter, 1 and 2.
+    luma: [[[i16; 2]; 128]; 3],
     /// For Cb and Cr, whose boundary strength is always 2.
     chroma_tc: [[i16; 128]; 2],
 }
@@ -336,9 +332,18 @@ impl Thresholds {
             sps.bit_depth_luma,
         );
         Self {
-            luma: [0, 2].map(|more| {
-                let tc = by_qp(&|q| tc(q + more), sps.bit_depth_luma);
-                std::array::from_fn(|i| [beta[i], tc[i]])
+            luma: std::array::from_fn(|strength| {
+                let tc = by_qp(
+                    &|q| tc(q + if strength == 2 { 2 } else { 0 }),
+                    sps.bit_depth_luma,
+                );
+                std::array::from_fn(|i| {
+                    if strength == 0 {
+                        [0; 2]
+                    } else {
+                        [beta[i], tc[i]]
+                    }
+                })
             }),
             chroma_tc: [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset].map(|offset| {
                 let qp = |q| chroma_qp(q + i32::from(offset), sps.chroma_array_type());
@@ -673,7 +678,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     let still = all_edges_filtered && single_slice && info.motion.is_empty();
     // The thresholds β and tC of the four lines at a unit, 0 if they are not filtered.
     let segment = |iq: usize| -> [i16; 2] {
-        let edge = info.edges[iq];
+        let edge = info.marks[iq];
         if edge & any_edge == 0 {
             return [0; 2];
         }
@@ -687,14 +692,10 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
                     return [0; 2];
                 }
             }
-            let [transform, prediction] = [edge_bit, edge_bit << 2].map(|bit| edge & bit != 0);
-            bs = boundary_strength(info, ip, iq, transform, prediction);
-            if bs == 0 {
-                return [0; 2];
-            }
+            bs = boundary_strength(info, ip, iq, edge_bit, edge_bit << 2);
             slice = usize::from(info.slice[iq]);
         }
-        thresholds[slice].luma[usize::from(bs == 2)][mean_qp(info.qp_y[ip], info.qp_y[iq])]
+        thresholds[slice].luma[bs][mean_qp(info.qp_y[ip], info.qp_y[iq])]
     };
     // Whether samples before and after the edge at a unit keep their values.
     let kept = |iq: usize| [iq - back, iq].map(|i| info.is_kept(i));
@@ -710,8 +711,8 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     let mut with_edge = vec![0; w4 / 2 + 1];
     for yq in (y_start..end).step_by(8) {
         let row = (yq as usize >> 2) * w4;
-        let near = &info.edges[row..row + w4];
-        let far = match info.edges.get(row + w4..row + 2 * w4) {
+        let near = &info.marks[row..row + w4];
+        let far = match info.marks.get(row + w4..row + 2 * w4) {
             Some(far) if VERTICAL => far,
             _ => near,
         };
@@ -1161,14 +1162,14 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
 
     // The threshold tC of the lines at a unit, 0 if they are not filtered.
     let threshold = |iq: usize| -> i16 {
-        if info.edges[iq] & any_edge == 0 {
+        if info.marks[iq] & any_edge == 0 {
             return 0;
         }
         let ip = iq - back;
         let mut slice = 0;
         if !still {
             // Chroma is only filtered across edges of intra blocks (bS = 2).
-            if !(info.intra[ip] || info.intra[iq]) {
+            if info.marks[ip] & info.marks[iq] & INTER != 0 {
                 return 0;
             }
             if !all_edges_filtered {
@@ -1240,12 +1241,13 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
             1
         };
         let above = if VERTICAL { 0 } else { w4 };
-        if !still && !info.intra[row - above..row + here * w4].contains(&true) {
+        let units_here = &info.marks[row - above..row + here * w4];
+        if !still && units_here.iter().fold(INTER, |all, marks| all & marks) != 0 {
             continue;
         }
         marks.fill(0);
         for u in 0..here {
-            for (mark, &edges) in marks.iter_mut().zip(&info.edges[row + u * w4..][..w4]) {
+            for (mark, &edges) in marks.iter_mut().zip(&info.marks[row + u * w4..][..w4]) {
                 *mark |= edges & any_edge;
             }
         }
@@ -1293,7 +1295,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
                 continue;
             }
             // Without a branch on the edge, which half of the units have.
-            let (edges, qp) = (&info.edges[line..][..w4], &info.qp_y[line..][..w4]);
+            let (edges, qp) = (&info.marks[line..][..w4], &info.qp_y[line..][..w4]);
             let (above, left) = if VERTICAL { (0, 1) } else { (w4, 0) };
             let before = &info.qp_y[line - above..][..w4];
             let tc = &thresholds[0].chroma_tc[c - 1];
@@ -1752,7 +1754,7 @@ mod tests {
             let pictures = [m(Some((poc, [0; 2])), None), layer(0), layer(1)];
             for (i, &p) in pictures.iter().enumerate() {
                 for (j, &q) in pictures.iter().enumerate() {
-                    assert_eq!(motion_strength(p, q), i32::from(i != j));
+                    assert_eq!(motion_strength(p, q), i != j);
                 }
             }
         }
@@ -1762,34 +1764,34 @@ mod tests {
     fn bi_predicted_edges() {
         let bi = m(Some((0, [0, 0])), Some((8, [16, 0])));
         // Same pictures in the other list order, vectors paired by picture.
-        assert_eq!(
-            motion_strength(bi, m(Some((8, [17, 0])), Some((0, [3, 0])))),
-            0
-        );
-        assert_eq!(
-            motion_strength(bi, m(Some((8, [20, 0])), Some((0, [0, 0])))),
-            1
-        );
+        assert!(!motion_strength(
+            bi,
+            m(Some((8, [17, 0])), Some((0, [3, 0])))
+        ));
+        assert!(motion_strength(
+            bi,
+            m(Some((8, [20, 0])), Some((0, [0, 0])))
+        ));
         // Another picture, or one vector against two.
-        assert_eq!(
-            motion_strength(bi, m(Some((0, [0, 0])), Some((4, [16, 0])))),
-            1
-        );
-        assert_eq!(motion_strength(bi, m(Some((0, [0, 0])), None)), 1);
+        assert!(motion_strength(
+            bi,
+            m(Some((0, [0, 0])), Some((4, [16, 0])))
+        ));
+        assert!(motion_strength(bi, m(Some((0, [0, 0])), None)));
         // Both vectors on one picture: either pairing may match.
         let same = m(Some((0, [0, 0])), Some((0, [8, 0])));
-        assert_eq!(
-            motion_strength(same, m(Some((0, [8, 0])), Some((0, [0, 0])))),
-            0
-        );
-        assert_eq!(
-            motion_strength(same, m(Some((0, [8, 0])), Some((0, [4, 0])))),
-            1
-        );
+        assert!(!motion_strength(
+            same,
+            m(Some((0, [8, 0])), Some((0, [0, 0])))
+        ));
+        assert!(motion_strength(
+            same,
+            m(Some((0, [8, 0])), Some((0, [4, 0])))
+        ));
         // Uni-prediction from either list compares picture and vector.
-        assert_eq!(
-            motion_strength(m(None, Some((8, [1, 1]))), m(Some((8, [0, 0])), None)),
-            0
-        );
+        assert!(!motion_strength(
+            m(None, Some((8, [1, 1]))),
+            m(Some((8, [0, 0])), None)
+        ));
     }
 }
