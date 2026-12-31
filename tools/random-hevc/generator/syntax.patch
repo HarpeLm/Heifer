@@ -157,17 +157,35 @@
              let sb = &mut self.coeffs[sb_base..][..3 * size + 4];
 --- src/recon.rs
 +++ src/recon.rs
-@@ -4273,6 +4273,15 @@
+@@ -4480,7 +4480,22 @@
+     }
  }
  
- impl Sink for Reconstructor<'_, Frame> {
-+    fn forget(&mut self, x: u32, y: u32, size: u32) {
++impl<F> Reconstructor<'_, F> {
++    fn forget_motion(&mut self, x: u32, y: u32, size: u32) {
 +        let info = &mut self.filter_info;
 +        let columns = x as usize >> 2..((x + size) as usize).div_ceil(4).min(info.w4);
 +        let rows = y as usize >> 2..((y + size) as usize).div_ceil(4).min(info.h4);
 +        if !info.motion.is_empty() {
 +            fill_units(&mut info.motion, info.w4, columns, rows, inter::ColMotion::INTRA);
 +        }
++    }
++}
++
+ impl Sink for Reconstructor<'_, Frame> {
++    fn forget(&mut self, x: u32, y: u32, size: u32) {
++        self.forget_motion(x, y, size);
++    }
++
+     fn start_row(&mut self, ctb_y: u32) {
+         self.grow((ctb_y + 1) * self.sps.ctb_size());
+         self.wait_for_collocated(ctb_y);
+@@ -4531,6 +4546,10 @@
+ }
+ 
+ impl Sink for Reconstructor<'_, Frame8> {
++    fn forget(&mut self, x: u32, y: u32, size: u32) {
++        self.forget_motion(x, y, size);
 +    }
 +
      fn start_row(&mut self, ctb_y: u32) {
