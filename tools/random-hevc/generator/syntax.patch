@@ -157,7 +157,7 @@
              let sb = &mut self.coeffs[sb_base..][..3 * size + 4];
 --- src/recon.rs
 +++ src/recon.rs
-@@ -4061,6 +4061,15 @@
+@@ -4273,6 +4273,15 @@
  }
  
  impl Sink for Reconstructor<'_, Frame> {
@@ -172,4 +172,4 @@
 +
      fn start_row(&mut self, ctb_y: u32) {
          self.grow((ctb_y + 1) * self.sps.ctb_size());
-     }
+         self.wait_for_collocated(ctb_y);
