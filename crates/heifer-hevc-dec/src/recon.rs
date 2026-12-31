@@ -4224,7 +4224,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (x, y, w, h) = if c == 0 {
             (pu.x, pu.y, pu.w, pu.h)
         } else {
-            (pu.x / sub.0, pu.y / sub.1, pu.w / sub.0, pu.h / sub.1)
+            let [x, w] = [pu.x, pu.w].map(|v| inter::per(v, sub.0));
+            let [y, h] = [pu.y, pu.h].map(|v| inter::per(v, sub.1));
+            (x, y, w, h)
         };
         let (w, h) = (w as usize, h as usize);
         buf.resize(2 * 64 * 64 + inter::ROWS, P::default());
@@ -4275,7 +4277,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (x, y, w, h) = if c == 0 {
             (pu.x, pu.y, pu.w, pu.h)
         } else {
-            (pu.x / sub.0, pu.y / sub.1, pu.w / sub.0, pu.h / sub.1)
+            let [x, w] = [pu.x, pu.w].map(|v| inter::per(v, sub.0));
+            let [y, h] = [pu.y, pu.h].map(|v| inter::per(v, sub.1));
+            (x, y, w, h)
         };
         buf.resize(2 * 64 * 64 + inter::ROWS, 0);
         let (rows, first) = buf.split_at_mut(inter::ROWS);
