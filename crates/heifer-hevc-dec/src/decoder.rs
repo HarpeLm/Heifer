@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use crate::inter::SliceRefs;
 use crate::nal::{NalHeader, NalUnit, NalUnitType, is_read, split_annex_b, unescape_rbsp};
 use crate::params::{ParameterSets, Pps, Sps};
-pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8, TakeRows};
+pub use crate::recon::{CropWindow, DecodedFrame, DecodedFrameView, Frame, Frame8, TakeRows};
 use crate::recon::{Reconstructor, ReconstructorBuffers, RowTaker};
 use crate::refs::{RefPic, slice_lists};
 use crate::scan::tiles_fit;
