@@ -325,6 +325,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Poids des prédictions appliqués par bandes de 16, 8 ou 4 colonnes, après l'interpolation (2026-12-31) | +4 à +10 % avec une fermeture, 0 à +3 % avec un tableau | la boucle par ligne était déjà vectorisée | fait autrement le même jour : interpolation et poids dans la même boucle, -7 % |
 | Boucles d'interpolation intégrées dans une grande fonction (2026-12-31) | 0 à +8 % | LLVM ne vectorise plus tout et range les coefficients sur la pile ; `array::map` et les fermetures n'y sont pas intégrés | une fonction hors ligne par largeur, sens et sortie : c'est ce qui est en place |
 | Blocs de 4 et 2 colonnes par groupes de lignes, pour remplir des vecteurs de 8 (2026-12-31) | trois fois plus lent sur ces boucles | les valeurs sont rassemblées une par une | |
+| Coefficients des filtres d'interpolation passés par référence, au lieu d'un registre (2026-12-31) | -10 à -20 % sur les boucles seules, mais 0 sur les vidéos (M5) ; filtres à 4 coefficients +100 % | en 8 coefficients, les boucles pèsent trop peu ; en 4, LLVM ne vectorise plus | |
 | Poids explicites lus dans la table pour chaque plan, au lieu d'une copie par bloc (2026-12-31) | +0,3 à +1,5 % | non cherchée | |
 
 ## HEIC, encodeur
