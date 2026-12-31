@@ -182,6 +182,66 @@ impl<const TAPS: usize, S: Copy, F: Fn(S) -> i16 + Copy> Filter<TAPS, S> for Dee
     }
 }
 
+/// [`Deep`] for SSE2, whose only fast multiplication, `pmaddwd`, makes two products and their sum.
+struct Pairs<const TAPS: usize, F> {
+    /// Each two taps, four times.
+    taps: [[i16; 8]; 4],
+    shift: u8,
+    centre: i32,
+    value: F,
+}
+
+impl<const TAPS: usize, S: Copy, F: Fn(S) -> i16 + Copy> Filter<TAPS, S> for &Pairs<TAPS, F> {
+    #[inline(always)]
+    fn row<const W: usize>(self, taps: [&[S; W]; TAPS]) -> [i16; W] {
+        let mut out = [0; W];
+        for (n, out) in out.chunks_mut(8).enumerate() {
+            let mut sums = [[0i32; 4]; 2];
+            for (pair, factors) in taps.as_chunks::<2>().0.iter().zip(&self.taps) {
+                for (half, sums) in sums.iter_mut().enumerate() {
+                    // Four values of the first tap and of the second, in turns.
+                    let v: [i16; 8] = std::array::from_fn(|i| {
+                        let v = pair[i % 2].get(8 * n + 4 * half + i / 2);
+                        v.map_or(0, |&v| (self.value)(v))
+                    });
+                    let product = |i: usize| i32::from(v[i]) * i32::from(factors[i]);
+                    for (i, sum) in sums.iter_mut().enumerate() {
+                        *sum += product(2 * i) + product(2 * i + 1);
+                    }
+                }
+            }
+            for (out, sum) in out.iter_mut().zip(sums.as_flattened()) {
+                // They all fit: with `clamp`, it is one instruction.
+                *out = ((sum >> self.shift) - self.centre).clamp(-32768, 32767) as i16;
+            }
+        }
+        out
+    }
+}
+
+/// Filters a block with a [`Deep`] filter, in the form that suits the processor.
+#[inline(always)]
+fn deep<const TAPS: usize, S: Copy, O>(
+    from: Source<'_, S>,
+    to: Destination<'_, O>,
+    size: (usize, usize),
+    filter: Deep<TAPS, impl Fn(S) -> i16 + Copy>,
+    finish: impl Finish<O>,
+) {
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) {
+        let taps = |p: usize| std::array::from_fn(|i| filter.taps[(2 * p + i % 2) % TAPS]);
+        let filter = Pairs::<TAPS, _> {
+            taps: std::array::from_fn(taps),
+            shift: filter.shift,
+            centre: filter.centre,
+            value: filter.value,
+        };
+        block(from, to, size, &filter, finish);
+    } else {
+        block(from, to, size, filter, finish);
+    }
+}
+
 /// Filters samples.
 #[inline]
 fn samples<const TAPS: usize, T: PlaneSample, O>(
@@ -202,7 +262,7 @@ fn samples<const TAPS: usize, T: PlaneSample, O>(
             centre: CENTRE,
             value: |v: T| v.to_i32() as i16,
         };
-        block(from, to, size, filter, finish);
+        deep(from, to, size, filter, finish);
     }
 }
 
@@ -269,7 +329,7 @@ fn interpolate<const TAPS: usize, T: PlaneSample, O>(
                 centre: 0,
                 value: |v: i16| v,
             };
-            block(from, to, (w, h), filter, finish);
+            deep(from, to, (w, h), filter, finish);
         }
     }
 }
