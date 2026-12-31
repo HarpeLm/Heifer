@@ -580,7 +580,7 @@ pub fn amvp(
 }
 
 /// Luma interpolation filter coefficients `fL` (Table 8-11), by fractional position.
-const LUMA_FILTER: [[i32; 8]; 4] = [
+pub(crate) const LUMA_FILTER: [[i32; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
     [-1, 4, -10, 58, 17, -5, 1, 0],
     [-1, 4, -11, 40, 40, -11, 4, -1],
@@ -588,7 +588,7 @@ const LUMA_FILTER: [[i32; 8]; 4] = [
 ];
 
 /// Chroma interpolation filter coefficients `fC` (Table 8-12), by fractional position.
-const CHROMA_FILTER: [[i32; 4]; 8] = [
+pub(crate) const CHROMA_FILTER: [[i32; 4]; 8] = [
     [0, 64, 0, 0],
     [-2, 58, 10, -2],
     [-4, 54, 16, -2],
