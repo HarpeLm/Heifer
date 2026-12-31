@@ -459,16 +459,19 @@ impl Frame {
 
     /// Returns a copy cropped to the conformance window of `sps`.
     pub fn cropped(&self, sps: &Sps) -> Self {
+        self.crop(self.crop_window(sps))
+    }
+
+    fn crop(&self, crop: CropWindow) -> Self {
         let mut out = Self::default();
-        self.cropped_into(sps, &mut out);
+        self.crop_into(crop, &mut out);
         out
     }
 
     /// [`cropped`](Self::cropped), in the same memory when only the last lines go.
-    pub(crate) fn into_cropped(mut self, sps: &Sps) -> Self {
-        let crop = self.crop_window(sps);
+    fn into_cropped(mut self, crop: CropWindow) -> Self {
         if crop.widths != self.widths || crop.y != [0; 3] {
-            return self.cropped(sps);
+            return self.crop(crop);
         }
         self.heights = crop.heights;
         for (c, plane) in self.planes.iter_mut().enumerate() {
@@ -478,7 +481,10 @@ impl Frame {
     }
 
     pub(crate) fn cropped_into(&self, sps: &Sps, out: &mut Self) {
-        let crop = self.crop_window(sps);
+        self.crop_into(self.crop_window(sps), out);
+    }
+
+    fn crop_into(&self, crop: CropWindow, out: &mut Self) {
         out.widths = crop.widths;
         out.heights = crop.heights;
         out.bit_depth = self.bit_depth;
@@ -554,19 +560,6 @@ impl Frame8 {
         CropWindow::from_sps(self.widths, self.heights, sps)
     }
 
-    /// A copy cropped to the conformance window of `sps`.
-    pub(crate) fn cropped(&self, sps: &Sps) -> Self {
-        let crop = self.crop_window(sps);
-        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
-        crop_planes(&self.planes, self.widths, &crop, &mut planes);
-        Self {
-            widths: crop.widths,
-            heights: crop.heights,
-            planes,
-            ..*self
-        }
-    }
-
     /// Copies the cropped region `crop` into a 16-bit [`Frame`] (for wide callers/tests).
     pub fn to_frame_cropped(&self, crop: CropWindow) -> Frame {
         let mut planes = [Vec::new(), Vec::new(), Vec::new()];
@@ -595,9 +588,9 @@ impl Frame8 {
     }
 }
 
-/// A decoded picture of a sequence, in the samples it was decoded in.
+/// A decoded picture, in the samples it was decoded in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecodedFrame {
+pub(crate) enum DecodedFrame {
     /// 8-bit picture (`bit_depth == [8, 8]`).
     U8(Frame8),
     /// Any picture, 8-bit ones included.
@@ -605,11 +598,19 @@ pub enum DecodedFrame {
 }
 
 impl DecodedFrame {
-    /// The picture in 16-bit samples, whatever its bit depth.
-    pub fn into_frame(self) -> Frame {
+    /// The part `crop` in 16-bit samples, whatever its bit depth.
+    pub(crate) fn to_frame(&self, crop: CropWindow) -> Frame {
         match self {
-            Self::U8(frame) => frame.to_frame_cropped(frame.full_window()),
-            Self::U16(frame) => frame,
+            Self::U8(frame) => frame.to_frame_cropped(crop),
+            Self::U16(frame) => frame.crop(crop),
+        }
+    }
+
+    /// [`to_frame`](Self::to_frame), in the same memory if it can.
+    pub(crate) fn into_frame(self, crop: CropWindow) -> Frame {
+        match self {
+            Self::U16(frame) => frame.into_cropped(crop),
+            Self::U8(_) => self.to_frame(crop),
         }
     }
 
@@ -627,11 +628,11 @@ impl DecodedFrame {
         }
     }
 
-    /// The picture cropped to the conformance window of `sps`.
-    pub(crate) fn cropped(&self, sps: &Sps) -> Self {
+    /// The conformance window of `sps`.
+    pub(crate) fn crop_window(&self, sps: &Sps) -> CropWindow {
         match self {
-            Self::U8(frame) => Self::U8(frame.cropped(sps)),
-            Self::U16(frame) => Self::U16(frame.cropped(sps)),
+            Self::U8(frame) => frame.crop_window(sps),
+            Self::U16(frame) => frame.crop_window(sps),
         }
     }
 }
