@@ -322,6 +322,10 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Blocs sans filtre ni poids copiés directement depuis la référence | 1,00 sur 3 vidéos (0,99 à 1,006) | ils passaient déjà par deux boucles vectorisées très courtes | des vidéos presque immobiles |
 | Moyenne des prédictions par paquets de 8 (`as_chunks`) au lieu d'une boucle sur la ligne | 1,005, 1,03 et 1,018 sur 3 vidéos | non cherchée | |
 | Plusieurs images à la fois au lieu des groupes d'images, pour les petites vidéos (2026-12-31) | 480x270 : +10 à +20 % ; 176x144 : +45 à +98 % | les images d'un groupe s'attendent, et chacune est vite décodée ; 4 à 6 fois moins de mémoire en 480x270 | la mémoire compte plus que le temps |
+| Poids des prédictions appliqués par bandes de 16, 8 ou 4 colonnes, après l'interpolation (2026-12-31) | +4 à +10 % avec une fermeture, 0 à +3 % avec un tableau | la boucle par ligne était déjà vectorisée | fait autrement le même jour : interpolation et poids dans la même boucle, -7 % |
+| Boucles d'interpolation intégrées dans une grande fonction (2026-12-31) | 0 à +8 % | LLVM ne vectorise plus tout et range les coefficients sur la pile ; `array::map` et les fermetures n'y sont pas intégrés | une fonction hors ligne par largeur, sens et sortie : c'est ce qui est en place |
+| Blocs de 4 et 2 colonnes par groupes de lignes, pour remplir des vecteurs de 8 (2026-12-31) | trois fois plus lent sur ces boucles | les valeurs sont rassemblées une par une | |
+| Poids explicites lus dans la table pour chaque plan, au lieu d'une copie par bloc (2026-12-31) | +0,3 à +1,5 % | non cherchée | |
 
 ## HEIC, encodeur
 
