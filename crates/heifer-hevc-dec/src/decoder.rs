@@ -526,6 +526,7 @@ fn decode_units_with_workspace<'n>(
                 && pps.tiles.is_none();
             let rows = rows_to.take().filter(|_| in_order);
             let rows = rows.map(RowTaker::new);
+            let whole = rows.is_none();
             let mut recon_state =
                 if allow_u8 && sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8 {
                     let orig_frame = std::mem::take(&mut ws.recon.frame);
@@ -538,6 +539,7 @@ fn decode_units_with_workspace<'n>(
                             std::mem::take(&mut ws.sao_scratch8),
                             std::mem::take(&mut ws.recon),
                             rows,
+                            whole,
                         ),
                         orig_frame,
                         orig_sao,
@@ -548,6 +550,7 @@ fn decode_units_with_workspace<'n>(
                         pps,
                         std::mem::take(&mut ws.recon),
                         rows,
+                        whole,
                     ))
                 };
             recon_state.set_cancel(ws.cancel.clone());
