@@ -223,11 +223,21 @@ fn mix_block<const LARGE: bool, P: Copy + Into<i32>, S: Sample>(
     }
 }
 
+/// Narrowed by groups of 8, for LLVM to fill whole vectors: halves cost a stall when read back.
 #[inline(always)]
 fn channel(y: &[i32; BLOCK], term: impl Fn(usize) -> i32, last: i16, out: &mut [u16; BLOCK]) {
+    let mut sums = [0i32; BLOCK];
     for i in 0..BLOCK {
-        let v = ((y[i] + term(i)) >> FRAC).clamp(-32768, 32767) as i16;
-        out[i] = v.min(last) as u16 ^ (1 << 15);
+        sums[i] = (y[i] + term(i)) >> FRAC;
+    }
+    let groups = out.as_chunks_mut::<8>().0.iter_mut();
+    for (out, sums) in groups.zip(sums.as_chunks::<8>().0) {
+        for (out, sum) in out.iter_mut().zip(sums) {
+            *out = (*sum).clamp(-32768, 32767) as u16;
+        }
+    }
+    for out in out {
+        *out = (*out as i16).min(last) as u16 ^ (1 << 15);
     }
 }
 
