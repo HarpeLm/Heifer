@@ -9,8 +9,8 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::ahead::{Outcome, Place, Places, Publisher, RowsPicture, Workers};
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
@@ -62,7 +62,7 @@ enum Content {
     /// One picture, or three when the colour planes are coded apart.
     Whole(Vec<(Arc<DecodedFrame>, MotionField)>),
     /// Decoded [ahead](SequenceDecoder::decode_ahead).
-    Rows(RowsPicture),
+    Rows(Arc<RowsPicture>),
 }
 
 impl Content {
@@ -105,19 +105,39 @@ fn joined(planes: &[(Arc<DecodedFrame>, MotionField)]) -> Option<DecodedFrame> {
 /// may still predict others from it, and takes its memory for the next ones once it is dropped.
 #[derive(Debug, Clone)]
 pub struct SequencePicture {
-    picture: Arc<DecodedFrame>,
+    picture: Shown,
     crop: CropWindow,
+}
+
+#[derive(Debug, Clone)]
+enum Shown {
+    Whole(Arc<DecodedFrame>),
+    /// Decoded [ahead](SequenceDecoder::decode_ahead): its planes, only if they are asked for.
+    Rows(Arc<RowsPicture>, OnceLock<DecodedFrame>),
 }
 
 impl SequencePicture {
     fn new(picture: Arc<DecodedFrame>, sps: &Sps) -> Self {
         let crop = picture.crop_window(sps);
-        Self { picture, crop }
+        Self {
+            picture: Shown::Whole(picture),
+            crop,
+        }
     }
 
-    /// Its samples, and its conformance window.
+    /// Its conformance window.
+    pub fn crop(&self) -> CropWindow {
+        self.crop
+    }
+
+    /// Its samples, and its conformance window. The first call puts the lines of a picture decoded
+    /// [ahead](SequenceDecoder::decode_ahead) together.
     pub fn view(&self) -> DecodedFrameView<'_> {
-        match &*self.picture {
+        let picture = match &self.picture {
+            Shown::Whole(picture) => picture,
+            Shown::Rows(picture, whole) => whole.get_or_init(|| picture.to_decoded()),
+        };
+        match picture {
             DecodedFrame::U8(frame) => DecodedFrameView::U8(frame, self.crop),
             DecodedFrame::U16(frame) => DecodedFrameView::U16(frame, self.crop),
         }
@@ -125,9 +145,12 @@ impl SequencePicture {
 
     /// The picture cropped to its conformance window, in 16-bit samples whatever its bit depth.
     pub fn into_frame(self) -> Frame {
-        match Arc::try_unwrap(self.picture) {
-            Ok(picture) => picture.into_frame(self.crop),
-            Err(picture) => picture.to_frame(self.crop),
+        match self.picture {
+            Shown::Whole(picture) => match Arc::try_unwrap(picture) {
+                Ok(picture) => picture.into_frame(self.crop),
+                Err(picture) => picture.to_frame(self.crop),
+            },
+            Shown::Rows(picture, _) => picture.to_frame(self.crop),
         }
     }
 }
@@ -623,9 +646,10 @@ impl SequenceDecoder {
             {
                 return None;
             }
-            let content = Arc::new(Content::Rows(RowsPicture::new(sps, plan.poc)));
+            let picture = Arc::new(RowsPicture::new(sps, plan.poc));
             let dpb = state.dpb.clone();
-            state.keep(&plan, &nals, Arc::clone(&content));
+            let content = Content::Rows(Arc::clone(&picture));
+            state.keep(&plan, &nals, Arc::new(content));
             let nals = nals.into_iter().map(|nal| NalUnit {
                 header: nal.header,
                 rbsp: Cow::Owned(nal.rbsp.into_owned()),
@@ -637,7 +661,7 @@ impl SequenceDecoder {
                 sets,
                 plan,
                 dpb,
-                content,
+                picture,
             };
             let (places, number) = (Arc::clone(&self.ahead.places), self.ahead.number);
             self.ahead.number += 1;
@@ -1217,8 +1241,9 @@ impl SequenceDecoder {
 
 /// Most threads that decode pictures ahead: no more pictures than that can follow each other closely.
 const MAX_THREADS: usize = 16;
-/// Most pixels of the pictures decoded ahead: each takes about 9 bytes per pixel, and its samples.
-const AHEAD_PIXELS: u64 = 1 << 26;
+/// Most pixels of the pictures decoded ahead: each takes little more than its samples, 3 bytes per
+/// pixel with 10 bits in 4:2:0.
+const AHEAD_PIXELS: u64 = 3 << 25;
 /// Pixels of a picture that takes less time to decode than to give to another thread.
 const SMALL: u64 = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 12 };
 
@@ -1277,17 +1302,14 @@ struct Job {
     sets: Arc<ParameterSets>,
     plan: Plan,
     dpb: Vec<DecodedPicture>,
-    content: Arc<Content>,
+    picture: Arc<RowsPicture>,
 }
 
 impl Job {
     /// The cropped picture, and the hash that it matches.
     fn run(self, place: &Place, buffers: &mut Buffers) -> Decoded {
-        let Content::Rows(picture) = &*self.content else {
-            unreachable!("a picture decoded ahead");
-        };
         // Those that wait for lines no longer do once it is dropped, whatever the end.
-        let rows = Some(Publisher::new(picture, place));
+        let rows = Some(Publisher::new(&self.picture, place));
         let slices = Slices {
             options: &self.options,
             sets: &self.sets,
@@ -1297,15 +1319,23 @@ impl Job {
         let (nals, poc, dpb) = (&self.nals, self.plan.poc, &self.dpb);
         let (_, sps) = self.sets.get(self.plan.pps_id)?;
         let format = sps.chroma_format_idc;
-        let frame = if is_narrow(sps) {
+        if is_narrow(sps) {
             slices.decode_plane::<Frame8>(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
-            DecodedFrame::U8(std::mem::take(&mut buffers.1.frame8))
         } else {
             slices.decode_plane::<Frame>(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
-            DecodedFrame::U16(std::mem::take(&mut buffers.1.recon.frame))
+        }
+        if !self.picture.is_whole() {
+            return Err(Error::Cancelled);
+        }
+        let frame = SequencePicture {
+            crop: self.picture.format.crop_window(sps),
+            picture: Shown::Rows(self.picture, OnceLock::new()),
         };
-        let verified = verify_layer_hash(nals, 0, format, frame.view(), &self.options)?;
-        Ok((SequencePicture::new(Arc::new(frame), sps), verified))
+        let mut verified = None;
+        if self.options.verify_hash {
+            verified = verify_layer_hash(nals, 0, format, frame.view(), &self.options)?;
+        }
+        Ok((frame, verified))
     }
 }
 
@@ -1429,9 +1459,11 @@ impl Slices<'_> {
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let (pic, recon) = state.get_or_insert_with(|| {
+                // Else the lines given leave their place to others.
+                let whole = rows.is_none() || pps.tiles.is_some() || self.options.skip_loop_filters;
                 let mut state = (
                     Picture::from_unset(sps, pps, std::mem::take(&mut buffers.0)),
-                    F::begin(sps, pps, &mut buffers.1),
+                    F::begin(sps, pps, &mut buffers.1, whole),
                 );
                 if let Some(rows) = rows.take() {
                     state.1.publish(rows);
