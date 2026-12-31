@@ -36,8 +36,9 @@ use crate::{
     metadata::item_metadata,
     preview::decode_preview_from_file_controlled,
     sequence::{
-        TrackConfig, TrackDecoder, alpha_track, check_track_size, decode_sample_frame_or_skip,
-        frame_image, main_track, new_sequence_decoder, skipped, start_of,
+        Pictures, TrackConfig, TrackDecoder, alpha_track, check_track_size,
+        decode_sample_frame_or_skip, frame_image, main_track, new_sequence_decoder, skipped,
+        start_of,
     },
 };
 
@@ -682,7 +683,7 @@ struct TrackReader<R> {
     rank: Vec<usize>,
     shown: usize,
     /// Decoded frames waiting for their turn, `None` for one skipped.
-    pending: Vec<(usize, Option<Image>)>,
+    pending: Vec<(usize, Option<Pictures>)>,
     pending_pixels: u64,
     max_pixels: u64,
     threads: usize,
@@ -690,9 +691,9 @@ struct TrackReader<R> {
 }
 
 impl<R: Read + Seek> TrackReader<R> {
-    /// Decodes the next sample; converts it to an image when `convert`. There is none for a
-    /// picture to skip, whose references come before the start of decoding.
-    fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, ReadError> {
+    /// Decodes the next sample: `None` for a picture to skip, whose references come before the
+    /// start of decoding.
+    fn decode_next(&mut self) -> Result<Option<Pictures>, ReadError> {
         if let Some(c) = &self.control {
             c.check()?;
         }
@@ -714,11 +715,7 @@ impl<R: Read + Seek> TrackReader<R> {
                 pictures.alpha = Some(alpha.ok_or_else(skipped)?.main);
             }
         }
-        if let Some(pictures) = pictures.filter(|_| convert) {
-            Ok(Some(frame_image(&pictures, &self.track, self.threads)?))
-        } else {
-            Ok(None)
-        }
+        Ok(pictures)
     }
 
     /// Restarts decoding at the keyframe from which `sample` can be decoded, then decodes up to
@@ -747,7 +744,7 @@ impl<R: Read + Seek> TrackReader<R> {
         self.pending_pixels = 0;
         self.next = start;
         for _ in start..sample {
-            self.decode_next(false)?;
+            self.decode_next()?;
         }
         Ok(())
     }
@@ -778,9 +775,11 @@ impl<R: Read + Seek> TrackReader<R> {
         }
         loop {
             if let Some(pos) = self.pending.iter().position(|(i, _)| *i == wanted) {
-                let (_, image) = self.pending.swap_remove(pos);
-                self.pending_pixels -= image.as_ref().map_or(0, pixels);
-                return Ok(image);
+                let Some(pictures) = self.pending.swap_remove(pos).1 else {
+                    return Ok(None);
+                };
+                self.pending_pixels -= pictures.pixels();
+                return Ok(Some(frame_image(&pictures, &self.track, self.threads)?));
             }
             let sample = self.next;
             let Some(&rank) = self.rank.get(sample) else {
@@ -788,12 +787,12 @@ impl<R: Read + Seek> TrackReader<R> {
             };
             // Keep it only if it is shown later in this pass.
             let keep = sample == wanted || (rank != usize::MAX && rank > self.rank[wanted]);
-            let image = self.decode_next(keep)?;
+            let pictures = self.decode_next()?;
             if !keep {
                 continue;
             }
-            self.pending_pixels += image.as_ref().map_or(0, pixels);
-            self.pending.push((sample, image));
+            self.pending_pixels += pictures.as_ref().map_or(0, Pictures::pixels);
+            self.pending.push((sample, pictures));
             // As for a file in memory.
             if self.pending_pixels > self.max_pixels.saturating_mul(4) || self.pending.len() > 4096
             {
@@ -801,10 +800,6 @@ impl<R: Read + Seek> TrackReader<R> {
             }
         }
     }
-}
-
-fn pixels(image: &Image) -> u64 {
-    u64::from(image.width) * u64::from(image.height)
 }
 
 impl<R: Read + Seek> Iterator for TrackReader<R> {
