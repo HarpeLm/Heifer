@@ -18,8 +18,8 @@ use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
 use crate::params::{HrdParameters, ParameterSets, Sps, TimingInfo, VpsExtension};
 use crate::recon::{
-    DecodedFrame, DecodedFrameView, Frame, Frame8, Reconstructor, Samples, SequenceBuffers,
-    SequenceFrame,
+    CropWindow, DecodedFrame, DecodedFrameView, Frame, Frame8, Reconstructor, Samples,
+    SequenceBuffers, SequenceFrame,
 };
 use crate::refs::{PocState, RefPic, slice_lists};
 use crate::scan::tiles_fit;
@@ -60,7 +60,7 @@ struct DecodedPicture {
 #[derive(Debug)]
 enum Content {
     /// One picture, or three when the colour planes are coded apart.
-    Whole(Vec<(DecodedFrame, MotionField)>),
+    Whole(Vec<(Arc<DecodedFrame>, MotionField)>),
     /// Decoded [ahead](SequenceDecoder::decode_ahead).
     Rows(RowsPicture),
 }
@@ -82,12 +82,12 @@ impl Content {
 }
 
 /// The picture with all its colours, if they are coded apart: its planes are then in 16 bits.
-fn joined(planes: &[(DecodedFrame, MotionField)]) -> Option<DecodedFrame> {
-    let [
-        (DecodedFrame::U16(luma), _),
-        (DecodedFrame::U16(cb), _),
-        (DecodedFrame::U16(cr), _),
-    ] = planes
+fn joined(planes: &[(Arc<DecodedFrame>, MotionField)]) -> Option<DecodedFrame> {
+    let [(luma, _), (cb, _), (cr, _)] = planes else {
+        return None;
+    };
+    let (DecodedFrame::U16(luma), DecodedFrame::U16(cb), DecodedFrame::U16(cr)) =
+        (&**luma, &**cb, &**cr)
     else {
         return None;
     };
@@ -99,6 +99,37 @@ fn joined(planes: &[(DecodedFrame, MotionField)]) -> Option<DecodedFrame> {
         whole.planes[c].clone_from(&plane.planes[0]);
     }
     Some(DecodedFrame::U16(whole))
+}
+
+/// A decoded picture of a sequence, in the samples it was decoded in. It is not a copy: the decoder
+/// may still predict others from it, and takes its memory for the next ones once it is dropped.
+#[derive(Debug, Clone)]
+pub struct SequencePicture {
+    picture: Arc<DecodedFrame>,
+    crop: CropWindow,
+}
+
+impl SequencePicture {
+    fn new(picture: Arc<DecodedFrame>, sps: &Sps) -> Self {
+        let crop = picture.crop_window(sps);
+        Self { picture, crop }
+    }
+
+    /// Its samples, and its conformance window.
+    pub fn view(&self) -> DecodedFrameView<'_> {
+        match &*self.picture {
+            DecodedFrame::U8(frame) => DecodedFrameView::U8(frame, self.crop),
+            DecodedFrame::U16(frame) => DecodedFrameView::U16(frame, self.crop),
+        }
+    }
+
+    /// The picture cropped to its conformance window, in 16-bit samples whatever its bit depth.
+    pub fn into_frame(self) -> Frame {
+        match Arc::try_unwrap(self.picture) {
+            Ok(picture) => picture.into_frame(self.crop),
+            Err(picture) => picture.to_frame(self.crop),
+        }
+    }
 }
 
 /// Per-layer DPB and POC state for non-base layers (`nuh_layer_id > 0`).
@@ -372,7 +403,7 @@ impl SequenceDecoder {
         let sets = ParameterSets::of_picture(base, leading, first, self.cancel.flag())?;
         self.state.sets = Arc::new(sets);
         self.decode_nals_or_skip(&units, &nals)?
-            .map(DecodedFrame::into_frame)
+            .map(SequencePicture::into_frame)
             .ok_or(Error::Unimplemented(
                 "RASL picture after a random access point (its references are missing)",
             ))
@@ -517,12 +548,15 @@ impl SequenceDecoder {
     /// unavailable.
     pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
         let frame = self.decode_native_or_skip(stream)?;
-        Ok(frame.map(DecodedFrame::into_frame))
+        Ok(frame.map(SequencePicture::into_frame))
     }
 
     /// Like [`decode_or_skip`](Self::decode_or_skip), in the samples that the picture was decoded
     /// in: those of most 8-bit pictures are in 8 bits.
-    pub fn decode_native_or_skip(&mut self, stream: &[u8]) -> Result<Option<DecodedFrame>, Error> {
+    pub fn decode_native_or_skip(
+        &mut self,
+        stream: &[u8],
+    ) -> Result<Option<SequencePicture>, Error> {
         if let Some(decoded) = self.take_ahead(stream) {
             return Ok(decoded);
         }
@@ -619,7 +653,7 @@ impl SequenceDecoder {
     }
 
     /// The picture of `stream`, if it was decoded [ahead](Self::decode_ahead) without any error.
-    fn take_ahead(&mut self, stream: &[u8]) -> Option<Option<DecodedFrame>> {
+    fn take_ahead(&mut self, stream: &[u8]) -> Option<Option<SequencePicture>> {
         let mut flight = self.ahead.flights.pop_front()?;
         let mut picture = None;
         if flight.stream != stream {
@@ -663,7 +697,7 @@ impl SequenceDecoder {
         &mut self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
-    ) -> Result<Option<DecodedFrame>, Error> {
+    ) -> Result<Option<SequencePicture>, Error> {
         let pictures = self.state.dpb.iter().map(|p| Arc::clone(&p.content));
         let pictures: Vec<_> = pictures.collect();
         let Some(plan) = self.state.plan(&self.options, nals)? else {
@@ -675,6 +709,7 @@ impl SequenceDecoder {
         for picture in pictures {
             if let Some(Content::Whole(planes)) = Arc::into_inner(picture)
                 && let Some((frame, _)) = planes.into_iter().next()
+                && let Some(frame) = Arc::into_inner(frame)
             {
                 match frame {
                     DecodedFrame::U8(frame) => buffers.1.frame8 = frame,
@@ -684,17 +719,16 @@ impl SequenceDecoder {
         }
         let (slices, dpb) = (self.slices(0), &self.state.dpb);
         let planes = slices.decode(units, nals, sps, plan.poc, dpb, &[], &mut buffers)?;
-        let joined = joined(&planes);
-        let frame = joined.as_ref().unwrap_or(&planes[0].0);
+        let frame = joined(&planes).map_or_else(|| Arc::clone(&planes[0].0), Arc::new);
         let format = sps.chroma_format_idc;
         let verified = verify_layer_hash(nals, 0, format, frame.view(), &self.options)?;
-        let cropped = frame.cropped(sps);
+        let frame = SequencePicture::new(frame, sps);
         self.buffers = buffers;
         self.state.last_hash_check = verified;
         self.state
             .keep(&plan, nals, Arc::new(Content::Whole(planes)));
         self.ahead.hold &= !plan.irap;
-        Ok(Some(cropped))
+        Ok(Some(frame))
     }
 
     /// Decodes the slices of `layer_id`.
@@ -911,7 +945,7 @@ impl SequenceDecoder {
             }
 
             let (_, sps) = self.state.sets.get(pps_id)?;
-            let cropped = frame.cropped(sps).into_frame();
+            let cropped = frame.to_frame(frame.crop_window(sps));
             if layer_id == 0 || last_from.is_none() {
                 last_from = Some(LastPicture {
                     poc,
@@ -1189,7 +1223,7 @@ const AHEAD_PIXELS: u64 = 1 << 26;
 const SMALL: u64 = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 12 };
 
 /// The cropped picture, and the hash that it matches.
-type Decoded = Result<(DecodedFrame, Option<&'static str>), Error>;
+type Decoded = Result<(SequencePicture, Option<&'static str>), Error>;
 
 /// The pictures that [`SequenceDecoder::decode_ahead`] took.
 #[derive(Default)]
@@ -1263,18 +1297,15 @@ impl Job {
         let (nals, poc, dpb) = (&self.nals, self.plan.poc, &self.dpb);
         let (_, sps) = self.sets.get(self.plan.pps_id)?;
         let format = sps.chroma_format_idc;
-        let verify = |view| verify_layer_hash(&self.nals, 0, format, view, &self.options);
-        if is_narrow(sps) {
+        let frame = if is_narrow(sps) {
             slices.decode_plane::<Frame8>(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
-            let frame = &buffers.1.frame8;
-            let verified = verify(DecodedFrameView::U8(frame, frame.full_window()))?;
-            Ok((DecodedFrame::U8(frame.cropped(sps)), verified))
+            DecodedFrame::U8(std::mem::take(&mut buffers.1.frame8))
         } else {
             slices.decode_plane::<Frame>(&[], nals, poc, 0, dpb, &[], rows, buffers)?;
-            let frame = std::mem::take(&mut buffers.1.recon.frame);
-            let verified = verify(DecodedFrameView::U16(&frame, frame.full_window()))?;
-            Ok((DecodedFrame::U16(frame.into_cropped(sps)), verified))
-        }
+            DecodedFrame::U16(std::mem::take(&mut buffers.1.recon.frame))
+        };
+        let verified = verify_layer_hash(nals, 0, format, frame.view(), &self.options)?;
+        Ok((SequencePicture::new(Arc::new(frame), sps), verified))
     }
 }
 
@@ -1306,12 +1337,12 @@ impl Slices<'_> {
         dpb: &[DecodedPicture],
         il_refs: &[(bool, &Content)],
         buffers: &mut Buffers,
-    ) -> Result<Vec<(DecodedFrame, MotionField)>, Error> {
+    ) -> Result<Vec<(Arc<DecodedFrame>, MotionField)>, Error> {
         if is_narrow(sps) && !sps.separate_colour_plane_flag {
             self.decode_plane::<Frame8>(units, nals, poc, 0, dpb, il_refs, None, buffers)?;
             let frame = std::mem::take(&mut buffers.1.frame8);
             let motion = buffers.1.recon.filter_info.collocated(poc);
-            return Ok(vec![(DecodedFrame::U8(frame), motion)]);
+            return Ok(vec![(Arc::new(DecodedFrame::U8(frame)), motion)]);
         }
         // Each colour plane coded apart is a monochrome picture (§8.1.1).
         let planes = 0..if sps.separate_colour_plane_flag { 3 } else { 1 };
@@ -1320,7 +1351,7 @@ impl Slices<'_> {
                 self.decode_plane::<Frame>(units, nals, poc, id, dpb, il_refs, None, buffers)?;
                 let frame = std::mem::take(&mut buffers.1.recon.frame);
                 let motion = buffers.1.recon.filter_info.collocated(poc);
-                Ok((DecodedFrame::U16(frame), motion))
+                Ok((Arc::new(DecodedFrame::U16(frame)), motion))
             })
             .collect()
     }
@@ -1684,7 +1715,7 @@ mod tests {
             let Content::Whole(planes) = content else {
                 unreachable!();
             };
-            let DecodedFrame::U8(frame) = &mut planes[0].0 else {
+            let DecodedFrame::U8(frame) = Arc::get_mut(&mut planes[0].0).unwrap() else {
                 unreachable!();
             };
             frame.widths[0] += width;
