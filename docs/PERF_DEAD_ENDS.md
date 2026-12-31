@@ -332,6 +332,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Coefficients des filtres d'interpolation passés par référence, au lieu d'un registre (2026-12-31) | -10 à -20 % sur les boucles seules, mais 0 sur les vidéos (M5) ; filtres à 4 coefficients +100 % | en 8 coefficients, les boucles pèsent trop peu ; en 4, LLVM ne vectorise plus | |
 | Poids explicites lus dans la table pour chaque plan, au lieu d'une copie par bloc (2026-12-31) | +0,3 à +1,5 % | non cherchée | |
 | Mémoire des images dont plus rien ne dépend donnée aux suivantes, sur x86-64 (2026-12-31) | 0 | non cherchée ; sur M5, -0,1 à -0,8 % | gardé pour M5 |
+| Une fonction par filtre de luminance, dont le compilateur connaît les coefficients (2026-12-31) | M5 +7 à +11 % ; x86-64 0 à -0,5 % | sur x86-64, 4 fois moins de multiplications et 20 % d'instructions en moins, qui ne coûtaient rien | |
 
 ## HEIC, encodeur
 
