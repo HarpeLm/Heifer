@@ -4392,6 +4392,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let info = &mut self.filter_info;
         let units = units_down_to(pu.y, self.sps, info.w4, info.w4 * info.h4);
         if info.motion.len() < units {
+            // Row after row, the memory would double each time.
+            let left = info.w4 * info.h4 - info.motion.len();
+            info.motion.reserve_exact(left);
             info.motion.resize(units, EdgeMotion::default());
         }
         let (x4, y4) = (pu.x as usize >> 2, pu.y as usize >> 2);
