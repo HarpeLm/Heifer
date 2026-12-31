@@ -395,42 +395,6 @@ pub fn merge(
         }
     };
 
-    // Each candidate is compared with the neighbours it may duplicate as they are available,
-    // whether or not those were themselves pruned from the list.
-    let a1 = if g.part_mode.is_vertical_split() && g.part_idx == 1 {
-        None
-    } else {
-        spatial(x - 1, y + h - 1)
-    };
-    let b1 = if g.part_mode.is_horizontal_split() && g.part_idx == 1 {
-        None
-    } else {
-        spatial(x + w - 1, y - 1)
-    };
-    let b0 = spatial(x + w, y - 1);
-    let a0 = spatial(x - 1, y + h);
-    let b2 = spatial(x - 1, y - 1);
-    let differs = |m: &Motion, other: Option<Motion>| other != Some(*m);
-    let a1_flag = a1;
-    let b1_flag = b1.filter(|m| differs(m, a1));
-    let b0_flag = b0.filter(|m| differs(m, b1));
-    let a0_flag = a0.filter(|m| differs(m, a1));
-    let b2_flag = if [a0_flag, a1_flag, b0_flag, b1_flag]
-        .iter()
-        .all(Option::is_some)
-    {
-        None
-    } else {
-        b2.filter(|m| differs(m, a1) && differs(m, b1))
-    };
-    let (a1, b1, b0, a0, b2) = (a1_flag, b1_flag, b0_flag, a0_flag, b2_flag);
-
-    let mut list = [Motion::NONE; 16];
-    let mut list_len = 0usize;
-    for m in [a1, b1, b0, a0, b2].into_iter().flatten() {
-        list[list_len] = m;
-        list_len += 1;
-    }
     let is_b = num_ref_idx[1] > 0;
     // 8×4 and 4×8 blocks are not bi-predicted: their candidate keeps only RefPicList0
     // (8-161), using the size of the block itself, not of the shared 8×8 list.
@@ -444,8 +408,38 @@ pub fn merge(
             m
         }
     };
-    if list_len > merge_idx {
-        return restrict(list[merge_idx]);
+    let mut list = [Motion::NONE; 16];
+    let mut list_len = 0usize;
+    // The neighbours in the order of the list, up to the candidate asked for. Each is compared with
+    // those it may duplicate as they are available, whether or not they were pruned themselves.
+    let differs = |m: &Motion, other: Option<Motion>| other != Some(*m);
+    macro_rules! add {
+        ($candidate:expr) => {
+            if let Some(m) = $candidate {
+                if list_len == merge_idx {
+                    return restrict(m);
+                }
+                list[list_len] = m;
+                list_len += 1;
+            }
+        };
+    }
+    let a1 = if g.part_mode.is_vertical_split() && g.part_idx == 1 {
+        None
+    } else {
+        spatial(x - 1, y + h - 1)
+    };
+    add!(a1);
+    let b1 = if g.part_mode.is_horizontal_split() && g.part_idx == 1 {
+        None
+    } else {
+        spatial(x + w - 1, y - 1)
+    };
+    add!(b1.filter(|m| differs(m, a1)));
+    add!(spatial(x + w, y - 1).filter(|m| differs(m, b1)));
+    add!(spatial(x - 1, y + h).filter(|m| differs(m, a1)));
+    if list_len < 4 {
+        add!(spatial(x - 1, y - 1).filter(|m| differs(m, a1) && differs(m, b1)));
     }
     // Temporal candidate, reference index 0 of each list (§8.5.3.2.2 step 4).
     let mut col = Motion::NONE;
@@ -638,6 +632,37 @@ pub(crate) trait Prediction: Copy + Default {
     );
 }
 
+/// What becomes of an interpolated block.
+pub(crate) trait Goal {
+    /// [`Prediction::interpolate`] to it.
+    fn interpolate<const TAPS: usize, T: PlaneSample>(
+        self,
+        src: &[T],
+        stride: usize,
+        fraction: Fraction,
+        filters: &[[i32; TAPS]],
+    );
+}
+
+/// The block is kept, to be weighted afterwards.
+pub(crate) struct Kept<'a, P> {
+    pub rows: &'a mut [P],
+    pub out: &'a mut [P],
+}
+
+impl<P: Prediction> Goal for Kept<'_, P> {
+    #[inline]
+    fn interpolate<const TAPS: usize, T: PlaneSample>(
+        self,
+        src: &[T],
+        stride: usize,
+        fraction: Fraction,
+        filters: &[[i32; TAPS]],
+    ) {
+        P::interpolate(src, stride, fraction, filters, self.rows, self.out);
+    }
+}
+
 /// The explicit weight of a prediction: weight, offset, and denominator as a power of two.
 #[derive(Clone, Copy)]
 pub(crate) struct Weight {
@@ -803,14 +828,13 @@ fn clamped_area<T: PlaneSample>(
 ///
 /// `TAPS` is 8 for luma and 4 for chroma; (`xi`, `yi`) is the integer sample position of the
 /// block in the reference plane.
-fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
+fn interpolate<const TAPS: usize, T: PlaneSample>(
     plane: &impl Lines<T>,
     (stride, plane_h): (usize, usize),
     (xi, yi): (i64, i64),
     fraction: Fraction,
     filters: &[[i32; TAPS]],
-    rows: &mut [P],
-    out: &mut [P],
+    goal: impl Goal,
 ) {
     let before = (TAPS / 2 - 1) as i64;
     // The block and the filter margins. When they lie inside the plane (most blocks), the plane
@@ -822,7 +846,7 @@ fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
         .then(|| plane.from(y0 as usize, sh, stride))
         .flatten();
     if let Some(src) = src {
-        P::interpolate(&src[x0 as usize..], stride, fraction, filters, rows, out);
+        goal.interpolate(&src[x0 as usize..], stride, fraction, filters);
     } else {
         let (mut small, mut large);
         let area = if sw * sh <= 23 * 23 {
@@ -833,7 +857,7 @@ fn interpolate<const TAPS: usize, T: PlaneSample, P: Prediction>(
             &mut large[..]
         };
         clamped_area(plane, (stride, plane_h), (x0, y0), sw, area);
-        P::interpolate(area, sw, fraction, filters, rows, out);
+        goal.interpolate(area, sw, fraction, filters);
     }
 }
 
@@ -865,16 +889,17 @@ pub fn predict_component(
         &mut large
     };
     let plane = &&plane[..];
-    predict_from_plane(plane, size, bit_depth, c, (x, y, w, h), mv, sub, rows, out);
+    let goal = Kept { rows, out };
+    predict_from_plane(plane, size, bit_depth, c, (x, y, w, h), mv, sub, goal);
 }
 
 /// Values that the rows of the largest block take between its two filters.
 pub(crate) const ROWS: usize = 64 * (64 + 7);
 
-/// [`predict_component`] from a plane of `stride` by `plane_h` samples, with `rows` of any content,
-/// [`ROWS`] at most.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
+/// [`predict_component`] from a plane of `stride` by `plane_h` samples, whose `goal` has rows of any
+/// content, [`ROWS`] at most.
+#[allow(clippy::too_many_arguments)] // those of the public function above
+pub(crate) fn predict_from_plane<T: PlaneSample>(
     plane: &impl Lines<T>,
     size: (usize, usize),
     bit_depth: u8,
@@ -882,8 +907,7 @@ pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
     (x, y, w, h): (u32, u32, u32, u32),
     mv: Mv,
     (sw, sh): (u32, u32),
-    rows: &mut [P],
-    out: &mut [P],
+    goal: impl Goal,
 ) {
     let (at, (fx, fy)) = position(c, (x, y), mv, (sw, sh));
     let (sw, sh) = if c == 0 { (1, 1) } else { (sw, sh) };
@@ -895,9 +919,9 @@ pub(crate) fn predict_from_plane<T: PlaneSample, P: Prediction>(
         bit_depth,
     };
     if c == 0 {
-        interpolate::<8, T, _>(plane, size, at, fraction, &LUMA_FILTER, rows, out);
+        interpolate(plane, size, at, fraction, &LUMA_FILTER, goal);
     } else {
-        interpolate::<4, T, _>(plane, size, at, fraction, &CHROMA_FILTER, rows, out);
+        interpolate(plane, size, at, fraction, &CHROMA_FILTER, goal);
     }
 }
 
