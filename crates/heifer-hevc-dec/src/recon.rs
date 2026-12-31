@@ -14,7 +14,7 @@ use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::{CtbLayout, is_before};
 use crate::syntax::{
     CodingUnit, PaletteSamples, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock,
-    fill_units, next_mark, reset_grid, rows_in,
+    fill_units, next_mark, reset_grid, rows_in, units_down_to,
 };
 use crate::{Cancel, Error};
 
@@ -2973,12 +2973,12 @@ impl<'a, F> Reconstructor<'a, F> {
             state
                 .no_filter
                 .extend_from_slice(&info.no_filter[r.clone()]);
-            if info.motion.is_empty() {
-                state
+            // Rows without any inter block yet may not be there.
+            match info.motion.get(r) {
+                Some(motion) => state.motion.extend_from_slice(motion),
+                None => state
                     .motion
-                    .resize(state.motion.len() + len, EdgeMotion::default());
-            } else {
-                state.motion.extend_from_slice(&info.motion[r]);
+                    .resize(state.motion.len() + len, EdgeMotion::default()),
             }
         }
         state
@@ -2988,9 +2988,7 @@ impl<'a, F> Reconstructor<'a, F> {
     /// area.
     pub fn restore_filter_state(&mut self, x: u32, y: u32, w: u32, h: u32, state: &FilterState) {
         let info = &mut self.filter_info;
-        if info.motion.is_empty() {
-            info.motion.resize(info.w4 * info.h4, EdgeMotion::default());
-        }
+        info.motion.resize(info.w4 * info.h4, EdgeMotion::default());
         let (x0, x1) = (x as usize >> 2, ((x + w) as usize).div_ceil(4).min(info.w4));
         let mut k = 0;
         for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(info.h4) {
@@ -4392,8 +4390,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
         // Prediction block edges, and the motion the deblocking filter compares.
         let info = &mut self.filter_info;
-        if info.motion.is_empty() {
-            info.motion.resize(info.w4 * info.h4, EdgeMotion::default());
+        let units = units_down_to(pu.y, self.sps, info.w4, info.w4 * info.h4);
+        if info.motion.len() < units {
+            info.motion.resize(units, EdgeMotion::default());
         }
         let (x4, y4) = (pu.x as usize >> 2, pu.y as usize >> 2);
         let motion = EdgeMotion::new(m.mv, pictures);
