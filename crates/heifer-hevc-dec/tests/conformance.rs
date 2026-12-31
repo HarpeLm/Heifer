@@ -4,7 +4,7 @@
 //! - `conformance_bitstreams` decodes the first picture of each stream and checks its in-stream
 //!   decoded picture hash (MD5/CRC/checksum) when present. The sequence decoder must give the same.
 //! - `conformance_sequences` decodes every picture of each stream, and every layer of the MV-HEVC
-//!   ones, in display order on 1 and 4 threads. It compares the pictures with the MD5 of the list,
+//!   ones, in display order on 1 and 4 threads, one by one and several at once. It compares the pictures with the MD5 of the list,
 //!   and checks the hash of each picture that has one in a suffix SEI.
 //!
 //! Run `scripts/fetch-conformance.sh` first. Streams that are missing are skipped, unless
@@ -261,8 +261,9 @@ struct Decoded {
     verified: usize,
 }
 
-/// Decodes a stream in display order: its base layer, or `all_layers`.
-fn decode(data: &[u8], threads: usize, all_layers: bool) -> Result<Decoded, String> {
+/// Decodes a stream in display order: its base layer, or `all_layers`. With `ahead`, pictures start
+/// before those that they refer to are finished.
+fn decode(data: &[u8], threads: usize, all_layers: bool, ahead: bool) -> Result<Decoded, String> {
     let options = DecodeOptions::new()
         .with_verify_hash(true)
         .with_max_threads(threads);
@@ -276,7 +277,12 @@ fn decode(data: &[u8], threads: usize, all_layers: bool) -> Result<Decoded, Stri
         feed_frame(&mut hashers[layer], frame, &mut scratch);
     };
     let (mut pictures, mut verified) = (0, 0);
-    for (i, unit) in access_units(data).into_iter().enumerate() {
+    let units = access_units(data);
+    for (i, unit) in units.iter().enumerate() {
+        while ahead
+            && let Some(next) = units.get(i + decoder.pictures_ahead())
+            && decoder.decode_ahead(next)
+        {}
         let decoded = if all_layers {
             decoder.decode_layers_in_display_order(unit).map(|units| {
                 for layer in units.iter().flatten() {
@@ -322,16 +328,16 @@ fn conformance_sequences() {
         let mut counts = (0, 0);
         // The rows of CTBs of large pictures are decoded side by side on several threads.
         for threads in [1, 4] {
-            for all_layers in [false, true] {
-                if all_layers && stream.md5.len() == 1 {
+            for (all_layers, ahead) in [(false, false), (true, false), (false, true)] {
+                if all_layers && stream.md5.len() == 1 || ahead && threads == 1 {
                     continue;
                 }
                 let context = format!(
-                    "{}, {threads} threads, all layers: {all_layers}",
+                    "{}, {threads} threads, all layers: {all_layers}, ahead: {ahead}",
                     stream.name
                 );
-                let decoded =
-                    decode(&data, threads, all_layers).map_err(|e| format!("{context}: {e}"))?;
+                let decoded = decode(&data, threads, all_layers, ahead)
+                    .map_err(|e| format!("{context}: {e}"))?;
                 let expected = if all_layers {
                     &stream.md5[..]
                 } else {
