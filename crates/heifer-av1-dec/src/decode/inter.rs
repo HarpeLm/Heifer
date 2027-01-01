@@ -754,6 +754,21 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         ) {
             return Err(Error::Invalid("intra block copy from outside the tile"));
         }
+        // Then from what is decoded, with a delay for the threads of decoders: in superblocks of 64
+        // for the columns, and a row of superblocks may go on once the one above is ahead.
+        let sb4 = usize::from(NUM_4X4_BLOCKS_HIGH[self.sb_size()]) as i32;
+        let last = |mv: i32, at: usize, len: usize| ((at + len) as i32 * 4 + (mv >> 3) - 1) / 4;
+        let (row, source_row) = (b.row as i32 / sb4, last(mv[0], b.row, b.bh4) / sb4);
+        let (col, source_col) = (b.col as i32 / 16, last(mv[1], b.col, b.bw4) / 16);
+        let per_row = (self.col_end - self.col_start).div_ceil(16) as i32;
+        let delay = INTRABC_DELAY_PIXELS / 64;
+        let ahead = (1 + delay + i32::from(sb4 == 32)) * (row - source_row);
+        if source_row > row
+            || source_row * per_row + source_col >= row * per_row + col - delay
+            || source_col >= col - delay + ahead
+        {
+            return Err(Error::Invalid("intra block copy from what is not decoded"));
+        }
         Ok(mv)
     }
 
