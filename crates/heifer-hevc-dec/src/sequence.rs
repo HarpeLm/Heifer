@@ -107,6 +107,7 @@ fn joined(planes: &[(Arc<DecodedFrame>, MotionField)]) -> Option<DecodedFrame> {
 pub struct SequencePicture {
     picture: Shown,
     crop: CropWindow,
+    coded_size: (u32, u32),
 }
 
 #[derive(Debug, Clone)]
@@ -137,12 +138,18 @@ impl SequencePicture {
         Self {
             picture: Shown::Whole(picture),
             crop,
+            coded_size: coded_size(sps),
         }
     }
 
     /// Its conformance window.
     pub fn crop(&self) -> CropWindow {
         self.crop
+    }
+
+    /// Its width and height in memory, before [`crop`](Self::crop).
+    pub fn coded_size(&self) -> (u32, u32) {
+        self.coded_size
     }
 
     /// Its samples, and its conformance window. The first call puts the lines of a picture decoded
@@ -190,6 +197,13 @@ impl SequencePicture {
             Shown::Rows(picture) => picture.rows.to_frame(self.crop),
         }
     }
+}
+
+fn coded_size(sps: &Sps) -> (u32, u32) {
+    (
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    )
 }
 
 /// Per-layer DPB and POC state for non-base layers (`nuh_layer_id > 0`).
@@ -813,6 +827,24 @@ impl SequenceDecoder {
     /// Returns [`Error::Unimplemented`] if an inter-layer reference has different dimensions,
     /// bit depth or chroma format than the current layer (SHVC spatial resampling).
     pub fn decode_layers(&mut self, stream: &[u8]) -> Result<Vec<LayerFrame>, Error> {
+        self.decode_some_layers(stream, None)
+    }
+
+    /// Like [`decode_layers`](Self::decode_layers), but only decodes `layers` and those that they
+    /// refer to. Other layers cost nothing, whatever the stream holds.
+    pub fn decode_chosen_layers(
+        &mut self,
+        stream: &[u8],
+        layers: &[u8],
+    ) -> Result<Vec<LayerFrame>, Error> {
+        self.decode_some_layers(stream, Some(layers))
+    }
+
+    fn decode_some_layers(
+        &mut self,
+        stream: &[u8],
+        chosen: Option<&[u8]>,
+    ) -> Result<Vec<LayerFrame>, Error> {
         self.state.last_hash_check = None;
         let (units, nals) = self.parse_units(split_annex_b(stream))?;
         let mut layer_order: Vec<u8> = Vec::new();
@@ -827,6 +859,25 @@ impl SequenceDecoder {
             nals.iter().filter(|n| !n.header.unit_type.is_slice()),
             self.cancel.flag(),
         )?;
+        if let Some(chosen) = chosen {
+            let mut needed = chosen.to_vec();
+            let mut next = 0;
+            while let Some(&layer) = needed.get(next) {
+                next += 1;
+                let first = nals
+                    .iter()
+                    .find(|n| n.header.unit_type.is_slice() && n.header.layer_id == layer);
+                let Some(first) = first else { continue };
+                let header =
+                    SliceHeader::parse(&first.rbsp, &first.header, &self.state.sets, None)?;
+                for reference in header.active_ref_layer_ids {
+                    if !needed.contains(&reference) {
+                        needed.push(reference);
+                    }
+                }
+            }
+            layer_order.retain(|layer| needed.contains(layer));
+        }
         if layer_order.is_empty() {
             return Err(Error::Invalid("no slice in access unit"));
         }
@@ -834,6 +885,8 @@ impl SequenceDecoder {
         let mut au_decoded: Vec<(u8, Arc<Content>)> = Vec::with_capacity(layer_order.len());
         let mut out: Vec<LayerFrame> = Vec::with_capacity(layer_order.len());
         let mut last_from: Option<LastPicture> = None;
+        // All the pictures of an access unit are held together.
+        let mut pixels = 0u64;
 
         for layer_id in layer_order {
             let first = nals
@@ -872,9 +925,10 @@ impl SequenceDecoder {
             } else {
                 self.options.max_pixels
             };
-            if u64::from(sps.pic_width_in_luma_samples) * u64::from(sps.pic_height_in_luma_samples)
-                > max_pixels
-            {
+            let size = u64::from(sps.pic_width_in_luma_samples)
+                * u64::from(sps.pic_height_in_luma_samples);
+            pixels += size;
+            if size > max_pixels || pixels > max_pixels.saturating_mul(4) {
                 return Err(Error::Unimplemented(
                     "picture larger than the configured size limit",
                 ));
@@ -901,10 +955,7 @@ impl SequenceDecoder {
             let pps_id = usize::from(header.slice_pic_parameter_set_id);
             let chroma_fmt = sps.chroma_format_idc;
             let bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
-            let coded_size = (
-                sps.pic_width_in_luma_samples,
-                sps.pic_height_in_luma_samples,
-            );
+            let coded_size = coded_size(sps);
             let view_id = self
                 .state
                 .sets
@@ -1373,6 +1424,7 @@ impl Job {
         }
         let frame = SequencePicture {
             crop: self.picture.spare.format().crop_window(sps),
+            coded_size: coded_size(sps),
             picture: Shown::Rows(Joined {
                 rows: self.picture,
                 whole: OnceLock::new(),
@@ -1498,7 +1550,7 @@ impl Slices<'_> {
             let header = SliceHeader::parse(&nal.rbsp, &nal.header, self.sets, previous.as_ref())?;
             if header.colour_plane_id != colour_plane_id {
                 if !header.dependent_slice_segment_flag {
-                    previous = Some(header);
+                    previous = Some(header.for_dependent());
                 }
                 continue;
             }
@@ -1621,7 +1673,7 @@ impl Slices<'_> {
                 }
             }
             if !header.dependent_slice_segment_flag {
-                previous = Some(header);
+                previous = Some(header.for_dependent());
             }
         }
         let (pic, recon) = state.ok_or(Error::Invalid("no slice in access unit"))?;
@@ -1751,7 +1803,7 @@ fn slices_are_intra_layer(
     if first.slice_type != SliceType::I {
         return Ok(false);
     }
-    let mut previous = first.clone();
+    let mut previous = first.clone().for_dependent();
     for nal in nals
         .iter()
         .filter(|n| n.header.unit_type.is_slice() && n.header.layer_id == layer_id)
@@ -1762,7 +1814,7 @@ fn slices_are_intra_layer(
             return Ok(false);
         }
         if !header.dependent_slice_segment_flag {
-            previous = header;
+            previous = header.for_dependent();
         }
     }
     Ok(true)
