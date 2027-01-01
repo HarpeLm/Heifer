@@ -206,8 +206,10 @@ fn parse_rep_format(r: &mut BitReader<'_>, prev: Option<&RepFormat>) -> Result<R
         if chroma_and_bd_present {
             let cf = r.bits(2)? as u8;
             let sep = cf == 3 && r.flag()?;
-            let bd_y = r.bits(4)? as u8 + 8;
-            let bd_c = r.bits(4)? as u8 + 8;
+            let (bd_y, bd_c) = (r.bits(4)? as u8 + 8, r.bits(4)? as u8 + 8);
+            if bd_y.max(bd_c) > 16 {
+                return Err(Error::Invalid("rep_format bit depth out of range"));
+            }
             (cf, sep, bd_y, bd_c)
         } else if let Some(p) = prev {
             (
@@ -2592,6 +2594,18 @@ pub(crate) mod tests {
         w.bit(false).bit(false).bit(true); // long term, tmvp, strong smoothing
         w.bit(false).bit(false); // vui, extension
         w.finish()
+    }
+
+    #[test]
+    fn bit_depths_of_a_rep_format() {
+        let parse = |luma: u32, chroma: u32| {
+            let mut w = BitWriter::default();
+            w.bits(64, 16).bits(64, 16).bit(true).bits(1, 2);
+            w.bits(luma - 8, 4).bits(chroma - 8, 4).bit(false);
+            parse_rep_format(&mut BitReader::new(&w.finish()), None).map(|f| f.bit_depth_luma)
+        };
+        assert_eq!(parse(16, 16), Ok(16));
+        assert!(parse(17, 8).is_err() && parse(8, 23).is_err());
     }
 
     #[test]
