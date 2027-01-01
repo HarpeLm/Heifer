@@ -864,3 +864,62 @@ fn partial_tile_alpha_keeps_image_has_alpha_on_opaque_regions() {
         assert_eq!(roi_rdr, expected);
     }
 }
+
+/// The image, a region and a preview of a file that repeats a picture too often.
+fn refused(bytes: &[u8]) {
+    let options = Options::new().with_max_pixels(1 << 20).with_max_threads(1);
+    let preview = PreviewOptions::new(16, 16).with_decode_options(options);
+    let too_often = |result: Result<Image<u8>, Error>| {
+        assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+    };
+    too_often(heifer::decode_rgba8(bytes, &options));
+    too_often(heifer::decode_region_rgba8(
+        bytes,
+        Region::new(0, 0, 1, 1),
+        &options,
+    ));
+    too_often(heifer::decode_preview_rgba8(bytes, &preview));
+}
+
+#[test]
+fn parts_of_a_grid_have_the_limits_of_the_whole() {
+    let small = picture((0, 0), (64, 64), false, opaque);
+    let mut spec = small.spec();
+    (spec.width, spec.height, spec.hidden) = (1, 1, true);
+    // A tile made of 256 x 256 pictures.
+    let mut writer = HeifWriter::new();
+    let one = writer.add_image(&spec);
+    let nested = writer.add_hidden_grid(16, 16, 16, 16, &[one; 256], None);
+    let nested = writer.add_hidden_grid(16, 16, 256, 256, &[nested; 256], None);
+    let grid = writer.add_grid(1, 1, 256, 256, &[nested], None, None);
+    writer.set_primary(grid);
+    refused(&writer.finish());
+
+    // The same as the alpha plane of plain tiles, one column short, so that it is decoded whole.
+    let mut writer = HeifWriter::new();
+    let tile = writer.add_image(&small.spec());
+    let grid = writer.add_grid(4, 5, 257, 256, &[tile; 20], None, None);
+    spec.auxiliary_type = Some(ALPHA_URN);
+    let one = writer.add_image(&spec);
+    let nested = writer.add_hidden_grid(16, 16, 16, 16, &[one; 256], None);
+    let nested = writer.add_hidden_grid(16, 16, 256, 256, &[nested; 256], None);
+    let alpha = writer.add_grid(1, 1, 257, 256, &[nested], None, Some(ALPHA_URN));
+    writer.add_reference(*b"auxl", alpha, &[grid]);
+    writer.set_primary(grid);
+    refused(&writer.finish());
+}
+
+#[test]
+fn a_view_of_one_tile_repeated() {
+    let tile = picture((0, 0), (512, 512), false, opaque);
+    let mut writer = HeifWriter::new();
+    let id = writer.add_image(&tile.spec());
+    let side = 512 * 64;
+    let grid = writer.add_grid(64, 64, side, side, &[id; 64 * 64], None, None);
+    writer.set_primary(grid);
+    let mut viewer = heifer::Viewer::open(writer.finish()).unwrap();
+    let mut view = |region| viewer.view(region, (64, 64), &heifer::DecodeControl::new());
+    let whole = view(Region::new(0, 0, side, side));
+    assert!(matches!(whole, Err(Error::Invalid(_))), "{whole:?}");
+    view(Region::new(side / 2, side / 2, 600, 600)).unwrap();
+}
