@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::hint::select_unpredictable;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Cancel;
 use crate::inter::{ColMotion, MotionField};
@@ -379,8 +379,10 @@ pub(crate) enum Edges {
 #[derive(Debug, Default)]
 pub(crate) struct FilteredRows<T> {
     planes: [FilteredPlane<T>; 3],
-    /// Those of the slices so far, by their offsets.
-    thresholds: BTreeMap<(i8, i8), Thresholds>,
+    /// Those of the slices so far, by their offsets, then by slice: a picture can have a slice per
+    /// block, and as many rows.
+    by_offsets: BTreeMap<(i8, i8), Arc<Thresholds>>,
+    thresholds: Vec<Arc<Thresholds>>,
     pub(crate) scratch: Vec<T>,
     /// Whether all the lines that can be filtered are, for others that wait, rather than whole rows
     /// of CTBs.
@@ -424,13 +426,14 @@ impl<T: PlaneSample> FilteredRows<T> {
         let done = decoded >= ctx.sps.pic_height_in_luma_samples;
         let disabled = ctx.info.slices.len() == 1 && ctx.info.slices[0].deblocking_disabled;
         let has_no_filter = ctx.pps.transquant_bypass_enabled_flag || ctx.sps.pcm.is_some();
-        for slice in &ctx.info.slices {
-            self.thresholds
+        for slice in ctx.info.slices.iter().skip(self.thresholds.len()) {
+            let of_slice = self
+                .by_offsets
                 .entry(slice.offsets())
-                .or_insert_with(|| Thresholds::new(slice, ctx.sps, ctx.pps));
+                .or_insert_with(|| Arc::new(Thresholds::new(slice, ctx.sps, ctx.pps)));
+            self.thresholds.push(Arc::clone(of_slice));
         }
-        let slices = ctx.info.slices.iter();
-        let thresholds: &Vec<_> = &slices.map(|s| &self.thresholds[&s.offsets()]).collect();
+        let thresholds = &self.thresholds;
         let ctbs = ctx.layout.width as usize;
         let units = ctx.info.w4 * (ctx.sps.ctb_size() / 4) as usize;
         for (c, (plane, state)) in planes.iter_mut().zip(&mut self.planes).enumerate() {
@@ -529,13 +532,13 @@ pub(crate) fn deblock<T: PlaneSample>(
     let has_no_filter = ctx.info.no_filter.iter().any(|&v| v) || !ctx.info.palette.is_empty();
     // A picture can have a slice per block: those of the same offsets share their thresholds.
     let mut by_offsets = BTreeMap::new();
-    for slice in &ctx.info.slices {
-        by_offsets
+    let slices = ctx.info.slices.iter().map(|slice| {
+        let of_slice = by_offsets
             .entry(slice.offsets())
-            .or_insert_with(|| Thresholds::new(slice, ctx.sps, ctx.pps));
-    }
-    let slices = ctx.info.slices.iter();
-    let thresholds: &Vec<_> = &slices.map(|slice| &by_offsets[&slice.offsets()]).collect();
+            .or_insert_with(|| Arc::new(Thresholds::new(slice, ctx.sps, ctx.pps)));
+        Arc::clone(of_slice)
+    });
+    let thresholds: &Vec<_> = &slices.collect();
     let mut jobs = Vec::new();
     for (c, plane) in planes.iter_mut().enumerate() {
         let stride = widths[c] as usize;
@@ -600,7 +603,7 @@ fn deblock_rows<T: PlaneSample, L: Lane>(
     first: u32,
     width: u32,
     ctx: FilterContext<'_>,
-    thresholds: &[&Thresholds],
+    thresholds: &[Arc<Thresholds>],
     has_no_filter: bool,
     vertical: bool,
 ) {
@@ -662,7 +665,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     first: u32,
     w: u32,
     ctx: FilterContext<'_>,
-    thresholds: &[&Thresholds],
+    thresholds: &[Arc<Thresholds>],
     has_no_filter: bool,
 ) {
     let FilterContext {
@@ -1151,7 +1154,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     first: u32,
     cw: u32,
     ctx: FilterContext<'_>,
-    thresholds: &[&Thresholds],
+    thresholds: &[Arc<Thresholds>],
     has_no_filter: bool,
 ) {
     let FilterContext {
