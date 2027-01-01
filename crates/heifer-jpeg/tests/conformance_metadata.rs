@@ -324,6 +324,20 @@ fn extended_xmp_round_trip() {
     assert!(Some(found) == metadata.extended_xmp);
 }
 
+/// Readers look for the name in one place: a file with it elsewhere would lose the extended part.
+#[test]
+fn extended_xmp_named_elsewhere() {
+    let main = String::from_utf8(main_packet()).unwrap();
+    let elsewhere = main.replace(GUID, &"0".repeat(32)) + GUID;
+    for packet in [elsewhere, main.replace("HasExtendedXMP", "Other")] {
+        let mut metadata = Metadata::default();
+        metadata.xmp = Some(packet.into_bytes());
+        metadata.extended_xmp = Some(text(100_000));
+        let result = write(metadata).map(|_| ());
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    }
+}
+
 #[test]
 fn extended_xmp_of_others() {
     let whole = text(100_000);
