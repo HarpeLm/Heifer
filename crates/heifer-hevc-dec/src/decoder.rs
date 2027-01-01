@@ -578,7 +578,7 @@ fn decode_units_with_workspace<'n>(
             recon_state.decode_slice(pic, &header, qp, data)?;
         }
         if !header.dependent_slice_segment_flag {
-            previous = Some(header);
+            previous = Some(header.for_dependent());
         }
     }
     let (pic, recon_state) = state.ok_or(Error::Invalid("no slice in bitstream"))?;
