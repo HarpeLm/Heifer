@@ -1,7 +1,7 @@
 //! Decodes the small AV1 streams of `tests/streams` and compares every sample with the picture
 //! aomdec made from the same stream (`scripts/make-av1-streams.sh`).
 
-use heifer_av1_dec::{CodedFrame, Decoder, NativePicture, Picture};
+use heifer_av1_dec::{CodedFrame, Decoder, Error, NativePicture, Picture, frames};
 use std::path::Path;
 
 fn read(name: &str) -> (Vec<u8>, Vec<u8>) {
@@ -426,6 +426,20 @@ fn intrabc_lossless() {
 #[test]
 fn intrabc_noise() {
     check("intrabc_noise");
+}
+
+#[test]
+fn intra_block_copy_from_what_is_not_decoded() {
+    // A damaged block vector: the samples would be those of an earlier picture.
+    let (mut data, _) = read("intrabc_noise");
+    data[440] ^= 1;
+    let mut decoder = Decoder::new();
+    let result = frames(&data, &[])
+        .unwrap()
+        .iter()
+        .try_for_each(|frame| decoder.decode(frame).map(drop));
+    let error = Error::Invalid("intra block copy from what is not decoded");
+    assert_eq!(result, Err(error));
 }
 
 #[test]
