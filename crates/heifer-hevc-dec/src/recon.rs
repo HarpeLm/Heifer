@@ -2945,6 +2945,12 @@ impl<'a, F> Reconstructor<'a, F> {
         // A dependent segment goes on with the slice before it, and has the same parameters: a new
         // entry would make its start a slice border for the filters.
         if !header.dependent_slice_segment_flag || self.filter_info.slices.is_empty() {
+            // Blocks keep the index of their slice on 16 bits.
+            if self.filter_info.slices.len() > usize::from(u16::MAX) {
+                let error = Error::Unimplemented("more than 65536 slices in a picture");
+                self.error.get_or_insert(error);
+                return;
+            }
             self.filter_info.slices.push(SliceFilterParams {
                 deblocking_disabled: header.slice_deblocking_filter_disabled_flag,
                 beta_offset_div2: header.slice_beta_offset_div2,
