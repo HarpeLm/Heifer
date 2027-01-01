@@ -259,6 +259,13 @@ pub struct SliceHeader {
 }
 
 impl SliceHeader {
+    /// What the dependent segments that follow take from it. Each of them copies it: the entry points,
+    /// up to one per block, are of no use to them.
+    pub(crate) fn for_dependent(mut self) -> Self {
+        self.entry_point_offsets = Vec::new();
+        self
+    }
+
     /// Parses the slice segment header at the start of a slice NAL unit's RBSP.
     ///
     /// `previous` is the last independent slice segment header of the same picture, needed for
