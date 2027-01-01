@@ -137,7 +137,6 @@ pub(crate) fn decode_picture(
     // be missing.
     let (mut ended, mut complete) = (false, false);
     // The components of the scans so far.
-    let mut scanned = 0;
     let mut scans = 0;
     let mut work = FREE_WORK + WORK_PER_BYTE * reader.left() as u64;
     // The data of a scan, kept for the next one.
@@ -174,7 +173,6 @@ pub(crate) fn decode_picture(
                     let cost = SCAN_WORK + scan.blocks(&picture.components);
                     work = work.checked_sub(cost).ok_or(Error::Limits)?;
                 }
-                scanned += scan.parts.len();
                 let decoding = Decoding {
                     reader: &mut reader,
                     clean: &mut clean,
@@ -186,11 +184,7 @@ pub(crate) fn decode_picture(
                 } else {
                     scan.sequential(decoding, &tables, &mut picture.components)?;
                 }
-                complete = if whole {
-                    picture.is_complete()
-                } else {
-                    !progressive && scanned >= picture.components.len()
-                };
+                complete = (whole || !progressive) && picture.is_complete();
                 if complete {
                     break;
                 }
