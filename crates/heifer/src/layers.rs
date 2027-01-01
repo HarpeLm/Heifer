@@ -55,7 +55,8 @@ pub(crate) fn decode_sample(
         let frame = decoder.decode_native_or_skip(stream)?;
         return Ok(frame.map(|frame| Pictures::new(NativeFrame::Hevc(frame))));
     }
-    let mut layers = decoder.decode_layers(stream)?;
+    let wanted: Vec<u8> = [0].into_iter().chain(alpha).chain(views.clone()).collect();
+    let mut layers = decoder.decode_chosen_layers(stream, &wanted)?;
     if layers.is_empty() {
         return Ok(None);
     }
