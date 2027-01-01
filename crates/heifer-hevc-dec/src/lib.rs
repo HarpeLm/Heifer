@@ -26,6 +26,8 @@ pub mod cabac;
 #[doc(hidden)]
 pub mod contexts;
 mod filters;
+#[cfg(test)]
+mod hostile_tests;
 #[doc(hidden)]
 pub mod inter;
 mod inter16;
