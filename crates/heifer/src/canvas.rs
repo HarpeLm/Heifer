@@ -137,13 +137,25 @@ impl Canvas {
     /// Draws what shows of `tiles`, or only some of it once `control` is cancelled. Each pixel is
     /// to be drawn once.
     pub(crate) fn draw(&self, tiles: &[Placed<'_>], threads: usize, control: &DecodeControl) {
-        let count = self.bands.len() * tiles.len();
-        each(count, threads, |index| {
+        // The threads go down a tile together, rather than wait for each other.
+        let bands = |&tile| self.bands_of(tile).map(move |band| (tile, band));
+        let work: Vec<_> = tiles.iter().flat_map(bands).collect();
+        each(work.len(), threads, |index| {
             if !control.is_cancelled() {
-                // The threads go down a tile together, rather than wait for each other.
-                self.draw_band(tiles[index / self.bands.len()], index % self.bands.len());
+                let (tile, band) = work[index];
+                self.draw_band(tile, band);
             }
         });
+    }
+
+    /// The bands that a tile may show in.
+    fn bands_of(&self, (tile, at): Placed<'_>) -> Range<usize> {
+        let source = |y: u32| y.saturating_sub(self.origin.1).min(self.rows.source) as usize;
+        let (start, end) = (source(at.1), source(at.1 + tile.height));
+        if start >= end {
+            return 0..0;
+        }
+        self.rows.goes_to(start) / BAND..self.rows.goes_to(end - 1) / BAND + 1
     }
 
     fn draw_band(&self, (tile, at): Placed<'_>, band: usize) {
