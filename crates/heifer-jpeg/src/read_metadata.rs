@@ -189,7 +189,7 @@ fn join_extended_xmp(mut parts: Vec<ExtendedPart<'_>>, xmp: Option<&[u8]>) -> Op
 }
 
 /// The value of `xmpNote:HasExtendedXMP`, written as an attribute or as an element.
-fn named_packet(xmp: &[u8]) -> Option<&[u8; 32]> {
+pub(crate) fn named_packet(xmp: &[u8]) -> Option<&[u8; 32]> {
     const NAME: &[u8] = b":HasExtendedXMP";
     let at = xmp.windows(NAME.len()).position(|part| part == NAME)?;
     let rest = &xmp[at + NAME.len()..];
