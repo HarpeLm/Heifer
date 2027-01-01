@@ -419,6 +419,7 @@ fn decode_grid_preview(
         file,
         visible.iter().map(|work| work.tile_id),
         depth,
+        options.decode.max_canvas_for::<u8>(),
         control,
         Some(&cache),
     )?;
@@ -622,6 +623,9 @@ fn decode_grid_preview(
             Some(plane) => Ok(plane),
             None => {
                 let options = &options.decode;
+                // The check of the tiles of the image did not count it.
+                let (max_pixels, held) = (options.max_canvas_for::<u8>(), options.max_held::<u8>());
+                check_derived_graph(file, alpha, max_pixels, held, control, Some(&cache))?;
                 let plane =
                     decode_item_in(file, alpha, depth + 1, options, control, InGrid::alpha())?;
                 downscale(&plane, size, options.threads(), control)
