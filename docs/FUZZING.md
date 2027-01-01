@@ -1,6 +1,6 @@
 # Fuzzing
 
-Sixteen fuzz targets run continuously on CI: **13,148+ hours** accumulated so far. They feed damaged and
+Sixteen fuzz targets run continuously on CI: **13,246+ hours** accumulated so far. They feed damaged and
 random files to the parsers, decoders and encoders. A malformed file must return an `Error`, never a
 panic. The crashes found are kept in `fuzz/regressions/` and replayed by the tests.
 
@@ -10,23 +10,23 @@ those declared with `./scripts/fuzz-hours.py --add`. How to run the targets: [CO
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `av1` | 1,414 | 25 | 1,439 |
-| `hevc` | 1,215 | 0 | 1,215 |
-| `decode` | 1,078 | 0 | 1,078 |
-| `container` | 1,076 | 0 | 1,076 |
-| `cabac` | 1,070 | 0 | 1,070 |
-| `parallel` | 1,068 | 0 | 1,068 |
-| `encode` | 1,013 | 0 | 1,013 |
-| `preview` | 949 | 21 | 970 |
-| `gain_map` | 927 | 21 | 949 |
-| `info` | 856 | 20 | 876 |
-| `image_decoder` | 856 | 16 | 872 |
-| `av1_encode` | 864 | 0 | 864 |
-| `webp` | 305 | 0 | 305 |
-| `webp_encode` | 173 | 0 | 173 |
-| `tiff` | 159 | 0 | 159 |
-| `png` | 107 | 0 | 107 |
-| `jpeg` | 9 | 0 | 9 |
-| `jpeg_encode` | 9 | 0 | 9 |
-| **Total** | **13,149** | **104** | **13,253** |
+| `av1` | 1,419 | 25 | 1,444 |
+| `hevc` | 1,225 | 0 | 1,225 |
+| `decode` | 1,083 | 0 | 1,083 |
+| `container` | 1,081 | 0 | 1,081 |
+| `cabac` | 1,075 | 0 | 1,075 |
+| `parallel` | 1,073 | 0 | 1,073 |
+| `encode` | 1,018 | 0 | 1,018 |
+| `preview` | 954 | 21 | 975 |
+| `gain_map` | 932 | 21 | 954 |
+| `info` | 861 | 20 | 881 |
+| `image_decoder` | 861 | 16 | 876 |
+| `av1_encode` | 869 | 0 | 869 |
+| `webp` | 315 | 0 | 315 |
+| `webp_encode` | 178 | 0 | 178 |
+| `tiff` | 164 | 0 | 164 |
+| `png` | 112 | 0 | 112 |
+| `jpeg` | 14 | 0 | 14 |
+| `jpeg_encode` | 14 | 0 | 14 |
+| **Total** | **13,247** | **104** | **13,351** |
 <!-- fuzz-hours:end -->
