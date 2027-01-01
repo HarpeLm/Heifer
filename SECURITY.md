@@ -35,6 +35,8 @@ In scope:
     data. Its alpha plane and its gain map each have the same limits;
   - `decode_all` holds at most 3 × `max_pixels` of images and one more, and decodes at most 6 ×;
   - an AV1 image codes at most 4 times its size, over all its layers;
+  - a view of a `Viewer` decodes at most 3 × 2^28 pixels, and each of its parts has the limits above;
+  - the layers of a video picture (alpha plane, other views) are at most 4 × `max_pixels` together;
   - an image sequence holds at most 4 × `max_pixels` of frames waiting for display, and an edit
     list makes it decode at most 65,536 frames more than it stores and shows;
   - the data of one item, read from a file or reader, is at most twice the file size.
