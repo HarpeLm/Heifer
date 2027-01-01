@@ -360,10 +360,15 @@ impl NativeFrame {
         }
     }
 
-    /// Its number of pixels.
+    /// The number of pixels that it holds, those cropped included.
     pub(crate) fn pixels(&self) -> u64 {
-        let (view, ..) = self.view_at(0);
-        u64::from(view.width()) * u64::from(view.height())
+        let (width, height) = match self {
+            Self::U8(f) => (f.widths[0], f.heights[0]),
+            Self::U16(f) => (f.widths[0], f.heights[0]),
+            #[cfg(feature = "heic")]
+            Self::Hevc(picture) => picture.coded_size(),
+        };
+        u64::from(width) * u64::from(height)
     }
 
     /// Like [`frame_view_to_rgba_sized`].
