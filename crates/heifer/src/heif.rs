@@ -1063,11 +1063,14 @@ pub(crate) fn check_derived_graph(
     Ok(total)
 }
 
-/// Rejects like [`check_derived_graph`] the tiles that a part of a grid needs.
+/// Rejects like [`check_derived_graph`] the tiles that a part of a grid needs. Plain tiles count
+/// against the default limit, for a part of a photo larger than `max_pixels` to decode, and those
+/// made of other images against `max_pixels`.
 pub(crate) fn check_tiles(
     file: &HeifFile<'_>,
     tiles: impl Iterator<Item = ItemId>,
     depth: u32,
+    max_pixels: u64,
     control: Option<&DecodeControl>,
     cache: Option<&HevcConfigCache>,
 ) -> Result<(), Error> {
@@ -1075,13 +1078,13 @@ pub(crate) fn check_tiles(
     let cache = cache.or(own_cache.as_ref()).expect("cache initialized");
     let alphas = alpha_planes(file);
     let mut memo = HashMap::new();
-    let mut total = Cost::default();
+    let (mut total, mut nested) = (Cost::default(), Cost::default());
     for tile in tiles {
         for item in [Some(tile), alphas.get(&tile).copied()]
             .into_iter()
             .flatten()
         {
-            total.add(derived_cost(
+            let cost = derived_cost(
                 file,
                 item,
                 depth + 1,
@@ -1090,9 +1093,14 @@ pub(crate) fn check_tiles(
                 &mut memo,
                 control,
                 cache,
-            )?);
+            )?;
+            total.add(cost);
+            if !file.referenced_items(item, b"dimg").is_empty() {
+                nested.add(cost);
+            }
         }
     }
+    nested.check(file, max_pixels)?;
     total.check(file, MAX_PIXELS)
 }
 
@@ -2783,6 +2791,12 @@ fn decode_region_at<S: Sample>(
             hevc_cache: Some(&cache),
             ..InGrid::default()
         };
+        // An alpha plane, which the check of the tiles of the image did not count.
+        if depth > 0 {
+            let max_pixels = options.max_canvas_for::<S>();
+            let max_held = options.max_held::<S>();
+            check_derived_graph(file, id, max_pixels, max_held, control, Some(&cache))?;
+        }
         let full = decode_item_in::<S>(file, id, depth, options, control, within)?;
         return Ok(full.crop(region.x, region.y, region.width, region.height));
     };
@@ -2798,6 +2812,7 @@ fn decode_region_at<S: Sample>(
         file,
         plan.tile_ids.iter().copied(),
         depth,
+        max_pixels,
         control,
         Some(&cache),
     )?;
