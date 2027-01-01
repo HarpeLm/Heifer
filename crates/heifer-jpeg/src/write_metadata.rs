@@ -1,5 +1,6 @@
 //! Writing of the segments before the image.
 
+use crate::read_metadata::named_packet;
 use crate::write_md5::md5;
 use crate::{Density, DensityUnit, Error, Metadata};
 
@@ -129,8 +130,8 @@ fn write_xmp(out: &mut Vec<u8>, metadata: &Metadata) -> Result<(), Error> {
         .collect();
     let made;
     let packet = if let Some(packet) = packet {
-        let mut places = packet.windows(name.len());
-        if !places.any(|place| place == name.as_bytes()) {
+        // Elsewhere in the packet, readers would not see it.
+        if named_packet(packet).is_none_or(|named| named != name.as_bytes()) {
             return Err(Error::InvalidInput(
                 "the XMP packet does not name its extended part",
             ));
