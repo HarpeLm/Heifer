@@ -30,6 +30,17 @@
 - **Faster HDR photos (`heifer`)**: `decode_hdr` computes the light on several threads, and reads the curves from tables. On ten threads of an Apple M5, a 12-megapixel iPhone photo takes 26 ms instead of 85, and a 33-megapixel 10-bit photo without a gain map 26 instead of 122.
 - The repository moves to <https://github.com/memsafe-codecs/Heifer>, and the in-browser converter to <https://memsafe-codecs.github.io/Heifer/>.
 
+**Security**
+
+Ways for a small crafted file to make a decode very expensive or its result wrong, found by an audit before this release. All of them were in 1.12.1.
+
+- **Regions and previews (`heifer`)**: the alpha plane of a grid could escape the limits on the pixels and images decoded: a region of one pixel took 10 s for a file of 2 KB, and could take hours. Tiles made of other images are now held to `Options::max_pixels` there, as in whole images.
+- **Damaged AV1 pictures (`heifer-av1-dec`)**: intra block copy could read samples that were not decoded yet, on one thread those of an earlier picture of the same decoder. Such pictures are now refused.
+- **HEVC pictures of very many slices (`heifer-hevc-dec`)**: the time grew with the square of their number, up to a minute for 13 MB. It no longer does, and pictures of more than 65,536 slices are refused.
+- **HEVC bit depths over 16 (`heifer-hevc-dec`)**: a video parameter set could ask for up to 23, which panicked with overflow checks and gave a wrong picture without. They are now refused.
+- **JPEG strips of TIFF files (`heifer-tiff`)**: one that held the same component several times passed for complete, with the others at zero. It is now an error.
+- **Cancelling `decode_hdr` (`heifer`)**: this had no effect while the gain map of an Apple photo was decoded.
+
 **Fixed**
 
 - **Extreme colours in 16 bits (`heifer`)**: in limited range, some colours far outside RGB came out wrong instead of being clipped, or panicked with overflow checks.
