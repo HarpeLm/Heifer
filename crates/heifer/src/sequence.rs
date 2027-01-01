@@ -698,9 +698,10 @@ pub(crate) struct Pictures {
 }
 
 impl Pictures {
-    /// Those of all views.
+    /// Those of all views, and of the alpha plane.
     pub(crate) fn pixels(&self) -> u64 {
         let pictures = std::iter::once(&self.main).chain(&self.views);
+        let pictures = pictures.chain(&self.alpha);
         pictures.map(NativeFrame::pixels).sum()
     }
 
@@ -1683,5 +1684,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn alpha_planes_of_waiting_frames_are_counted() {
+        const FRAMES: usize = 64;
+        let video = |side| {
+            let frames = vec![Image::filled(side, side, 8, [30, 60, 90, 255]); FRAMES];
+            let bytes = crate::encode_sequence(&frames, &[0.1; FRAMES], &Default::default());
+            let bytes = bytes.unwrap();
+            let track = main_track(&bytes).unwrap().unwrap();
+            (bytes, track)
+        };
+        let ((mut bytes, mut main), (more, mut alpha)) = (video(16), video(256));
+        for sample in &mut alpha.samples {
+            sample.offset += bytes.len() as u64;
+        }
+        bytes.extend(more);
+        // The last sample is shown first.
+        let whole = 1_000_000;
+        for sample in &mut main.samples[..FRAMES - 1] {
+            sample.composition_offset = 2 * whole;
+        }
+        main.edits.clear();
+        let max_pixels = 1 << 16;
+        let options = Options::new()
+            .with_max_threads(1)
+            .with_max_pixels(max_pixels);
+        let mut frames = TrackFrames::new(&bytes[..], main, false, &options, None, false).unwrap();
+        let config = TrackConfig::from_track(&alpha, "alpha").unwrap();
+        let decoder = new_sequence_decoder(&config, max_pixels, 1, None).unwrap();
+        frames.alpha = Some((alpha, decoder));
+        let first = frames.next().unwrap();
+        let held: u64 = (frames.pending.iter())
+            .filter_map(|(_, p)| p.as_ref()?.alpha.as_ref())
+            .map(NativeFrame::pixels)
+            .sum();
+        assert!(first.is_err() && held <= 5 * max_pixels, "{held}");
     }
 }
