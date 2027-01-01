@@ -33,7 +33,7 @@ use heifer_isobmff::boxes::Property;
 use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
-    DecodeControl, Error, Exif, Options, Region, Sample, decode_item_controlled, decode_item_with,
+    DecodeControl, Error, Exif, Options, Region, Sample, decode_item_controlled,
     decode_region_item, format, item_info, metadata::apple_headroom,
 };
 
@@ -504,7 +504,7 @@ pub(crate) fn read_gain_map_from_file(
     if let Some(map) = iso21496::read_gain_map(file, options)? {
         return Ok(Some(map));
     }
-    Ok(gain_map(file, options)?.map(|(map, _)| map))
+    Ok(gain_map(file, options, None)?.map(|(map, _)| map))
 }
 
 /// Decodes an ISO 21496-1 or Apple gain-mapped image, or an image with a PQ or HLG transfer, in
@@ -649,7 +649,7 @@ fn decode_without_iso<S: Sample>(
     if let Some(c) = control {
         c.check()?;
     }
-    let gain = optional(gain_map(file, map_options), &mut failed)?.flatten();
+    let gain = optional(gain_map(file, map_options, control), &mut failed)?.flatten();
     let gain = gain.map(|(mut g, apple_limit)| {
         let limit = if max_headroom == APPLE_MAX_HEADROOM {
             apple_limit
@@ -667,6 +667,9 @@ fn decode_without_iso<S: Sample>(
         .flat_map(|g| (0..w).map(|x| between(x0 + x, full_w, g.width)))
         .collect();
     let data = linear_rows((w, h), options.threads(), |y, out| {
+        if let Some(c) = control {
+            c.check()?;
+        }
         let start = y as usize * w as usize * 4;
         let pixels = sdr.data[start..start + w as usize * 4].chunks_exact(4);
         let linear = pixels.map(|px| linearizer.apply([px[0], px[1], px[2]].map(S::to_u16)));
@@ -695,7 +698,11 @@ fn decode_without_iso<S: Sample>(
 }
 
 /// The Apple gain map of the primary image, and the headroom up to which ImageIO applies it.
-fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<(GainMap, f32)>, Error> {
+fn gain_map(
+    file: &HeifFile<'_>,
+    options: &Options,
+    control: Option<&DecodeControl>,
+) -> Result<Option<(GainMap, f32)>, Error> {
     let primary = file.primary_id;
     let mut aux_items = file.referencing_items(primary, b"auxl").into_iter();
     let found = aux_items.try_fold(None, |found, aux| -> Result<_, Error> {
@@ -731,7 +738,7 @@ fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<(GainMap, f
         (apple_headroom(m33, m48), limit)
     };
 
-    let image = decode_item_with::<u16>(file, aux, 0, options)?;
+    let image = decode_item_controlled::<u16>(file, aux, 0, options, control)?;
     if image.width == 0 || image.height == 0 {
         return Err(Error::Invalid("gain map size is zero"));
     }
