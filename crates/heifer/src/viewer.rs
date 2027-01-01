@@ -11,8 +11,8 @@ use crate::control::ControlExt as _;
 use crate::preview::fit_dimensions;
 use crate::{
     Damage, DecodeControl, Error, Image, ImageInfo, Options, Region, alpha_item, check_size,
-    decode_srgb_item_controlled, decode_thumbnail_srgb_rgba8, format, grid_region_plan,
-    grid_tiles_cached, grid_transforms, item_info,
+    check_tiles, decode_srgb_item_controlled, decode_thumbnail_srgb_rgba8, format,
+    grid_region_plan, grid_tiles_cached, grid_transforms, item_info,
 };
 
 /// Default budget of the parts kept: 67 megapixels.
@@ -178,6 +178,17 @@ impl Viewer {
         }
 
         let file = format::heif(&self.bytes)?;
+        if !whole {
+            // Each part has its own limits, and a file can name one tile for all of them.
+            let shown = Region::new(x, y, w, h);
+            let alpha = alpha_item(&file, file.primary_id)?;
+            for id in std::iter::once(file.primary_id).chain(alpha) {
+                let tiles = grid_region_plan(&file, id, shown)?.map(|plan| plan.tile_ids);
+                let tiles = tiles.unwrap_or_default().into_iter();
+                let max_pixels = self.options.max_canvas_for::<u8>();
+                check_tiles(&file, tiles, 0, max_pixels, Some(control), None)?;
+            }
+        }
         let workers = threads.min(missing.len());
         let options = self.options.with_max_threads(threads / workers);
         let damage = Damage::new(Some(control));
