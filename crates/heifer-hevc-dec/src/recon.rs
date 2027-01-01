@@ -2742,6 +2742,11 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
     /// Filters what can be once the row of CTBs `ctb_y` is decoded, and gives it to those that wait.
     fn publish_row(&mut self, ctb_y: u32, rows: &mut filters::FilteredRows<F::Sample>) {
+        // The picture will be refused. Blocks left out hold what the memory had before: samples of
+        // another picture, maybe of more bits than the filters take.
+        if self.error.is_some() {
+            return;
+        }
         if let Some(publisher) = &mut self.publisher {
             let decoded = (ctb_y + 1) * self.sps.ctb_size();
             publisher.motion(decoded, &self.filter_info);
