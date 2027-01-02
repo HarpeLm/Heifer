@@ -745,7 +745,10 @@ fn lossless_metadata_remux_preserves_pixels_across_single_grid_and_sequence() {
 #[cfg(feature = "avif-encoder")]
 #[test]
 fn region_and_metadata_remux_work_on_avif() {
-    use heifer::{EncodeCodec, EncodeOptions, decode, decode_region, encode_rgba8, read_metadata};
+    use heifer::{
+        EncodeCodec, EncodeOptions, MetadataAction, MetadataPatch, Region, decode, decode_region,
+        encode_rgba8, read_metadata, remux_metadata,
+    };
 
     let mut data = Vec::with_capacity(64 * 48 * 4);
     for i in 0..64 * 48 {
