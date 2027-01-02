@@ -39,6 +39,11 @@ fuzz_target!(|data: &[u8]| {
                 let _ = frame;
             }
         }
+        if let Ok(views) = heifer::decode_sequence_views_with_options(data, &options) {
+            for frame in views.take(4) {
+                let _ = frame;
+            }
+        }
     }
     if let Ok(Some(block)) = heifer::read_iptc(data) {
         let _ = heifer::Iptc::parse(&block).map(|i| (i.caption(), i.keywords()));
