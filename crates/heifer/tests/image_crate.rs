@@ -229,11 +229,16 @@ fn encoder_stores_icc_and_exif() {
         .write_image(img.as_raw(), 16, 16, image::ExtendedColorType::Rgba8)
         .unwrap();
 
-    let meta = heifer::read_metadata(&heic).unwrap();
-    assert_eq!(meta.icc_profile.as_deref(), Some(&b"fake icc"[..]));
-    // Stored without the prefix, with the orientation reset to upright: the file rotates it.
-    assert_eq!(meta.exif_fields().unwrap().orientation(), Some(1));
-    assert_eq!(meta.exif.unwrap().len(), exif.len());
+    #[cfg(feature = "metadata")]
+    {
+        let meta = heifer::read_metadata(&heic).unwrap();
+        assert_eq!(meta.icc_profile.as_deref(), Some(&b"fake icc"[..]));
+        // Stored without the prefix, with the orientation reset to upright: the file rotates it.
+        assert_eq!(meta.exif_fields().unwrap().orientation(), Some(1));
+        assert_eq!(meta.exif.unwrap().len(), exif.len());
+    }
+    #[cfg(not(feature = "metadata"))]
+    let _ = exif;
 
     // And read back through the decoder.
     let mut decoder = heifer::image_crate::HeifDecoder::new(&heic[..]).unwrap();
@@ -419,6 +424,7 @@ fn profiles_of_other_colour_spaces_are_ignored() {
         img.write_with_encoder(encoder).unwrap();
         let written = file.windows(4).any(|w| w == space);
         assert_eq!(written, kept);
+        #[cfg(feature = "metadata")]
         assert_eq!(
             heifer::read_metadata(&file).unwrap().icc_profile.is_some(),
             kept
@@ -427,10 +433,14 @@ fn profiles_of_other_colour_spaces_are_ignored() {
         if kept {
             let at = file.windows(4).position(|w| w == space).unwrap();
             file[at..at + 4].copy_from_slice(b"CMYK");
+            #[cfg(feature = "metadata")]
             assert_eq!(heifer::read_metadata(&file).unwrap().icc_profile, None);
-            let image = heifer::decode_srgb_rgba8(&file, &heifer::Options::default()).unwrap();
-            let stored = heifer::decode_rgba8(&file, &heifer::Options::default()).unwrap();
-            assert_eq!(image, stored);
+            #[cfg(feature = "color")]
+            {
+                let image = heifer::decode_srgb_rgba8(&file, &heifer::Options::default()).unwrap();
+                let stored = heifer::decode_rgba8(&file, &heifer::Options::default()).unwrap();
+                assert_eq!(image, stored);
+            }
         }
     }
 }
