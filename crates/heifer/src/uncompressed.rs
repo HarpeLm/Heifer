@@ -2,7 +2,7 @@
 //!
 //! Supports unsigned, signed, and floating-point components (1 to 16 bits, plus 32-bit float),
 //! big- and little-endian byte order, block packing (`block_size`), generic compression (`cmpC`:
-//! `brot`, `defl`, `zlib`), component/pixel/mixed/row/tile-component interleave, tiles, and chroma
+//! `defl`, `zlib`), component/pixel/mixed/row/tile-component interleave, tiles, and chroma
 //! subsampling.
 
 use crate::color::{ColorParams, effective_rgb_depth, frame_view_to_rgba_sized_with_transfer};
@@ -199,43 +199,6 @@ fn unsupported(reason: &str) -> Error {
     Error::Unsupported(format!("uncompressed image {reason}"))
 }
 
-/// Collects at most `limit` bytes: the first one over it is an error, which stops the
-/// decompression.
-#[cfg(feature = "unci-compression")]
-struct Bounded {
-    bytes: Vec<u8>,
-    limit: usize,
-    /// A write was refused.
-    full: bool,
-}
-
-#[cfg(feature = "unci-compression")]
-impl Bounded {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-            full: false,
-        }
-    }
-}
-
-#[cfg(feature = "unci-compression")]
-impl std::io::Write for Bounded {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
-            self.full = true;
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn decompress_cmpc(
     file: &HeifFile<'_>,
     id: ItemId,
@@ -255,6 +218,9 @@ fn decompress_cmpc(
     } else {
         return Err(Error::Invalid("truncated `cmpC` property"));
     };
+    if compression_type == b"brot" {
+        return Err(unsupported("with Brotli compression"));
+    }
     #[cfg(feature = "unci-compression")]
     {
         let out = match compression_type {
@@ -266,15 +232,6 @@ fn decompress_cmpc(
                     _ => Error::Invalid("invalid deflate payload in `unci` item"),
                 })?
             }
-            b"brot" => {
-                let mut out = Bounded::new(max_output);
-                let result = brotli_decompressor::BrotliDecompress(&mut &raw[..], &mut out);
-                if out.full {
-                    return Err(unsupported("exceeds decompressed size limit"));
-                }
-                result.map_err(|_| Error::Invalid("invalid brotli payload in `unci` item"))?;
-                out.bytes
-            }
             _ => return Err(unsupported("with unknown generic compression type")),
         };
         Ok(Some(out))
@@ -283,7 +240,7 @@ fn decompress_cmpc(
     {
         let _ = (raw, max_output);
         match compression_type {
-            b"defl" | b"zlib" | b"brot" => Err(unsupported(
+            b"defl" | b"zlib" => Err(unsupported(
                 "compressed `unci` items require the `unci-compression` feature",
             )),
             _ => Err(unsupported("with unknown generic compression type")),
@@ -1199,21 +1156,4 @@ fn color_params_and_transfer(
             },
             None,
         )))
-}
-
-#[cfg(all(test, feature = "unci-compression"))]
-mod tests {
-    use super::Bounded;
-    use std::io::Write as _;
-
-    #[test]
-    fn the_first_byte_over_the_limit_is_refused() {
-        let mut out = Bounded::new(4);
-        out.write_all(&[1, 2, 3]).unwrap();
-        out.write_all(&[4]).unwrap();
-        assert!(!out.full);
-        out.write_all(&[5]).unwrap_err();
-        assert!(out.full);
-        assert_eq!(out.bytes, [1, 2, 3, 4]);
-    }
 }
