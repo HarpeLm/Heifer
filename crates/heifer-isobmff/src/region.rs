@@ -530,6 +530,199 @@ mod tests {
             RegionItem::parse(&[0, 0, 0, 1, 0, 1, 1, 9], &[]).is_err(),
             "unknown type"
         );
+        // Closed polygon needs >= 3 points; polyline needs >= 2.
+        assert!(matches!(
+            RegionItem::parse(
+                &[
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    10,
+                    1,
+                    kind::POLYGON,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    1
+                ],
+                &[]
+            ),
+            Err(Error::InvalidBox {
+                reason: "too few polygon points",
+                ..
+            })
+        ));
+        assert!(matches!(
+            RegionItem::parse(
+                &[0, 0, 0, 10, 0, 10, 1, kind::POLYLINE, 0, 1, 0, 0, 0, 0],
+                &[]
+            ),
+            Err(Error::InvalidBox {
+                reason: "too few polygon points",
+                ..
+            })
+        ));
+        assert!(
+            RegionItem::parse(
+                &[
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    10,
+                    1,
+                    kind::POLYLINE,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    1
+                ],
+                &[]
+            )
+            .is_ok()
+        );
+        // Polygon claiming more points than remaining bytes (16-bit and 32-bit fields).
+        assert!(matches!(
+            RegionItem::parse(
+                &[
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    10,
+                    1,
+                    kind::POLYGON,
+                    0,
+                    4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    1,
+                    0,
+                    2,
+                    0,
+                    2
+                ],
+                &[]
+            ),
+            Err(Error::InvalidBox {
+                reason: "more polygon points than data",
+                ..
+            })
+        ));
+        assert!(matches!(
+            RegionItem::parse(
+                &[
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    10,
+                    0,
+                    0,
+                    0,
+                    10,
+                    1,
+                    kind::POLYGON,
+                    0,
+                    0,
+                    0,
+                    4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    2
+                ],
+                &[]
+            ),
+            Err(Error::InvalidBox {
+                reason: "more polygon points than data",
+                ..
+            })
+        ));
+        // Inline mask rejects zero width or zero height.
+        let inline = |w: u16, h: u16| {
+            [
+                &[0, 0, 0, 10, 0, 10, 1, kind::INLINE_MASK, 0, 0, 0, 0][..],
+                &w.to_be_bytes(),
+                &h.to_be_bytes(),
+                &[0, 0],
+            ]
+            .concat()
+        };
+        assert!(matches!(
+            RegionItem::parse(&inline(0, 4), &[]),
+            Err(Error::InvalidBox {
+                reason: "empty inline mask",
+                ..
+            })
+        ));
+        assert!(matches!(
+            RegionItem::parse(&inline(4, 0), &[]),
+            Err(Error::InvalidBox {
+                reason: "empty inline mask",
+                ..
+            })
+        ));
+        // mask_bit checks y == height as well as x == width.
+        let mask = &sample().regions[6];
+        assert_eq!(mask.mask_bit(0, 3), None);
+    }
+
+    #[test]
+    fn encode_picks_16bit_or_32bit_at_exact_bounds() {
+        let mut item = RegionItem {
+            reference_width: 32767,
+            reference_height: 100,
+            regions: vec![Geometry::Point { x: -32768, y: 0 }],
+        };
+        assert_eq!(item.encode().unwrap()[1], 0);
+        item.reference_width = 32768;
+        assert_eq!(item.encode().unwrap()[1], 1);
+        item.reference_width = 100;
+        item.regions = vec![Geometry::Point { x: -32769, y: 0 }];
+        assert_eq!(item.encode().unwrap()[1], 1);
     }
 
     #[test]
