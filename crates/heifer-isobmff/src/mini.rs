@@ -435,4 +435,91 @@ mod tests {
         assert!(HeifFile::parse(&file(b"avif", &[0xC0; 64])).is_err());
         assert!(HeifFile::parse(&file(b"abcd", &[0; 64])).is_err());
     }
+
+    #[test]
+    fn implicit_brands_orientations_and_compressed_metadata() {
+        // Check orientations 2, 3 and 8 directly.
+        assert_eq!(super::orientation_transforms(2), (0, Some(false)));
+        assert_eq!(super::orientation_transforms(3), (2, None));
+        assert_eq!(super::orientation_transforms(8), (1, None));
+
+        // Minimal image with implicit codec from minor_version (heic and avif) and compressed EXIF.
+        let make_content = |large_config: bool, config: &[u8]| {
+            let config_bits = if large_config { 12 } else { 3 };
+            let fields = vec![
+                (0, 2),                       // version 0
+                (0, 1),                       // explicit_codec = false
+                (0, 1),                       // float = false
+                (0, 1),                       // full_range = false
+                (0, 1),                       // has_alpha = false
+                (0, 1),                       // explicit_cicp = false
+                (0, 1),                       // has_hdr = false
+                (0, 1),                       // has_icc = false
+                (1, 1),                       // has_exif = true
+                (0, 1),                       // has_xmp = false
+                (1, 2),                       // 4:2:0
+                (1, 3),                       // orientation 2
+                (0, 1),                       // large = false
+                (7, 7),                       // width = 8
+                (7, 7),                       // height = 8
+                (0, 2),                       // chroma loc
+                (0, 1),                       // 8-bit
+                (0, 1),                       // large_metadata = false
+                (u32::from(large_config), 1), // large_config
+                (0, 1),                       // large_data = false
+                (config.len() as u32, config_bits),
+                (3, 15), // data_size = 4 (stored - 1)
+                (1, 1),  // compressed = true (metadata omitted)
+                (3, 10), // exif_size = 4 (stored - 1)
+            ];
+            let mut content = pack(&fields);
+            content.extend_from_slice(config);
+            content.extend_from_slice(b"DATAEXIF");
+            content
+        };
+
+        let mut hvcc = vec![1];
+        hvcc.extend_from_slice(&[0; 22]);
+        let heic_bytes = file(b"heic", &make_content(true, &hvcc));
+        let heic = HeifFile::parse(&heic_bytes).unwrap();
+        assert_eq!(heic.primary_item().unwrap().item_type, FourCC(*b"hvc1"));
+        assert_eq!(heic.exif(1).unwrap(), None);
+        let props: Vec<_> = heic.item_properties(1).unwrap().cloned().collect();
+        assert!(props.contains(&Property::Mirror(false)));
+
+        let av1c = [0x81, 0x08, 0x0C, 0x00];
+        let avif_bytes = file(b"avif", &make_content(false, &av1c));
+        let avif = HeifFile::parse(&avif_bytes).unwrap();
+        assert_eq!(avif.primary_item().unwrap().item_type, FourCC(*b"av01"));
+
+        // Verify hdr_properties parses cclv with primaries+min+max+average and amve/reve/ndwt.
+        let mut hfields = vec![(0b11_1111, 6), (500, 16), (200, 16)];
+        hfields.extend([
+            (100, 16),
+            (200, 16),
+            (300, 16),
+            (400, 16),
+            (500, 16),
+            (600, 16),
+            (700, 16),
+            (800, 16),
+        ]);
+        hfields.extend([(9_000_000, 32), (100, 32)]);
+        hfields.extend([(0b0011_1100, 8)]); // cclv: primaries, min, max, average
+        let mut hbytes = pack(&hfields);
+        // 192 bits (24 bytes) primaries + 3*32 (12 bytes) + 64/8 + 128/8 + 32/8 = 64 bytes
+        hbytes.resize(hbytes.len() + 24 + 12 + 8 + 16 + 4, 0);
+        let mut r = crate::mini::Bits {
+            data: &hbytes,
+            pos: 0,
+        };
+        let props = crate::mini::hdr_properties(&mut r).unwrap();
+        let Property::MasteringDisplayColourVolume(mdcv) = props[1] else {
+            panic!("expected mdcv");
+        };
+        assert_eq!(mdcv.display_primaries, [(100, 200), (300, 400), (500, 600)]);
+        assert_eq!(mdcv.white_point, (700, 800));
+        assert_eq!(mdcv.max_display_mastering_luminance, 9_000_000);
+        assert_eq!(mdcv.min_display_mastering_luminance, 100);
+    }
 }
