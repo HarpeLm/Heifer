@@ -1,10 +1,10 @@
 //! Encoding of WebP files. Their only description of colours is an ICC profile: without one, they
 //! are sRGB.
 
-use heifer_isobmff::is_image_profile;
 use heifer_webp_enc::{AnimationEncoder, Config, SpeedPreset};
 
 use super::{EncodeFormat, EncodeOptions, EncodeSpeed, SEQUENCE_TIMESCALE};
+use crate::format::is_image_profile;
 use crate::metadata::exif_upright;
 use crate::{Error, Image, Metadata};
 
