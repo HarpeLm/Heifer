@@ -78,6 +78,14 @@ jobs:
       - run: cargo test -p heifer --no-default-features --features tiff-encoder
       - run: cargo test -p heifer --no-default-features --features png
       - run: cargo test -p heifer --no-default-features --features png-encoder
+  # No feature of `heifer` brings in a crate that scripts/feature-crates.txt does not list.
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: ./scripts/feature-crates.sh > /tmp/feature-crates.txt
+      - run: diff -u scripts/feature-crates.txt /tmp/feature-crates.txt
   # The oldest supported Rust (`rust-version` in Cargo.toml) still builds everything.
   msrv:
     runs-on: ubuntu-latest
