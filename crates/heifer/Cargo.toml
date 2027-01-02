@@ -14,7 +14,7 @@ categories = ["multimedia::images", "multimedia::encoding", "parser-implementati
 
 [dependencies]
 heifer-core.workspace = true
-heifer-isobmff.workspace = true
+heifer-isobmff = { workspace = true, optional = true }
 heifer-deflate = { workspace = true, optional = true }
 heifer-hevc-dec = { workspace = true, optional = true }
 heifer-av1-dec = { workspace = true, optional = true }
@@ -29,16 +29,24 @@ image = { version = "0.25.8", default-features = false, optional = true }
 
 [features]
 default = []
+# Internal: HEIF/ISOBMFF container support shared by `heic`, `heic-encoder`, `avif` and `avif-encoder`.
+_heif = ["dep:heifer-isobmff"]
+# Colour management (ICC profiles, CICP/nclx primaries, gamut mapping, PQ/HLG tone mapping).
+color = []
+# Metadata parsing and lossless metadata editing (EXIF, XMP, IPTC, regions).
+metadata = []
+# HDR gain maps (Apple and ISO 21496-1) and PQ/HLG linear HDR decoding/encoding.
+hdr = ["color"]
 # Compressed `unci` items (`defl`, `zlib` via `heifer-deflate`).
 unci-compression = ["dep:heifer-deflate"]
 # HEIC decoding (the `heifer-hevc-dec` crate). Without it, no HEVC code is compiled.
-heic = ["dep:heifer-hevc-dec"]
+heic = ["_heif", "dep:heifer-hevc-dec"]
 # HEIC encoding (the `heifer-hevc-enc` crate).
-heic-encoder = ["dep:heifer-hevc-enc"]
+heic-encoder = ["_heif", "dep:heifer-hevc-enc"]
 # AVIF decoding (`av01` items via `heifer-av1-dec`).
-avif = ["dep:heifer-av1-dec"]
+avif = ["_heif", "dep:heifer-av1-dec"]
 # AVIF encoding (`heifer-av1-enc`), chosen with `EncodeOptions::codec`.
-avif-encoder = ["dep:heifer-av1-enc"]
+avif-encoder = ["_heif", "dep:heifer-av1-enc"]
 # WebP decoding (the `heifer-webp-dec` crate).
 webp = ["dep:heifer-webp-dec"]
 # WebP encoding (`heifer-webp-enc`), chosen with `EncodeOptions::codec`.
@@ -57,6 +65,7 @@ jpeg = ["dep:heifer-jpeg"]
 image = ["dep:image"]
 
 [dev-dependencies]
+heifer-isobmff.workspace = true
 heifer-tiff.workspace = true
 heifer-png.workspace = true
 image = { version = "0.25.8", default-features = false, features = ["png"] }
@@ -64,6 +73,14 @@ image = { version = "0.25.8", default-features = false, features = ["png"] }
 [[test]]
 name = "avif_sequence"
 required-features = ["avif"]
+
+[[test]]
+name = "info"
+required-features = ["_heif"]
+
+[[test]]
+name = "uncompressed"
+required-features = ["_heif"]
 
 # Tests of HEIC files need the decoder.
 [[test]]
@@ -85,19 +102,19 @@ required-features = ["heic", "heic-encoder"]
 
 [[test]]
 name = "jpeg_thumbnail"
-required-features = ["heic", "heic-encoder", "jpeg"]
+required-features = ["heic", "heic-encoder", "jpeg", "color", "metadata"]
 
 [[test]]
 name = "color"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "color", "metadata", "hdr"]
 
 [[test]]
 name = "encode"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "metadata", "hdr"]
 
 [[test]]
 name = "reader"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "metadata", "hdr"]
 
 [[test]]
 name = "sequence"
@@ -105,19 +122,19 @@ required-features = ["heic", "heic-encoder"]
 
 [[test]]
 name = "hdr_encode"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "metadata", "hdr"]
 
 [[test]]
 name = "hdr_transfer"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "color", "metadata", "hdr"]
 
 [[test]]
 name = "derived"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "color", "metadata"]
 
 [[test]]
 name = "robustness"
-required-features = ["heic", "heic-encoder"]
+required-features = ["heic", "heic-encoder", "color", "metadata", "hdr"]
 
 [[test]]
 name = "avif_encode"
@@ -153,7 +170,7 @@ required-features = ["heic", "heic-encoder"]
 
 [[example]]
 name = "from_libheif"
-required-features = ["image"]
+required-features = ["heic", "color", "metadata", "image"]
 
 [lints]
 workspace = true
