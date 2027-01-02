@@ -4,12 +4,13 @@
 use std::io::Cursor;
 use std::path::Path;
 
-#[cfg(feature = "heic-encoder")]
+#[cfg(all(feature = "heic-encoder", feature = "color"))]
 use heifer::{Error, ReadError};
 use heifer::{
-    Image, Options, PreviewOptions, decode_preview_rgba8, decode_reader_preview_rgba8,
-    decode_reader_srgb_rgba8, decode_rgba8, decode_srgb_rgba8,
+    Image, Options, PreviewOptions, decode_preview_rgba8, decode_reader_preview_rgba8, decode_rgba8,
 };
+#[cfg(feature = "color")]
+use heifer::{decode_reader_srgb_rgba8, decode_srgb_rgba8};
 
 fn fixture(name: &str) -> Option<Vec<u8>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,6 +45,7 @@ fn reference_downscale(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Image<u8> {
     Image::new(dst_w, dst_h, 8, src.has_alpha, data)
 }
 
+#[cfg(feature = "color")]
 #[test]
 fn decode_reader_srgb_rgba8_matches_slice() {
     for name in [
@@ -63,7 +65,7 @@ fn decode_reader_srgb_rgba8_matches_slice() {
     }
 }
 
-#[cfg(feature = "heic-encoder")]
+#[cfg(all(feature = "heic-encoder", feature = "color"))]
 #[test]
 fn fallback_to_coded_color_returns_coded_pixels_for_unsupported_icc() {
     let mut pixels = Vec::with_capacity(16 * 16 * 4);
@@ -171,8 +173,9 @@ fn preview_decodes_200mp_under_tight_per_tile_pixel_limit() {
     assert!(decode_rgba8(&bytes, &tight).is_err());
 
     // ...but tile-by-tile preview decodes 512x512 tiles directly into a 512px-bounded preview.
-    let preview_opts =
-        PreviewOptions::new(512, 512).with_decode_options(tight.with_fallback_to_coded_color(true));
+    let preview_opts = PreviewOptions::new(512, 512)
+        .with_to_srgb(cfg!(feature = "color"))
+        .with_decode_options(tight.with_fallback_to_coded_color(true));
     let preview = decode_preview_rgba8(&bytes, &preview_opts).unwrap();
     assert_eq!((preview.width, preview.height), (384, 512));
     assert_eq!(preview.data.len(), 384 * 512 * 4);
@@ -184,14 +187,22 @@ fn preview_preserves_alpha_and_never_upscales() {
         return;
     };
     let info = heifer::read_info(&bytes).unwrap();
-    let no_upscale = decode_preview_rgba8(&bytes, &PreviewOptions::new(10_000, 10_000)).unwrap();
+    let no_upscale = decode_preview_rgba8(
+        &bytes,
+        &PreviewOptions::new(10_000, 10_000).with_to_srgb(cfg!(feature = "color")),
+    )
+    .unwrap();
     assert_eq!(
         (no_upscale.width, no_upscale.height),
         (info.width, info.height)
     );
     assert!(no_upscale.has_alpha);
 
-    let small = decode_preview_rgba8(&bytes, &PreviewOptions::new(64, 64)).unwrap();
+    let small = decode_preview_rgba8(
+        &bytes,
+        &PreviewOptions::new(64, 64).with_to_srgb(cfg!(feature = "color")),
+    )
+    .unwrap();
     assert!(small.width <= 64 && small.height <= 64);
     assert!(small.has_alpha);
 }
@@ -206,14 +217,17 @@ fn avif_grid_supports_multithread_and_bounded_preview() {
     let par = decode_rgba8(&bytes, &Options::new()).unwrap();
     assert_eq!(seq, par);
 
-    let preview_opts = PreviewOptions::new(320, 240);
+    let preview_opts = PreviewOptions::new(320, 240).with_to_srgb(cfg!(feature = "color"));
     let preview = decode_preview_rgba8(&bytes, &preview_opts).unwrap();
     let preview_reader = decode_reader_preview_rgba8(Cursor::new(&bytes), &preview_opts).unwrap();
     assert_eq!(preview, preview_reader);
     assert!(preview.width <= 320 && preview.height <= 240);
 
-    let full_srgb = decode_srgb_rgba8(&bytes, &Options::new()).unwrap();
-    let expected = reference_downscale(&full_srgb, preview.width, preview.height);
+    #[cfg(feature = "color")]
+    let full = decode_srgb_rgba8(&bytes, &Options::new()).unwrap();
+    #[cfg(not(feature = "color"))]
+    let full = par;
+    let expected = reference_downscale(&full, preview.width, preview.height);
     assert_eq!(preview.data, expected.data);
 }
 
@@ -288,7 +302,13 @@ fn single_preview_is_the_mean_of_the_picture() {
     }
     // A picture cut short has no preview.
     let cut = &bytes[..bytes.len() - 100];
-    assert!(decode_preview_rgba8(cut, &PreviewOptions::new(97, 0)).is_err());
+    assert!(
+        decode_preview_rgba8(
+            cut,
+            &PreviewOptions::new(97, 0).with_to_srgb(cfg!(feature = "color"))
+        )
+        .is_err()
+    );
 }
 
 #[cfg(feature = "heic-encoder")]
