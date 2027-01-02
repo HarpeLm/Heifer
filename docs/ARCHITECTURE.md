@@ -116,13 +116,13 @@ features are:
 | `heic` | HEIC/`.heics` decoding | `heifer-hevc-dec` |
 | `encoder` | HEIC/`.heics` encoding | `heic`, `heifer-hevc-enc` |
 | `avif` | AVIF/`.avis` decoding | `heifer-av1-dec` |
-| `avif-encoder` | AVIF encoding via `EncodeOptions::codec` | `encoder`, `avif`, `heifer-av1-enc` |
+| `avif-encoder` | AVIF encoding via `EncodeOptions::codec` | `avif`, `heifer-av1-enc` |
 | `webp` | WebP decoding, still and animated | `heifer-webp-dec` |
-| `webp-encoder` | WebP encoding via `EncodeOptions::codec` | `encoder`, `webp`, `heifer-webp-enc` |
+| `webp-encoder` | WebP encoding via `EncodeOptions::codec` | `webp`, `heifer-webp-enc` |
 | `tiff` | TIFF and BigTIFF decoding | `heifer-tiff` |
-| `tiff-encoder` | TIFF encoding via `EncodeOptions::codec` | `encoder`, `tiff` |
+| `tiff-encoder` | TIFF encoding via `EncodeOptions::codec` | `tiff` |
 | `png` | PNG and APNG decoding | `heifer-png` |
-| `png-encoder` | PNG and APNG encoding via `EncodeOptions::codec` | `encoder`, `png` |
+| `png-encoder` | PNG and APNG encoding via `EncodeOptions::codec` | `png` |
 | `image` | `image` crate decoder, encoder and `image::open` hooks | `image` 0.25 |
 | `unci-compression` | compressed `unci` items (`defl`, `zlib`, `brot`) | `miniz_oxide`, `brotli-decompressor` |
 
