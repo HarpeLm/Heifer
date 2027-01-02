@@ -8,7 +8,7 @@
 //! let rgba: Vec<u8> = image.to_rgba8();
 //! println!("{}x{}, alpha: {}", image.width, image.height, image.has_alpha);
 //!
-//! # #[cfg(feature = "encoder")]
+//! # #[cfg(feature = "heic-encoder")]
 //! # {
 //! let heic = heifer::encode(&image, &heifer::EncodeOptions::default()).unwrap();
 //! std::fs::write("copy.heic", heic).unwrap();
@@ -23,8 +23,8 @@
 //! ```
 //!
 //! This crate ties together the ISOBMFF container (`heifer_isobmff`), the HEVC decoder
-//! (`heifer_hevc_dec` with the default `heic` feature), the AV1 decoder (`heifer_av1_dec` with the default `avif` feature), and
-//! the HEVC encoder (`heifer_hevc_enc` with the default `encoder` feature).
+//! (`heifer_hevc_dec` with the `heic` feature), the AV1 decoder (`heifer_av1_dec` with the `avif`
+//! feature), and the HEVC encoder (`heifer_hevc_enc` with the `heic-encoder` feature).
 //!
 //! ## Quick API & `libheif-rs` map
 //!
@@ -45,13 +45,15 @@
 //!
 //! ## Features
 //!
-//! - `heic` *(default)*: enables HEIC and `.heics` decoding via `heifer_hevc_dec`. Without it, no
+//! No codec feature is enabled by default (`default = []`); enable the formats you need.
+//!
+//! - `heic`: enables HEIC and `.heics` decoding via `heifer_hevc_dec`. Without it, no
 //!   HEVC code is compiled, and decoding a HEIC file is [`Error::Unsupported`].
-//! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`, and `heic`.
-//! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
+//! - `heic-encoder`: enables HEIC and `.heics` encoding via `heifer_hevc_enc`.
+//! - `avif`: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
 //! - `avif-encoder`: enables AVIF encoding via `heifer_av1_enc`, chosen with
-//!   `EncodeOptions::with_codec` (still images and sequences, 4:2:0 to lossless, with alpha);
-//!   implies `avif`, without enabling `encoder` or any HEVC code.
+//!   `EncodeOptions::with_codec` (still images and sequences, 4:2:0 to lossless, with alpha),
+//!   without enabling `heic-encoder` or any HEVC code.
 //! - `webp`: enables WebP decoding via `heifer_webp_dec`: lossy, lossless, alpha and animation.
 //!   The functions that take a whole file read WebP too, except those about what only HEIF has
 //!   (regions, thumbnails, auxiliary images, gain maps, HDR, lossless metadata edits), which
@@ -60,7 +62,7 @@
 //!   The `image` hooks leave WebP to `image` itself.
 //! - `webp-encoder`: enables WebP encoding via `heifer_webp_enc`, chosen with
 //!   `EncodeOptions::with_codec` (stills and animations, lossy 4:2:0 or lossless, with alpha and
-//!   metadata); implies `webp`, without enabling `encoder` or any HEVC code.
+//!   metadata), without enabling `heic-encoder` or any HEVC code.
 //! - `tiff`: enables TIFF and BigTIFF decoding via `heifer_tiff`, in the same functions as WebP.
 //!   Integer samples keep up to 16 bits, and floating-point ones become 16-bit. [`decode_all`]
 //!   gives every page, reduced-size copies included, and the other functions the first one. CMYK
@@ -68,26 +70,25 @@
 //!   leaves out. The orientation is left to the caller too. For files larger than the memory, and
 //!   for regions, use `heifer_tiff::Decoder`.
 //! - `tiff-encoder`: enables lossless TIFF encoding, chosen with `EncodeOptions::with_codec`
-//!   (stills of 8 or 16 bits, with alpha and metadata); implies `tiff`, without enabling `encoder`
-//!   or any HEVC code.
+//!   (stills of 8 or 16 bits, with alpha and metadata), without enabling `heic-encoder` or any
+//!   HEVC code.
 //! - `png`: enables PNG and APNG decoding via `heifer_png`, in the same functions as WebP. An
 //!   animation is a sequence, and the still image is the one of viewers without support for them.
 //!   Colours follow the `cICP` chunk if its code points are known, else the ICC profile, else they
 //!   are taken as sRGB: the `gAMA` and `cHRM` chunks are not applied. The orientation is left to
 //!   the caller too.
 //! - `png-encoder`: enables lossless PNG encoding, chosen with `EncodeOptions::with_codec` (stills
-//!   and animations of 8 or 16 bits, with alpha and metadata); implies `png`, without enabling
-//!   `encoder` or any HEVC code.
+//!   and animations of 8 or 16 bits, with alpha and metadata), without enabling `heic-encoder` or
+//!   any HEVC code.
+//! - `jpeg`: enables JPEG thumbnails of HEIF files via `heifer_jpeg`.
+//! - `unci-compression`: enables Deflate and zlib compressed `unci` items via `heifer_deflate`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
 //!
-//! When `encoder` is disabled and another `*-encoder` feature is enabled, `EncodeOptions::codec`
+//! When `heic-encoder` is disabled and another `*-encoder` feature is enabled, `EncodeOptions::codec`
 //! still defaults to `EncodeCodec::Hevc`, which returns [`Error::Unsupported`]; select the enabled
 //! format with `EncodeOptions::with_codec`.
-//!
-//! For decode-only builds without encoder dependencies, use `default-features = false` with the
-//! formats to decode, among `features = ["heic", "avif", "webp", "tiff", "png"]` (and `"image"` if needed).
 //!
 //! ## Security & limits
 //!
@@ -122,7 +123,7 @@ pub mod color;
 mod control;
 mod depth;
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder",
     feature = "tiff-encoder",
@@ -164,7 +165,7 @@ use control::ControlExt as _;
 pub use control::{DecodeControl, DecodeProgress};
 pub use depth::{DepthInfo, DepthRepresentation};
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder",
     feature = "tiff-encoder",
@@ -265,16 +266,16 @@ pub enum Error {
     #[cfg(feature = "webp")]
     WebP(heifer_webp_dec::Error),
     /// A TIFF file could not be decoded, or encoded.
-    #[cfg(feature = "tiff")]
+    #[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
     Tiff(heifer_tiff::Error),
     /// A PNG file could not be decoded, or encoded.
-    #[cfg(feature = "png")]
+    #[cfg(any(feature = "png", feature = "png-encoder"))]
     Png(heifer_png::Error),
     /// A JPEG thumbnail could not be decoded.
     #[cfg(feature = "jpeg")]
     Jpeg(heifer_jpeg::Error),
     /// An image could not be encoded.
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     Encode(heifer_hevc_enc::Error),
     /// An image could not be encoded as AVIF.
     #[cfg(feature = "avif-encoder")]
@@ -303,13 +304,13 @@ impl std::fmt::Display for Error {
             Self::Av1(err) => write!(f, "AV1: {err}"),
             #[cfg(feature = "webp")]
             Self::WebP(err) => write!(f, "WebP: {err}"),
-            #[cfg(feature = "tiff")]
+            #[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
             Self::Tiff(err) => write!(f, "TIFF: {err}"),
-            #[cfg(feature = "png")]
+            #[cfg(any(feature = "png", feature = "png-encoder"))]
             Self::Png(err) => write!(f, "PNG: {err}"),
             #[cfg(feature = "jpeg")]
             Self::Jpeg(err) => write!(f, "JPEG: {err}"),
-            #[cfg(feature = "encoder")]
+            #[cfg(feature = "heic-encoder")]
             Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
             #[cfg(feature = "avif-encoder")]
             Self::Av1Encode(err) => write!(f, "AV1 encoding: {err}"),
@@ -333,13 +334,13 @@ impl std::error::Error for Error {
             Self::Av1(_) => None,
             #[cfg(feature = "webp")]
             Self::WebP(err) => Some(err),
-            #[cfg(feature = "tiff")]
+            #[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
             Self::Tiff(err) => Some(err),
-            #[cfg(feature = "png")]
+            #[cfg(any(feature = "png", feature = "png-encoder"))]
             Self::Png(err) => Some(err),
             #[cfg(feature = "jpeg")]
             Self::Jpeg(err) => Some(err),
-            #[cfg(feature = "encoder")]
+            #[cfg(feature = "heic-encoder")]
             Self::Encode(err) => Some(err),
             #[cfg(feature = "avif-encoder")]
             Self::Av1Encode(err) => Some(err),
@@ -371,7 +372,38 @@ impl From<heifer_hevc_dec::Error> for Error {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
+impl From<heifer_tiff::Error> for Error {
+    fn from(e: heifer_tiff::Error) -> Self {
+        use heifer_tiff::Error as E;
+        match e {
+            E::Limits => Self::LimitExceeded("image exceeds size limit"),
+            E::UnsupportedBigTiff
+            | E::UnsupportedCompression(_)
+            | E::UnsupportedPhotometric(_)
+            | E::UnsupportedBitsPerSample(_)
+            | E::UnsupportedSamplesPerPixel(_)
+            | E::UnsupportedPlanarConfiguration(_)
+            | E::UnsupportedFillOrder(_)
+            | E::UnsupportedPredictor(_)
+            | E::UnsupportedSampleFormat(_)
+            | E::UnsupportedSubSampling(..) => Self::Unsupported(format!("TIFF: {e}")),
+            e => Self::Tiff(e),
+        }
+    }
+}
+
+#[cfg(any(feature = "png", feature = "png-encoder"))]
+impl From<heifer_png::Error> for Error {
+    fn from(e: heifer_png::Error) -> Self {
+        match e {
+            heifer_png::Error::Limits => Self::LimitExceeded("image exceeds size limit"),
+            e => Self::Png(e),
+        }
+    }
+}
+
+#[cfg(feature = "heic-encoder")]
 impl From<heifer_hevc_enc::Error> for Error {
     fn from(err: heifer_hevc_enc::Error) -> Self {
         Self::Encode(err)
