@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-heifer = { path = "../crates/heifer", features = ["image", "jpeg", "webp-encoder", "tiff-encoder", "png-encoder"] }
+heifer = { path = "../crates/heifer", features = ["heic", "heic-encoder", "avif", "avif-encoder", "webp", "webp-encoder", "tiff", "tiff-encoder", "png", "png-encoder", "jpeg", "unci-compression", "image"] }
 heifer-isobmff = { path = "../crates/heifer-isobmff" }
 heifer-hevc-dec = { path = "../crates/heifer-hevc-dec" }
 heifer-av1-dec = { path = "../crates/heifer-av1-dec" }
