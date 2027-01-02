@@ -28,20 +28,20 @@ crates, API changes and benchmarks.
 ### Two safety phases
 
 1. **Now:** 100% safe in heifer's own code. Low-level primitives that contain `unsafe`
-   internally may stay as runtime dependencies: Deflate/zlib (`miniz_oxide`), Brotli
-   (`brotli-decompressor`) and the WASM tooling (`wasm-bindgen`).
+   internally may stay as runtime dependencies: Brotli (`brotli-decompressor`) and the WASM
+   tooling (`wasm-bindgen`).
 2. **Later, during the rewrite:** make the whole shipped binary safe by removing or rewriting
    every dependency that contains `unsafe`. This includes a safe Brotli decoder and, if needed,
    a WASM binding layer without `wasm-bindgen`.
 
-`miniz_oxide` is already safe (`#![forbid(unsafe_code)]`). `brotli-decompressor` and
-`wasm-bindgen` currently contain `unsafe` internally and are the first targets of phase 2.
+Deflate/zlib is heifer's own (`heifer-deflate`). `brotli-decompressor` and `wasm-bindgen` currently
+contain `unsafe` internally and are the first targets of phase 2.
 
 ## Dependencies
 
 - **Runtime:** zero external codec/image dependency. No `image`, `png`, `tiff`, `gif`,
   `image-webp`, `zune-jpeg`, `ravif`, `dav1d` or similar in the shipped crates.
-- **Allowed low-level primitives:** Deflate/zlib and Brotli, until phase 2 rewrites them.
+- **Allowed low-level primitives:** Brotli, until phase 2 rewrites it.
 - **Allowed tooling:** `wasm-bindgen`, until phase 2 replaces it.
 - **Dev-dependencies:** `image` and other reference implementations are allowed as test oracles.
   They are never compiled into the shipped product.
