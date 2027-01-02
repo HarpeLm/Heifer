@@ -1,11 +1,14 @@
 //! TIFF files written by the public encoding functions, read back with heifer.
 
-use heifer::{EncodeCodec, EncodeOptions, Error, HdrImage, Image, Metadata};
+#[cfg(feature = "hdr")]
+use heifer::HdrImage;
+use heifer::{EncodeCodec, EncodeOptions, Error, Image, Metadata};
 use heifer_tiff::{Compression, Photometric};
 
 const TIFF: EncodeOptions = EncodeOptions::new().with_codec(EncodeCodec::Tiff);
 
 /// Little-endian TIFF data whose only tag is an orientation of 6.
+#[cfg(feature = "metadata")]
 const EXIF: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
 
 /// A textured picture, with translucent pixels if `alpha`.
@@ -66,10 +69,13 @@ fn every_function_writes_tiff_or_refuses() {
     ] {
         assert_unsupported(sequence, "sequences");
     }
-    let hdr = HdrImage::new(40, 30, 4.0, vec![1.0; 40 * 30 * 3]);
-    assert_unsupported(heifer::encode_hdr(&image, &hdr, &TIFF), "HDR");
-    let hdr = heifer::encode_hdr_with_metadata(&image, &hdr, &metadata, &TIFF);
-    assert_unsupported(hdr, "HDR");
+    #[cfg(feature = "hdr")]
+    {
+        let hdr = HdrImage::new(40, 30, 4.0, vec![1.0; 40 * 30 * 3]);
+        assert_unsupported(heifer::encode_hdr(&image, &hdr, &TIFF), "HDR");
+        let hdr = heifer::encode_hdr_with_metadata(&image, &hdr, &metadata, &TIFF);
+        assert_unsupported(hdr, "HDR");
+    }
 }
 
 #[test]
@@ -94,6 +100,7 @@ fn pixels_come_back_exactly() {
     assert_eq!(heifer::decode(&file).unwrap().to_rgba8(), image.to_rgba8());
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn metadata_are_kept() {
     let image = picture(8, false, false);
