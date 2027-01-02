@@ -9,7 +9,7 @@ description = "Browser demo: decode and encode HEIC files with heifer compiled t
 crate-type = ["cdylib"]
 
 [dependencies]
-heifer = { path = "../crates/heifer", features = ["heic", "heic-encoder", "avif", "unci-compression", "image"] }
+heifer = { path = "../crates/heifer", features = ["heic", "heic-encoder", "avif", "unci-compression", "color", "metadata", "hdr", "image"] }
 image = { version = "0.25.8", default-features = false, features = ["gif", "png"] }
 png = "0.18"
 wasm-bindgen = "=0.2.129"
