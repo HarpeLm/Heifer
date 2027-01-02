@@ -4,7 +4,8 @@
 
 **Changed**
 
-- **Compressed `unci` items (`heifer`)**: `heifer-deflate` now reads the Deflate and zlib ones instead of `miniz_oxide`, which is no longer a dependency. Data that expand past the limit give `Error::Unsupported`, as Brotli ones do, instead of `Error::Invalid`.
+- **Features (`heifer`, breaking — 2.0)**: no codec is enabled by default (`default = []`), `encoder` is renamed to `heic-encoder`, and each encoder feature (`heic-encoder`, `avif-encoder`, `webp-encoder`, `tiff-encoder`, `png-encoder`) stands on its own without pulling in HEVC or its format's decoder feature.
+- **Compressed `unci` items (`heifer`, breaking — 2.0)**: `heifer-deflate` now reads the Deflate and zlib ones instead of `miniz_oxide`, and `brotli-decompressor` is removed (`brot` items return `Error::Unsupported` until a pure safe-Rust `heifer-brotli` crate is added). Data that expand past the limit give `Error::Unsupported` instead of `Error::Invalid`.
 
 ## 1.13.0 - 2027-01-02
 
