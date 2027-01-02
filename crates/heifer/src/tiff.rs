@@ -17,26 +17,6 @@ use crate::{
     preview,
 };
 
-impl From<heifer_tiff::Error> for Error {
-    fn from(e: heifer_tiff::Error) -> Self {
-        use heifer_tiff::Error as E;
-        match e {
-            E::Limits => Self::LimitExceeded("image exceeds size limit"),
-            E::UnsupportedBigTiff
-            | E::UnsupportedCompression(_)
-            | E::UnsupportedPhotometric(_)
-            | E::UnsupportedBitsPerSample(_)
-            | E::UnsupportedSamplesPerPixel(_)
-            | E::UnsupportedPlanarConfiguration(_)
-            | E::UnsupportedFillOrder(_)
-            | E::UnsupportedPredictor(_)
-            | E::UnsupportedSampleFormat(_)
-            | E::UnsupportedSubSampling(..) => Self::Unsupported(format!("TIFF: {e}")),
-            e => Self::Tiff(e),
-        }
-    }
-}
-
 /// The file if it is a TIFF one. Its size and metadata are found without reading all of it.
 pub(crate) fn read<R: Read + Seek>(reader: &mut R) -> io::Result<Option<File<'_, R>>> {
     let known = is_tiff(&format::peek(reader)?);
