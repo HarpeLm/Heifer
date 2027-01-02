@@ -1,0 +1,15 @@
+none: heifer-core heifer-isobmff
+avif: heifer-av1-dec heifer-core heifer-isobmff
+avif-encoder: heifer-av1-dec heifer-av1-enc heifer-core heifer-hevc-dec heifer-hevc-enc heifer-isobmff
+default: alloc-no-stdlib alloc-stdlib brotli-decompressor heifer-av1-dec heifer-core heifer-deflate heifer-hevc-dec heifer-hevc-enc heifer-isobmff
+encoder: heifer-core heifer-hevc-dec heifer-hevc-enc heifer-isobmff
+heic: heifer-core heifer-hevc-dec heifer-isobmff
+image: autocfg bytemuck byteorder-lite heifer-core heifer-isobmff image moxcms num-traits pxfm
+jpeg: heifer-core heifer-isobmff heifer-jpeg
+png: heifer-core heifer-deflate heifer-isobmff heifer-png
+png-encoder: heifer-core heifer-deflate heifer-hevc-dec heifer-hevc-enc heifer-isobmff heifer-png
+tiff: heifer-core heifer-deflate heifer-isobmff heifer-jpeg heifer-tiff heifer-webp-dec
+tiff-encoder: heifer-core heifer-deflate heifer-hevc-dec heifer-hevc-enc heifer-isobmff heifer-jpeg heifer-tiff heifer-webp-dec
+unci-compression: alloc-no-stdlib alloc-stdlib brotli-decompressor heifer-core heifer-deflate heifer-isobmff
+webp: heifer-core heifer-isobmff heifer-webp-dec
+webp-encoder: heifer-core heifer-hevc-dec heifer-hevc-enc heifer-isobmff heifer-webp-dec heifer-webp-enc
