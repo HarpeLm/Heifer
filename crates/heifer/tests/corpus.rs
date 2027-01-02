@@ -1,6 +1,6 @@
 //! Decodes the pictures of `scripts/fetch-corpus.sh` and compares them with `tests/corpus/decoded.tsv`:
 //! the results are the same on every system. `HEIFER_WRITE_CORPUS=1` writes that file again.
-#![cfg(all(feature = "heic", feature = "avif"))]
+#![cfg(all(feature = "heic", feature = "avif", feature = "metadata"))]
 
 use std::fmt::Write;
 use std::io::Cursor;
