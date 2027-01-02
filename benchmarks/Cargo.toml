@@ -8,7 +8,7 @@ description = "Compares heifer with other HEIC decoders and encoders (see run.py
 # Competitors, used only to measure them. Some are GPL or AGPL: this crate is never published
 # and nothing of it ships with heifer.
 [dependencies]
-heifer = { path = "../crates/heifer" }
+heifer = { path = "../crates/heifer", features = ["heic", "heic-encoder", "avif", "unci-compression"] }
 heifer-av1-dec = { path = "../crates/heifer-av1-dec" }
 heifer-webp-dec = { path = "../crates/heifer-webp-dec" }
 heifer-webp-enc = { path = "../crates/heifer-webp-enc" }
