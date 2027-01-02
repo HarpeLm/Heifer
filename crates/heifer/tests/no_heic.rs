@@ -15,11 +15,24 @@ fn heic_files_are_unsupported_but_readable() {
     for name in ["single_image.heic", "grid.heic", "alpha.heic"] {
         let Some(bytes) = load(name) else { continue };
         let error = heifer::decode(&bytes).unwrap_err();
-        assert!(
-            matches!(&error, heifer::Error::Unsupported(what) if what.contains("`heic` feature")),
-            "{name}: {error}"
-        );
-        assert!(heifer::read_info(&bytes).unwrap().width > 0, "{name}");
+        let ok = if cfg!(feature = "_heif") {
+            matches!(&error, heifer::Error::Unsupported(what) if what.contains("`heic` feature"))
+        } else {
+            matches!(
+                &error,
+                heifer::Error::Unsupported(what)
+                    if what.contains("`heic` feature") || what.contains("`heic` or `avif`")
+            )
+        };
+        assert!(ok, "{name}: {error}");
+        if cfg!(feature = "_heif") {
+            assert!(heifer::read_info(&bytes).unwrap().width > 0, "{name}");
+        } else {
+            assert!(matches!(
+                heifer::read_info(&bytes),
+                Err(heifer::Error::Unsupported(_))
+            ));
+        }
     }
 }
 
