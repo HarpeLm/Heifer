@@ -625,14 +625,17 @@ fn cmyk_uncompressed_converts_to_srgb_via_icc() {
     assert_eq!(rgba(&coded, 0, 0), [0, 0, 0, 0]);
     assert_eq!(rgba(&coded, 1, 0), [0, 0, 0, 255]);
 
-    let srgb = heifer::decode_srgb(&bytes).unwrap();
-    assert!(!srgb.has_alpha);
-    let p0 = rgba(&srgb, 0, 0);
-    assert!(
-        p0[0] >= 253 && p0[1] >= 253 && p0[2] >= 253 && p0[3] == 255,
-        "{p0:?}"
-    );
-    assert_eq!(rgba(&srgb, 1, 0), [0, 0, 0, 255]);
+    #[cfg(feature = "color")]
+    {
+        let srgb = heifer::decode_srgb(&bytes).unwrap();
+        assert!(!srgb.has_alpha);
+        let p0 = rgba(&srgb, 0, 0);
+        assert!(
+            p0[0] >= 253 && p0[1] >= 253 && p0[2] >= 253 && p0[3] == 255,
+            "{p0:?}"
+        );
+        assert_eq!(rgba(&srgb, 1, 0), [0, 0, 0, 255]);
+    }
 }
 
 #[test]
