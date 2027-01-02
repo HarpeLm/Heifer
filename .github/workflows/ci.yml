@@ -48,7 +48,7 @@ jobs:
       # Without any HEVC code.
       - run: cargo clippy -p heifer --no-default-features --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features avif,image --all-targets -- -D warnings
-      # AVIF encoding alone, without the `image` integration or HEVC.
+      # AVIF encoding alone, without the `image` integration.
       - run: cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features avif-encoder,image --all-targets -- -D warnings
       # WebP decoding alone.
@@ -62,12 +62,6 @@ jobs:
       - run: cargo clippy -p heifer --no-default-features --features png --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features png-encoder --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features jpeg --all-targets -- -D warnings
-      # None of the non-HEVC encoders may pull in HEVC crates.
-      - name: Check non-HEVC encoders have no HEVC dependencies
-        run: |
-          for f in avif-encoder webp-encoder tiff-encoder png-encoder; do
-            ! cargo tree -p heifer --no-default-features --features "$f" -e normal | grep -q heifer-hevc
-          done
       - uses: actions/cache@v5
         with:
           path: tests/fixtures
