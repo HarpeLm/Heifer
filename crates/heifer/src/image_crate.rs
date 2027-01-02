@@ -21,7 +21,7 @@
 //! }
 //! ```
 //!
-//! With the `encoder` feature (default), `HeifEncoder` writes HEIC files from any image of the
+//! With the `heic-encoder` feature, `HeifEncoder` writes HEIC files from any image of the
 //! `image` crate:
 //!
 //! ```ignore
@@ -50,7 +50,7 @@ use crate::reader::{
 use crate::{Image, ImageInfo, Metadata, Options, check_size, read_still_info};
 
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder",
     feature = "tiff-encoder",
@@ -541,7 +541,7 @@ impl ImageDecoder for HookDecoder<'_> {
 }
 
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder",
     feature = "tiff-encoder",
@@ -573,7 +573,7 @@ mod encoder {
     /// RGBA samples, for [`encode_with_metadata`](crate::encode_with_metadata).
     ///
     /// ```
-    /// # #[cfg(feature = "encoder")]
+    /// # #[cfg(feature = "heic-encoder")]
     /// # {
     /// use heifer::EncodeOptions;
     /// use heifer::image_crate::HeifEncoder;
