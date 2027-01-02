@@ -141,3 +141,82 @@ impl fmt::Debug for DecodeControl {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn cancel_flag_and_damaged_tiles_are_shared_with_clones() {
+        let control = DecodeControl::new();
+        assert!(!control.is_cancelled());
+        assert!(!control.accepts_damaged_tiles());
+        assert_eq!(control.damaged_tiles(), 0);
+
+        let control = control.with_damaged_tiles();
+        assert!(control.accepts_damaged_tiles());
+
+        let clone = control.clone();
+        clone.report_damaged_tiles(2);
+        control.report_damaged_tiles(3);
+        assert_eq!(control.damaged_tiles(), 5);
+        assert_eq!(clone.damaged_tiles(), 5);
+
+        let flag = control.cancel_flag();
+        assert!(!flag.load(Ordering::Acquire));
+        clone.cancel();
+        assert!(control.is_cancelled());
+        assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn progress_callback_receives_updates() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let control = DecodeControl::new().with_progress(move |p| {
+            seen.lock().unwrap().push(p);
+        });
+        let progress = DecodeProgress {
+            completed: 2,
+            total: 4,
+        };
+        control.report_progress(progress);
+        assert_eq!(*events.lock().unwrap(), vec![progress]);
+        let debug = format!("{control:?}");
+        assert!(debug.contains("has_progress: true"));
+        assert!(debug.contains("cancelled: false"));
+    }
+
+    #[test]
+    fn for_part_shares_cancel_and_isolates_progress_and_damaged_tiles() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let parent = DecodeControl::new()
+            .with_damaged_tiles()
+            .with_progress(move |p| {
+                seen.lock().unwrap().push(p);
+            });
+        let part = parent.for_part();
+        assert!(part.accepts_damaged_tiles());
+        assert!(!part.is_cancelled());
+
+        part.report_progress(DecodeProgress {
+            completed: 1,
+            total: 1,
+        });
+        assert!(events.lock().unwrap().is_empty());
+
+        part.report_damaged_tiles(3);
+        assert_eq!(part.damaged_tiles(), 3);
+        assert_eq!(parent.damaged_tiles(), 0);
+
+        parent.cancel();
+        assert!(part.is_cancelled());
+
+        let parent2 = DecodeControl::new();
+        let part2 = parent2.for_part();
+        part2.cancel();
+        assert!(parent2.is_cancelled());
+    }
+}
