@@ -1,6 +1,6 @@
 //! Files that break a rule the image does not depend on, as real cameras and tools write them:
 //! every way to read them must give the image, and the same one.
-#![cfg(all(feature = "heic", feature = "heic-encoder"))]
+#![cfg(all(feature = "heic", feature = "heic-encoder", feature = "metadata"))]
 
 use std::io::Cursor;
 
