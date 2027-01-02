@@ -6,15 +6,19 @@
 use std::io::{Read, Seek};
 use std::sync::{Mutex, PoisonError};
 
-use heifer_isobmff::FourCC;
 use heifer_webp_dec::animation::AnimationFrames;
 use heifer_webp_dec::container::{Bitstream, WebpFile};
 
-use crate::format::{is_webp, peek};
-use crate::heif::{OutputColor, convert_icc};
+#[cfg(feature = "metadata")]
+use crate::Metadata;
+#[cfg(feature = "color")]
+use crate::color;
+#[cfg(feature = "color")]
+use crate::format::convert_icc;
+use crate::format::{FourCC, OutputColor, is_webp, peek, shrink_preview};
 use crate::{
-    DecodeControl, Error, FileKind, FrameInfo, Image, ImageInfo, Metadata, Options, PreviewOptions,
-    Sample, SequenceInfo, icc, preview,
+    DecodeControl, Error, FileKind, FrameInfo, Image, ImageInfo, Options, PreviewOptions, Sample,
+    SequenceInfo,
 };
 
 impl From<heifer_webp_dec::Error> for Error {
@@ -105,15 +109,24 @@ fn convert<S: Sample>(
     options: &Options,
     color: OutputColor<'_>,
 ) -> Result<Image<S>, Error> {
+    #[cfg(feature = "color")]
     if let Some(icc) = file.icc {
         return convert_icc(icc, image, options, color);
     }
     // Without a profile, WebP is sRGB (RFC 9649 §2.7.1.4).
+    #[cfg(feature = "color")]
     match color {
         OutputColor::Coded => {}
-        OutputColor::Space(target) => icc::from_primaries_to(&mut image, 1, 13, None, target)?,
+        OutputColor::Space(target) => color::from_primaries_to(&mut image, 1, 13, None, target)?,
         OutputColor::Profile(output, bpc) => {
-            icc::from_primaries_to_output_profile(&mut image, 1, 13, None, output, bpc)?;
+            color::from_primaries_to_output_profile(&mut image, 1, 13, None, output, bpc)?;
+        }
+    }
+    #[cfg(not(feature = "color"))]
+    {
+        let _ = (file, options, &mut image);
+        if !matches!(color, OutputColor::Coded) {
+            return Err(crate::format::no_color());
         }
     }
     Ok(image)
@@ -121,9 +134,9 @@ fn convert<S: Sample>(
 
 pub(crate) fn decode_preview(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
     let file = WebpFile::parse(bytes)?;
-    let image = preview::shrink(decode_coded(bytes, &file, &options.decode)?, options);
+    let image = shrink_preview(decode_coded(bytes, &file, &options.decode)?, options);
     let color = match options.to_srgb {
-        true => OutputColor::Space(icc::TargetColorSpace::Srgb),
+        true => OutputColor::SRGB,
         false => OutputColor::Coded,
     };
     convert(&file, image, &options.decode, color)
@@ -147,6 +160,7 @@ pub(crate) fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
     })
 }
 
+#[cfg(feature = "metadata")]
 pub(crate) fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
     let file = WebpFile::parse(bytes)?;
     // Some writers keep the prefix that EXIF data have in JPEG files.
