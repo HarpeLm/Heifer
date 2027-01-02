@@ -1,25 +1,25 @@
 //! Integration tests for ROI region decoding, cancellation/progress controls, configurable HDR
 //! tone-mapping & Display P3 output, and lossless ISOBMFF metadata remuxing.
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 use heifer::{
     DecodeControl, DecodeProgress, Error, MetadataAction, MetadataPatch, Options, PreviewOptions,
     ReadError, Region, remux_metadata,
 };
 use heifer::{HdrImage, ToneMapCurve, strip_exif_gps};
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 struct CountingReader<R> {
     inner: R,
     bytes_read: usize,
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 impl<R> CountingReader<R> {
     fn new(inner: R) -> Self {
         Self {
@@ -29,7 +29,7 @@ impl<R> CountingReader<R> {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
@@ -38,7 +38,7 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 impl<R: Seek> Seek for CountingReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.inner.seek(pos)
@@ -204,7 +204,7 @@ fn strip_exif_gps_preserves_other_tags_and_scrubs_payload() {
     assert_eq!(strip_exif_gps(&cleaned).unwrap(), cleaned);
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 fn encode_test_heic_tile(width: u32, height: u32, seed: u8) -> Vec<u8> {
     use heifer::{EncodeOptions, encode_rgba8};
     let mut data = Vec::with_capacity(width as usize * height as usize * 4);
@@ -221,7 +221,7 @@ fn encode_test_heic_tile(width: u32, height: u32, seed: u8) -> Vec<u8> {
 
 /// Builds a 3×2 HEIC grid of 64×64 tiles (`grid_output` 180×116, optional `clap` + `irot` + `imir`)
 /// directly using `heifer_isobmff` + encoded HEVC tile bitstreams.
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 fn build_transformed_heic_grid(rotate: Option<u8>, mirror: Option<bool>, clap: bool) -> Vec<u8> {
     use heifer_isobmff::HeifFile;
     use heifer_isobmff::boxes::Property;
@@ -270,7 +270,7 @@ fn build_transformed_heic_grid(rotate: Option<u8>, mirror: Option<bool>, clap: b
     inject_transforms(&base_bytes, grid, clap, rotate, mirror)
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 fn inject_transforms(
     bytes: &[u8],
     item_id: u32,
@@ -398,7 +398,7 @@ fn inject_transforms(
     [ftyp, &final_meta, mdat_raw].concat()
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn region_decode_matches_full_crop_across_transforms_and_reader_skips_tiles() {
     use heifer::{
@@ -497,7 +497,7 @@ fn region_decode_matches_full_crop_across_transforms_and_reader_skips_tiles() {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn cancellation_and_progress_for_grids_preview_and_sequences() {
     use heifer::{
@@ -590,7 +590,7 @@ fn cancellation_and_progress_for_grids_preview_and_sequences() {
 }
 
 /// Frames count three times: in the decoder, as references and as images.
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn sequences_follow_the_memory_budget() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
@@ -605,7 +605,7 @@ fn sequences_follow_the_memory_budget() {
     assert!(decode(2 * frame).is_err());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn lossless_metadata_remux_preserves_pixels_across_single_grid_and_sequence() {
     use heifer::{
@@ -742,7 +742,7 @@ fn lossless_metadata_remux_preserves_pixels_across_single_grid_and_sequence() {
     );
 }
 
-#[cfg(feature = "avif-encoder")]
+#[cfg(all(feature = "avif", feature = "avif-encoder"))]
 #[test]
 fn region_and_metadata_remux_work_on_avif() {
     use heifer::{
@@ -789,7 +789,7 @@ fn region_and_metadata_remux_work_on_avif() {
     );
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn decode_display_p3_converts_srgb_and_preserves_p3_primaries() {
     use heifer::{EncodeOptions, decode_display_p3, decode_display_p3_rgba8, encode_rgba8};
