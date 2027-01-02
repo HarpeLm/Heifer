@@ -1653,7 +1653,7 @@ mod tests {
         assert!(frames.any(|frame| frame.is_err()));
     }
 
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     #[test]
     fn premultiplied_colours_are_divided_by_alpha() {
         let mut frame = Image::filled(16, 16, 8, [30, 60, 90, 120]);
@@ -1686,7 +1686,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     #[test]
     fn alpha_planes_of_waiting_frames_are_counted() {
         const FRAMES: usize = 64;
