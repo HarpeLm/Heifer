@@ -82,6 +82,13 @@
 //!   any HEVC code.
 //! - `jpeg`: enables JPEG thumbnails of HEIF files via `heifer_jpeg`.
 //! - `unci-compression`: enables Deflate and zlib compressed `unci` items via `heifer_deflate`.
+//! - `color`: enables colour management (ICC profiles, CICP/`nclx` primaries, gamut mapping, and
+//!   PQ/HLG tone mapping). Without it, [`decode`] and [`Image::to_rgba8`] still work, and
+//!   colour-converting entry points return [`Error::Unsupported`].
+//! - `metadata`: enables metadata parsing and lossless metadata editing (EXIF, XMP, IPTC,
+//!   regions). Without it, metadata entry points return [`Error::Unsupported`].
+//! - `hdr`: enables Apple and ISO 21496-1 gain maps and PQ/HLG linear HDR decoding and encoding
+//!   (implies `color`). Without it, HDR entry points return [`Error::Unsupported`].
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
@@ -103,25 +110,10 @@
 //! structs and enums ([`Options`], [`PreviewOptions`], [`ImageInfo`], [`Metadata`],
 //! [`GainMap`], [`Error`], [`ReadError`], etc.) are `#[non_exhaustive]`.
 
-#[cfg(feature = "avif")]
-mod av1;
-/// The HEVC decoder and its picture types, which the other codecs use too.
-#[cfg(feature = "heic")]
-mod hevc {
-    pub use heifer_hevc_dec::decoder::{
-        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, Frame8, TakeRows,
-        decode_units_by_rows, decode_units_view_into, decode_units_with_sets_view_into,
-        parse_base_parameter_sets, parse_base_parameter_sets_with_cancel,
-    };
-    pub use heifer_hevc_dec::{Error, SequenceDecoder, nal::unescape_rbsp};
-
-    pub(crate) use crate::layers::{decode_sample, layers_of};
-}
-mod canvas;
-#[doc(hidden)]
-pub mod color;
+#[cfg(feature = "color")]
+mod color;
 mod control;
-mod depth;
+mod dispatch;
 #[cfg(any(
     feature = "heic-encoder",
     feature = "avif-encoder",
@@ -130,40 +122,28 @@ mod depth;
     feature = "png-encoder"
 ))]
 mod encode;
+mod error;
 mod format;
 mod hdr;
-#[cfg(not(feature = "heic"))]
-#[path = "no_hevc.rs"]
-mod hevc;
-mod icc;
-#[cfg(feature = "heic")]
-mod layers;
-mod image {
-    pub use heifer_core::{Image, Sample};
-}
+#[cfg(feature = "_heif")]
+mod heif;
 #[cfg(feature = "image")]
 pub mod image_crate;
-mod iptc;
-#[cfg(feature = "jpeg")]
-mod jpeg;
 mod metadata;
+/// Internal YCbCr planes and YCbCr to RGB conversion.
+#[cfg(feature = "_heif")]
+#[doc(hidden)]
+pub mod picture;
 #[cfg(feature = "png")]
 mod png;
-mod preview;
-mod reader;
-mod sequence;
 #[cfg(feature = "tiff")]
 mod tiff;
-mod uncompressed;
 mod viewer;
 #[cfg(feature = "webp")]
 mod webp;
-// The HEIF/HEIC/AVIF decoding API; lib.rs keeps the crate docs, the modules and the re-exports.
-mod heif;
 
-use control::ControlExt as _;
 pub use control::{DecodeControl, DecodeProgress};
-pub use depth::{DepthInfo, DepthRepresentation};
+pub use dispatch::*;
 #[cfg(any(
     feature = "heic-encoder",
     feature = "avif-encoder",
@@ -177,13 +157,23 @@ pub use encode::{
     encode_sequence_to_size, encode_sequence_with_metadata, encode_to_size, encode_with_metadata,
     fit_to_size,
 };
+pub use error::Error;
+pub use format::{
+    ContentLightLevel, DepthInfo, DepthRepresentation, Eye, FileKind, FileTypeResult, FourCC,
+    FrameInfo, ImageInfo, MasteringDisplayColourVolume, Options, PreviewOptions, ReadError, Region,
+    RenderingIntent, SequenceInfo, check_file_type,
+};
 pub use hdr::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, ToneMapCurve, decode_hdr,
     decode_hdr_region, decode_hdr_region_with_control, decode_hdr_region_with_options,
     decode_hdr_with_control, decode_hdr_with_options, read_gain_map, read_gain_map_with_options,
 };
-pub use heif::*;
-pub use icc::RenderingIntent;
+#[cfg(feature = "_heif")]
+pub use heif::{
+    AuxiliaryImage, auxiliary_images, decode_auxiliary, decode_auxiliary_urn,
+    decode_auxiliary_urn_with_options, decode_auxiliary_with_options, decode_item,
+    item_auxiliary_images, item_info,
+};
 
 /// Target RGB output colour space for colour-managed decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -199,7 +189,8 @@ pub enum OutputColorSpace {
     AdobeRgb,
 }
 
-impl From<OutputColorSpace> for icc::TargetColorSpace {
+#[cfg(feature = "color")]
+impl From<OutputColorSpace> for color::TargetColorSpace {
     fn from(value: OutputColorSpace) -> Self {
         match value {
             OutputColorSpace::Srgb => Self::Srgb,
@@ -209,220 +200,20 @@ impl From<OutputColorSpace> for icc::TargetColorSpace {
         }
     }
 }
+pub use heifer_core::{Image, Sample};
+#[cfg(feature = "_heif")]
 pub use heifer_isobmff::region::{Geometry, RegionItem, UserDescription};
+#[cfg(feature = "_heif")]
 pub use heifer_isobmff::writer::{ALPHA_URN, DEPTH_URN};
+#[cfg(feature = "_heif")]
 pub use heifer_isobmff::{
-    CleanAperture, ContentLightLevel, FourCC, HeifFile, ItemId, MasteringDisplayColourVolume,
-    MetadataAction, RemuxError, TransformAction,
+    CleanAperture, HeifFile, ItemId, MetadataAction, RemuxError, TransformAction,
 };
-pub use image::{Image, Sample};
-pub use iptc::{Dataset, Iptc};
+pub use metadata::iptc::{Dataset, Iptc};
+pub use metadata::{Exif, Metadata, read_iptc, read_metadata, strip_exif_gps, strip_exif_tags};
+#[cfg(feature = "_heif")]
 pub use metadata::{
-    Exif, Metadata, MetadataPatch, Regions, item_iptc, item_metadata, item_regions, read_iptc,
-    read_metadata, read_regions, remux_item_metadata, remux_metadata, remux_metadata_reader,
-    strip_exif_gps, strip_exif_tags,
+    MetadataPatch, Regions, item_iptc, item_metadata, item_regions, read_regions,
+    remux_item_metadata, remux_metadata, remux_metadata_reader,
 };
-pub use preview::{PreviewOptions, decode_preview_rgba8, decode_preview_rgba8_with_control};
-pub use reader::{
-    ReadError, SequenceReader, decode_hdr_reader, decode_hdr_reader_region,
-    decode_hdr_reader_region_with_control, decode_hdr_reader_region_with_options,
-    decode_hdr_reader_with_control, decode_hdr_reader_with_options, decode_reader,
-    decode_reader_preview_rgba8, decode_reader_preview_rgba8_with_control, decode_reader_region,
-    decode_reader_region_rgba8, decode_reader_region_rgba8_with_control, decode_reader_region_srgb,
-    decode_reader_region_srgb_rgba8, decode_reader_region_srgb_rgba8_with_control,
-    decode_reader_region_srgb_with_options, decode_reader_region_with_control,
-    decode_reader_region_with_options, decode_reader_rgba8, decode_reader_rgba8_with_control,
-    decode_reader_srgb_rgba8, decode_reader_srgb_rgba8_with_control,
-    decode_reader_srgb_with_control, decode_reader_with_control, decode_reader_with_options,
-    decode_sequence_reader, decode_sequence_reader_frame,
-    decode_sequence_reader_frame_with_control, decode_sequence_reader_frame_with_options,
-    decode_sequence_reader_with_control, decode_sequence_reader_with_options,
-    decode_thumbnail_reader, decode_thumbnail_reader_srgb_rgba8,
-    decode_thumbnail_reader_with_options, read_gain_map_reader, read_info_reader,
-    read_metadata_reader, read_sequence_reader,
-};
-pub use sequence::{
-    Eye, FrameInfo, SequenceFrames, SequenceInfo, SequenceViews, decode_sequence,
-    decode_sequence_frame, decode_sequence_frame_with_control, decode_sequence_frame_with_options,
-    decode_sequence_views, decode_sequence_views_with_control, decode_sequence_views_with_options,
-    decode_sequence_with_control, decode_sequence_with_options, read_sequence,
-};
-
 pub use viewer::Viewer;
-
-/// Errors produced while decoding or encoding a HEIF file.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum Error {
-    /// The HEIF container is invalid.
-    Container(heifer_isobmff::Error),
-    /// An HEVC bitstream could not be decoded.
-    #[cfg(feature = "heic")]
-    Hevc(heifer_hevc_dec::Error),
-    /// An AV1 bitstream (AVIF) could not be decoded.
-    #[cfg(feature = "avif")]
-    Av1(heifer_av1_dec::Error),
-    /// A WebP file could not be decoded.
-    #[cfg(feature = "webp")]
-    WebP(heifer_webp_dec::Error),
-    /// A TIFF file could not be decoded, or encoded.
-    #[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
-    Tiff(heifer_tiff::Error),
-    /// A PNG file could not be decoded, or encoded.
-    #[cfg(any(feature = "png", feature = "png-encoder"))]
-    Png(heifer_png::Error),
-    /// A JPEG thumbnail could not be decoded.
-    #[cfg(feature = "jpeg")]
-    Jpeg(heifer_jpeg::Error),
-    /// An image could not be encoded.
-    #[cfg(feature = "heic-encoder")]
-    Encode(heifer_hevc_enc::Error),
-    /// An image could not be encoded as AVIF.
-    #[cfg(feature = "avif-encoder")]
-    Av1Encode(heifer_av1_enc::Error),
-    /// An image could not be encoded as WebP.
-    #[cfg(feature = "webp-encoder")]
-    WebPEncode(heifer_webp_enc::Error),
-    /// The file uses a feature heifer does not support yet.
-    Unsupported(String),
-    /// The file is inconsistent.
-    Invalid(&'static str),
-    /// Decoding was cancelled via [`DecodeControl::cancel`].
-    Cancelled,
-    /// The image is larger than [`Options::max_pixels`] or [`Options::max_memory_bytes`] allow. The
-    /// file itself can be valid.
-    LimitExceeded(&'static str),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Container(err) => write!(f, "container: {err}"),
-            #[cfg(feature = "heic")]
-            Self::Hevc(err) => write!(f, "HEVC: {err}"),
-            #[cfg(feature = "avif")]
-            Self::Av1(err) => write!(f, "AV1: {err}"),
-            #[cfg(feature = "webp")]
-            Self::WebP(err) => write!(f, "WebP: {err}"),
-            #[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
-            Self::Tiff(err) => write!(f, "TIFF: {err}"),
-            #[cfg(any(feature = "png", feature = "png-encoder"))]
-            Self::Png(err) => write!(f, "PNG: {err}"),
-            #[cfg(feature = "jpeg")]
-            Self::Jpeg(err) => write!(f, "JPEG: {err}"),
-            #[cfg(feature = "heic-encoder")]
-            Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
-            #[cfg(feature = "avif-encoder")]
-            Self::Av1Encode(err) => write!(f, "AV1 encoding: {err}"),
-            #[cfg(feature = "webp-encoder")]
-            Self::WebPEncode(err) => write!(f, "WebP encoding: {err}"),
-            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
-            Self::Invalid(msg) => write!(f, "invalid file: {msg}"),
-            Self::Cancelled => f.write_str("decoding cancelled"),
-            Self::LimitExceeded(msg) => write!(f, "over the decoding limits: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Container(err) => Some(err),
-            #[cfg(feature = "heic")]
-            Self::Hevc(err) => Some(err),
-            #[cfg(feature = "avif")]
-            Self::Av1(_) => None,
-            #[cfg(feature = "webp")]
-            Self::WebP(err) => Some(err),
-            #[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
-            Self::Tiff(err) => Some(err),
-            #[cfg(any(feature = "png", feature = "png-encoder"))]
-            Self::Png(err) => Some(err),
-            #[cfg(feature = "jpeg")]
-            Self::Jpeg(err) => Some(err),
-            #[cfg(feature = "heic-encoder")]
-            Self::Encode(err) => Some(err),
-            #[cfg(feature = "avif-encoder")]
-            Self::Av1Encode(err) => Some(err),
-            #[cfg(feature = "webp-encoder")]
-            Self::WebPEncode(err) => Some(err),
-            Self::Unsupported(_) | Self::Invalid(_) | Self::Cancelled | Self::LimitExceeded(_) => {
-                None
-            }
-        }
-    }
-}
-
-impl From<heifer_isobmff::Error> for Error {
-    fn from(err: heifer_isobmff::Error) -> Self {
-        Self::Container(err)
-    }
-}
-
-#[cfg(feature = "heic")]
-impl From<heifer_hevc_dec::Error> for Error {
-    fn from(err: heifer_hevc_dec::Error) -> Self {
-        match err {
-            heifer_hevc_dec::Error::Cancelled => Self::Cancelled,
-            heifer_hevc_dec::Error::Unimplemented(
-                msg @ "picture larger than the configured size limit",
-            ) => Self::LimitExceeded(msg),
-            err => Self::Hevc(err),
-        }
-    }
-}
-
-#[cfg(any(feature = "tiff", feature = "tiff-encoder"))]
-impl From<heifer_tiff::Error> for Error {
-    fn from(e: heifer_tiff::Error) -> Self {
-        use heifer_tiff::Error as E;
-        match e {
-            E::Limits => Self::LimitExceeded("image exceeds size limit"),
-            E::UnsupportedBigTiff
-            | E::UnsupportedCompression(_)
-            | E::UnsupportedPhotometric(_)
-            | E::UnsupportedBitsPerSample(_)
-            | E::UnsupportedSamplesPerPixel(_)
-            | E::UnsupportedPlanarConfiguration(_)
-            | E::UnsupportedFillOrder(_)
-            | E::UnsupportedPredictor(_)
-            | E::UnsupportedSampleFormat(_)
-            | E::UnsupportedSubSampling(..) => Self::Unsupported(format!("TIFF: {e}")),
-            e => Self::Tiff(e),
-        }
-    }
-}
-
-#[cfg(any(feature = "png", feature = "png-encoder"))]
-impl From<heifer_png::Error> for Error {
-    fn from(e: heifer_png::Error) -> Self {
-        match e {
-            heifer_png::Error::Limits => Self::LimitExceeded("image exceeds size limit"),
-            e => Self::Png(e),
-        }
-    }
-}
-
-#[cfg(feature = "heic-encoder")]
-impl From<heifer_hevc_enc::Error> for Error {
-    fn from(err: heifer_hevc_enc::Error) -> Self {
-        Self::Encode(err)
-    }
-}
-
-#[cfg(feature = "avif-encoder")]
-impl From<heifer_av1_enc::Error> for Error {
-    fn from(err: heifer_av1_enc::Error) -> Self {
-        Self::Av1Encode(err)
-    }
-}
-
-#[cfg(feature = "webp-encoder")]
-impl From<heifer_webp_enc::Error> for Error {
-    fn from(err: heifer_webp_enc::Error) -> Self {
-        match err {
-            heifer_webp_enc::Error::Unsupported(what) => Self::Unsupported(what.into()),
-            err => Self::WebPEncode(err),
-        }
-    }
-}
