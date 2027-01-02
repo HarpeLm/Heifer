@@ -3,8 +3,7 @@
 use std::io::Cursor;
 
 use heifer::{
-    DecodeControl, Error, MetadataPatch, Options, OutputColorSpace, PreviewOptions, Region,
-    RenderingIntent,
+    DecodeControl, Error, Options, OutputColorSpace, PreviewOptions, Region, RenderingIntent,
 };
 
 /// Calls each function on `file` and gives its name and result.
@@ -19,13 +18,15 @@ macro_rules! call {
 /// too, and the other ones must refuse it clearly.
 pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: bool) {
     let options = &Options::default();
-    let preview = &PreviewOptions::default();
+    let preview = &PreviewOptions::default().with_to_srgb(cfg!(feature = "color"));
     let control = &DecodeControl::default();
     let region = Region::new(0, 0, 8, 8);
     let p3 = OutputColorSpace::DisplayP3;
     let intent = RenderingIntent::Perceptual;
+    #[cfg(feature = "_heif")]
     let id = 1;
-    let patch = &MetadataPatch::default();
+    #[cfg(feature = "_heif")]
+    let patch = &heifer::MetadataPatch::default();
 
     let mut reads = call!(
         file,
@@ -35,6 +36,27 @@ pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: boo
         decode_with_control(options, control),
         decode_rgba8(options),
         decode_rgba8_with_control(options, control),
+        decode_all(),
+        decode_all_with_options(options),
+        decode_preview_rgba8(preview),
+        decode_preview_rgba8_with_control(preview, control),
+        read_sequence(),
+    );
+    reads.extend(call!(
+        Cursor::new(file),
+        read_info_reader(),
+        decode_reader(),
+        decode_reader_with_options(options),
+        decode_reader_with_control(options, control),
+        decode_reader_rgba8(options),
+        decode_reader_rgba8_with_control(options, control),
+        decode_reader_preview_rgba8(preview),
+        decode_reader_preview_rgba8_with_control(preview, control),
+        read_sequence_reader(),
+    ));
+
+    let mut color_reads = call!(
+        file,
         decode_srgb(),
         decode_srgb_with_options(options),
         decode_srgb_with_control(options, control),
@@ -48,31 +70,17 @@ pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: boo
         decode_color_space_rgba8(p3, options),
         decode_to_icc(icc, intent, false, options),
         decode_to_icc_rgba8(icc, intent, false, options),
-        decode_all(),
-        decode_all_with_options(options),
         decode_all_srgb_rgba8(options),
-        decode_preview_rgba8(preview),
-        decode_preview_rgba8_with_control(preview, control),
-        read_metadata(),
-        read_iptc(),
-        read_sequence(),
     );
-    reads.extend(call!(
+    color_reads.extend(call!(
         Cursor::new(file),
-        read_info_reader(),
-        decode_reader(),
-        decode_reader_with_options(options),
-        decode_reader_with_control(options, control),
-        decode_reader_rgba8(options),
-        decode_reader_rgba8_with_control(options, control),
         decode_reader_srgb_rgba8(options),
         decode_reader_srgb_with_control(options, control),
         decode_reader_srgb_rgba8_with_control(options, control),
-        decode_reader_preview_rgba8(preview),
-        decode_reader_preview_rgba8_with_control(preview, control),
-        read_metadata_reader(),
-        read_sequence_reader(),
     ));
+
+    let mut meta_reads = call!(file, read_metadata(), read_iptc());
+    meta_reads.extend(call!(Cursor::new(file), read_metadata_reader()));
 
     let mut sequences = call!(
         file,
@@ -104,17 +112,24 @@ pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: boo
         decode_region_srgb_with_options(region, options),
         decode_region_srgb_rgba8(region, options),
         decode_region_srgb_rgba8_with_control(region, options, control),
+        decode_thumbnail(),
+        decode_thumbnail_with_options(options),
+        decode_thumbnail_srgb_rgba8(options),
+    );
+    #[cfg(feature = "_heif")]
+    refuses.extend(call!(
+        file,
         auxiliary_images(),
         decode_auxiliary(id),
         decode_auxiliary_with_options(id, options),
         decode_auxiliary_urn(heifer::DEPTH_URN),
         decode_auxiliary_urn_with_options(heifer::DEPTH_URN, options),
-        decode_thumbnail(),
-        decode_thumbnail_with_options(options),
-        decode_thumbnail_srgb_rgba8(options),
         read_regions(),
         remux_metadata(patch),
         remux_item_metadata(id, patch),
+    ));
+    let mut hdr_refuses = call!(
+        file,
         read_gain_map(),
         read_gain_map_with_options(options),
         decode_hdr(),
@@ -138,6 +153,9 @@ pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: boo
         decode_thumbnail_reader(),
         decode_thumbnail_reader_with_options(options),
         decode_thumbnail_reader_srgb_rgba8(options),
+    ));
+    hdr_refuses.extend(call!(
+        Cursor::new(file),
         read_gain_map_reader(options),
         decode_hdr_reader(),
         decode_hdr_reader_with_options(options, 8.0),
@@ -145,13 +163,19 @@ pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: boo
         decode_hdr_reader_region(region),
         decode_hdr_reader_region_with_options(region, options, 8.0),
         decode_hdr_reader_region_with_control(region, options, 8.0, control),
-        remux_metadata_reader(std::io::sink(), patch),
     ));
-    let depth = heifer::DepthInfo::read(file, id);
-    refuses.push((
-        "DepthInfo::read",
-        depth.map(|_| ()).map_err(|e| e.to_string()),
-    ));
+    #[cfg(feature = "_heif")]
+    {
+        refuses.extend(call!(
+            Cursor::new(file),
+            remux_metadata_reader(std::io::sink(), patch),
+        ));
+        let depth = heifer::DepthInfo::read(file, id);
+        refuses.push((
+            "DepthInfo::read",
+            depth.map(|_| ()).map_err(|e| e.to_string()),
+        ));
+    }
 
     if sequence {
         reads.extend(sequences);
@@ -161,9 +185,66 @@ pub fn check(file: &[u8], icc: &[u8], format: &str, enabled: bool, sequence: boo
 
     for (name, result) in refuses {
         let error = result.expect_err(name);
-        assert!(error.contains(format), "{name}: {error}");
+        if cfg!(feature = "_heif") {
+            assert!(
+                error.contains(format)
+                    || (!cfg!(feature = "color") && error.contains("requires the `color` feature"))
+                    || (!cfg!(feature = "metadata")
+                        && error.contains("requires the `metadata` feature")),
+                "{name}: {error}"
+            );
+        } else {
+            assert!(
+                error.contains(format)
+                    || error.contains("requires the `heic` or `avif` feature")
+                    || error.contains("requires the `heic` feature")
+                    || error.contains("requires the `avif` feature")
+                    || error.contains("requires the `metadata` feature")
+                    || error.contains("requires the `color` feature"),
+                "{name}: {error}"
+            );
+        }
+    }
+    for (name, result) in hdr_refuses {
+        let error = result.expect_err(name);
+        if cfg!(feature = "hdr") {
+            assert!(error.contains(format), "{name}: {error}");
+        } else {
+            assert!(
+                error.contains("requires the `hdr` feature"),
+                "{name}: {error}"
+            );
+        }
     }
     let feature = format!("requires the `{}` feature", format.to_lowercase());
+    for (name, result) in color_reads {
+        if !cfg!(feature = "color") {
+            let error = result.expect_err(name);
+            assert!(
+                error.contains("requires the `color` feature"),
+                "{name}: {error}"
+            );
+        } else if enabled {
+            assert_eq!(result, Ok(()), "{name}");
+        } else {
+            let error = result.expect_err(name);
+            assert!(error.contains(&feature), "{name}: {error}");
+        }
+    }
+    for (name, result) in meta_reads {
+        if !cfg!(feature = "metadata") {
+            let error = result.expect_err(name);
+            assert!(
+                error.contains("requires the `metadata` feature"),
+                "{name}: {error}"
+            );
+        } else if enabled {
+            assert_eq!(result, Ok(()), "{name}");
+        } else {
+            let error = result.expect_err(name);
+            assert!(error.contains(&feature), "{name}: {error}");
+        }
+    }
     for (name, result) in reads {
         if enabled {
             assert_eq!(result, Ok(()), "{name}");
