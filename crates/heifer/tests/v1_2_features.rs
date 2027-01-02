@@ -1,25 +1,27 @@
 //! Integration tests for ROI region decoding, cancellation/progress controls, configurable HDR
 //! tone-mapping & Display P3 output, and lossless ISOBMFF metadata remuxing.
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 #[cfg(all(feature = "heic", feature = "heic-encoder"))]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "metadata")]
+use heifer::strip_exif_gps;
 #[cfg(all(feature = "heic", feature = "heic-encoder"))]
 use heifer::{
     DecodeControl, DecodeProgress, Error, MetadataAction, MetadataPatch, Options, PreviewOptions,
     ReadError, Region, remux_metadata,
 };
-use heifer::{HdrImage, ToneMapCurve, strip_exif_gps};
+use heifer::{HdrImage, ToneMapCurve};
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 struct CountingReader<R> {
     inner: R,
     bytes_read: usize,
 }
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 impl<R> CountingReader<R> {
     fn new(inner: R) -> Self {
         Self {
@@ -29,7 +31,7 @@ impl<R> CountingReader<R> {
     }
 }
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
@@ -38,7 +40,7 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 impl<R: Seek> Seek for CountingReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.inner.seek(pos)
@@ -47,6 +49,7 @@ impl<R: Seek> Seek for CountingReader<R> {
 
 /// Builds a synthetic little-endian TIFF EXIF buffer containing IFD0 (`Make`, `Orientation`,
 /// optional `GPSInfo` IFD with ASCII + RATIONAL coordinates) and `ExifIFD` (`DateTimeOriginal`).
+#[cfg(feature = "metadata")]
 fn sample_exif_with_gps(make: &[u8; 6], include_gps: bool) -> Vec<u8> {
     // Layout:
     //   0..8:    "II*\0" + offset 8
@@ -185,6 +188,7 @@ fn tone_map_curves_and_display_p3_behavior() {
     );
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn strip_exif_gps_preserves_other_tags_and_scrubs_payload() {
     let tiff = sample_exif_with_gps(b"Canon\0", true);
@@ -398,7 +402,7 @@ fn inject_transforms(
     [ftyp, &final_meta, mdat_raw].concat()
 }
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 #[test]
 fn region_decode_matches_full_crop_across_transforms_and_reader_skips_tiles() {
     use heifer::{
@@ -605,7 +609,7 @@ fn sequences_follow_the_memory_budget() {
     assert!(decode(2 * frame).is_err());
 }
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "metadata"))]
 #[test]
 fn lossless_metadata_remux_preserves_pixels_across_single_grid_and_sequence() {
     use heifer::{
@@ -742,7 +746,7 @@ fn lossless_metadata_remux_preserves_pixels_across_single_grid_and_sequence() {
     );
 }
 
-#[cfg(all(feature = "avif", feature = "avif-encoder"))]
+#[cfg(all(feature = "avif", feature = "avif-encoder", feature = "metadata"))]
 #[test]
 fn region_and_metadata_remux_work_on_avif() {
     use heifer::{
@@ -789,7 +793,7 @@ fn region_and_metadata_remux_work_on_avif() {
     );
 }
 
-#[cfg(all(feature = "heic", feature = "heic-encoder"))]
+#[cfg(all(feature = "heic", feature = "heic-encoder", feature = "color"))]
 #[test]
 fn decode_display_p3_converts_srgb_and_preserves_p3_primaries() {
     use heifer::{EncodeOptions, decode_display_p3, decode_display_p3_rgba8, encode_rgba8};
