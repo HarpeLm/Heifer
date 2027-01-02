@@ -2,7 +2,7 @@
 name = "heifer-png"
 description = "Pure-Rust PNG and APNG decoder and encoder: every colour type, 1 to 16 bits, interlacing, animations and metadata — no third-party dependency, no unsafe code"
 readme = "README.md"
-version = "1.0.0"
+version = "1.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
