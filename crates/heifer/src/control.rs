@@ -9,6 +9,7 @@ pub(crate) trait ControlExt {
     /// `Err(Error::Cancelled)` once [`DecodeControl::cancel`] has been called.
     fn check(&self) -> Result<(), Error>;
     /// Reports `completed` units of work out of `total`.
+    #[cfg(any(feature = "_heif", feature = "png"))]
     fn report(&self, completed: usize, total: usize);
 }
 
@@ -21,6 +22,7 @@ impl ControlExt for DecodeControl {
         }
     }
 
+    #[cfg(any(feature = "_heif", feature = "png"))]
     fn report(&self, completed: usize, total: usize) {
         self.report_progress(DecodeProgress::new(completed, total));
     }
