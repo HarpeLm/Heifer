@@ -1467,4 +1467,271 @@ mod tests {
         assert_eq!(info1.item_type, FourCC(*b"Exif"));
         assert!(info1.hidden);
     }
+
+    #[test]
+    fn iloc_bounds_and_v2_construction_method_item() {
+        // Version 3 is invalid.
+        assert!(parse_item_locations(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+
+        // Exact item count boundary for v0, v1, v2 with base_offset_size = 4.
+        for (version, header_size) in [(0u8, 10usize), (1, 12), (2, 14)] {
+            let mut buf = vec![version, 0, 0, 0, 0, 0x40]; // base_offset_size = 4
+            let count = 2u32;
+            if version < 2 {
+                buf.extend_from_slice(&(count as u16).to_be_bytes());
+            } else {
+                buf.extend_from_slice(&count.to_be_bytes());
+            }
+            // Leave only enough bytes for 1 item header + (header_size - 1).
+            buf.resize(buf.len() + header_size * 2 - 1, 0);
+            assert!(
+                matches!(
+                    parse_item_locations(&buf),
+                    Err(Error::InvalidBox {
+                        reason: "item count exceeds box size",
+                        ..
+                    })
+                ),
+                "v{version} count overflow"
+            );
+        }
+
+        // extent_count exceeding remaining bytes / extent_size (offset=4, length=4 -> 8).
+        let mut bad_ext = vec![
+            0, 0, 0, 0, // v0
+            0x44, 0x00, // offset=4, length=4, base=0, index=0
+            0, 1, // 1 item
+            0, 1, // item_id = 1
+            0, 0, // data_ref_index = 0
+            0, 2, // extent_count = 2 (needs 16 bytes)
+        ];
+        bad_ext.extend_from_slice(&[0; 8]);
+        assert!(matches!(
+            parse_item_locations(&bad_ext),
+            Err(Error::InvalidBox {
+                reason: "extent count exceeds box size",
+                ..
+            })
+        ));
+
+        // extent_size == 0 rejects extent_count > 1.
+        let zero_ext = [
+            0, 0, 0, 0, 0, 0, // all sizes 0
+            0, 1, // 1 item
+            0, 1, // id = 1
+            0, 0, // data_ref_index = 0
+            0, 2, // extent_count = 2
+        ];
+        assert!(parse_item_locations(&zero_ext).is_err());
+
+        // Valid v2 with 4-byte item_id and construction_method = 2 (Item).
+        let v2 = [
+            2, 0, 0, 0, // v2
+            0x44, 0x04, // offset=4, length=4, base=0, index=4
+            0, 0, 0, 1, // count = 1
+            0, 0, 0, 42, // item_id = 42
+            0, 2, // construction_method = Item
+            0, 0, // data_ref_index = 0
+            0, 1, // extent_count = 1
+            0, 0, 0, 1, // extent_index = 1
+            0, 0, 0, 10, // extent_offset = 10
+            0, 0, 0, 20, // extent_length = 20
+        ];
+        let locs = parse_item_locations(&v2).unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].id, 42);
+        assert_eq!(locs[0].construction_method, ConstructionMethod::Item);
+        assert_eq!(
+            locs[0].extents,
+            vec![Extent {
+                index: 1,
+                offset: 10,
+                length: 20,
+            }]
+        );
+    }
+
+    #[test]
+    fn iref_and_ipma_enforce_count_bounds_and_parse_16bit_indices() {
+        let box_bytes = |kind: &[u8; 4], content: &[u8]| {
+            let mut out = (content.len() as u32 + 8).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(content);
+            out
+        };
+        // iref v0 (id_size = 2): claims 3 refs with 4 bytes left.
+        let mut iref0 = vec![0, 0, 0, 0];
+        iref0.extend_from_slice(&box_bytes(b"dimg", &[0, 1, 0, 3, 0, 2, 0, 3]));
+        assert!(parse_item_references(&iref0).is_err());
+        // iref v1 (id_size = 4): claims 2 refs with 4 bytes left.
+        let mut iref1 = vec![1, 0, 0, 0];
+        iref1.extend_from_slice(&box_bytes(b"dimg", &[0, 0, 0, 1, 0, 2, 0, 0, 0, 2]));
+        assert!(parse_item_references(&iref1).is_err());
+
+        // ipma v0 (entry_size = 3): claims 2 entries with 5 bytes left.
+        assert!(parse_property_associations(&[0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2]).is_err());
+        // ipma v1 (entry_size = 5): claims 2 entries with 9 bytes left.
+        assert!(
+            parse_property_associations(&[1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 2])
+                .is_err()
+        );
+        // ipma flags = 0 (assoc_size = 1): claims 2 assocs with 1 byte left.
+        assert!(parse_property_associations(&[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 1]).is_err());
+        // ipma flags = 1 (assoc_size = 2): claims 2 assocs with 2 bytes left.
+        assert!(
+            parse_property_associations(&[1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 1]).is_err()
+        );
+
+        // Valid ipma v1 with flags = 1 (16-bit property indices).
+        let valid = [
+            1, 0, 0, 1, // v1, flags = 1
+            0, 0, 0, 1, // 1 item
+            0, 0, 0, 7, // item_id = 7
+            2, // 2 associations
+            0x81, 0x23, // essential = true, index = 0x123
+            0x01, 0x23, // essential = false, index = 0x123
+        ];
+        let parsed = parse_property_associations(&valid).unwrap();
+        assert_eq!(
+            parsed,
+            vec![(
+                7,
+                vec![
+                    PropertyAssociation {
+                        index: 0x123,
+                        essential: true,
+                    },
+                    PropertyAssociation {
+                        index: 0x123,
+                        essential: false,
+                    },
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn lhvc_layer_nal_units_parses_and_rejects_short() {
+        let lhvc = [
+            1, 0, 0, 0, 3, // header (5 bytes)
+            1, // 1 array
+            0x20, 0, 2, // 2 entries
+            0, 0, // empty dropped
+            0, 3, 0x40, 0x01, 0x0C,
+        ];
+        assert_eq!(
+            layer_nal_units(&lhvc).unwrap(),
+            vec![vec![0x40, 0x01, 0x0C]]
+        );
+        assert!(layer_nal_units(&lhvc[..4]).is_err());
+        assert!(layer_nal_units(&lhvc[..lhvc.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn cmpd_and_uncc_bounds_and_flags() {
+        // cmpd count > 256 rejected.
+        assert!(ComponentDescriptions::parse(&257u32.to_be_bytes()).is_err());
+
+        let make_uncc = |bit_depth_minus_1: u8,
+                         format: u8,
+                         align: u8,
+                         sampling: u8,
+                         interleave: u8,
+                         flags: u8| {
+            let mut b = vec![0, 0, 0, 0]; // v0
+            b.extend_from_slice(b"rgb3");
+            b.extend_from_slice(&1u32.to_be_bytes()); // count = 1
+            b.extend_from_slice(&0u16.to_be_bytes()); // index = 0
+            b.extend_from_slice(&[bit_depth_minus_1, format, align]);
+            b.extend_from_slice(&[sampling, interleave, 0, flags]);
+            b.extend_from_slice(&0u32.to_be_bytes()); // pixel_size
+            b.extend_from_slice(&0u32.to_be_bytes()); // row_align_size
+            b.extend_from_slice(&0u32.to_be_bytes()); // tile_align_size
+            b.extend_from_slice(&0u32.to_be_bytes()); // columns - 1
+            b.extend_from_slice(&0u32.to_be_bytes()); // rows - 1
+            b
+        };
+        let mut too_many = vec![0, 0, 0, 0];
+        too_many.extend_from_slice(b"rgb3");
+        too_many.extend_from_slice(&257u32.to_be_bytes());
+        assert!(UncompressedConfig::parse(&too_many).is_err());
+        assert!(UncompressedConfig::parse(&make_uncc(7, 4, 0, 0, 0, 0)).is_err());
+        assert!(UncompressedConfig::parse(&make_uncc(15, 0, 1, 0, 0, 0)).is_err());
+        assert!(UncompressedConfig::parse(&make_uncc(15, 0, 2, 0, 0, 0)).is_ok());
+        assert!(UncompressedConfig::parse(&make_uncc(7, 0, 0, 4, 0, 0)).is_err());
+        assert!(UncompressedConfig::parse(&make_uncc(7, 0, 0, 0, 6, 0)).is_err());
+
+        for (flags, expected) in [
+            (0x00, (false, false, false, false, false)),
+            (0x80, (true, false, false, false, false)),
+            (0x40, (false, true, false, false, false)),
+            (0x20, (false, false, true, false, false)),
+            (0x10, (false, false, false, true, false)),
+            (0x08, (false, false, false, false, true)),
+        ] {
+            let cfg = UncompressedConfig::parse(&make_uncc(7, 0, 0, 0, 0, flags)).unwrap();
+            assert_eq!(
+                (
+                    cfg.components_little_endian,
+                    cfg.block_pad_lsb,
+                    cfg.block_little_endian,
+                    cfg.block_reversed,
+                    cfg.pad_unknown,
+                ),
+                expected,
+                "flags {flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipco_tolerates_descriptive_errors_only_and_keeps_auxc_subtypes() {
+        let bx = |kind: &[u8; 4], content: &[u8]| {
+            let mut out = (content.len() as u32 + 8).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(content);
+            out
+        };
+        assert_eq!(
+            Property::parse(FourCC(*b"pixi"), &[0, 0, 0, 0, 3, 8, 8, 8]).unwrap(),
+            Property::PixelInfo(vec![8, 8, 8])
+        );
+        assert_eq!(
+            Property::parse(FourCC(*b"colr"), b"nclx\x00\x01\x00\x0d\x00\x06\x80").unwrap(),
+            Property::Color(ColorInfo::Nclx {
+                primaries: 1,
+                transfer: 13,
+                matrix: 6,
+                full_range: true,
+            })
+        );
+        assert_eq!(
+            Property::parse(FourCC(*b"colr"), b"nclx\x00\x01\x00\x0d\x00\x06\x00").unwrap(),
+            Property::Color(ColorInfo::Nclx {
+                primaries: 1,
+                transfer: 13,
+                matrix: 6,
+                full_range: false,
+            })
+        );
+
+        let mut ipco = Vec::new();
+        ipco.extend_from_slice(&bx(b"clli", &[0, 1])); // malformed descriptive
+        ipco.extend_from_slice(&bx(b"mdcv", &[0, 1])); // malformed descriptive
+        ipco.extend_from_slice(&bx(b"pixi", &[0, 0, 0, 0, 3, 8])); // malformed descriptive
+        ipco.extend_from_slice(&bx(b"auxC", b"\0\0\0\0urn:test\0\xAA\xBB"));
+        let parsed = parse_property_container_with_aux_subtypes(&ipco).unwrap();
+        assert!(parsed.malformed.is_empty());
+        assert_eq!(
+            parsed.auxiliary_subtypes,
+            vec![None, None, None, Some(vec![0xAA, 0xBB])]
+        );
+        assert!(parse_property_container(&ipco).is_ok());
+
+        // Malformed non-descriptive property is recorded and rejected by parse_property_container.
+        let bad_hvcc = bx(b"hvcC", &[2; 23]);
+        let parsed_bad = parse_property_container_with_aux_subtypes(&bad_hvcc).unwrap();
+        assert_eq!(parsed_bad.malformed.len(), 1);
+        assert!(parse_property_container(&bad_hvcc).is_err());
+    }
 }
