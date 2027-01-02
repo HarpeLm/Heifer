@@ -15,7 +15,7 @@ categories = ["multimedia::images", "multimedia::encoding", "parser-implementati
 [dependencies]
 heifer-core.workspace = true
 heifer-isobmff.workspace = true
-miniz_oxide = { version = "0.8", optional = true }
+heifer-deflate = { workspace = true, optional = true }
 brotli-decompressor = { version = "5", optional = true }
 heifer-hevc-dec = { workspace = true, optional = true }
 heifer-av1-dec = { workspace = true, optional = true }
@@ -30,8 +30,8 @@ image = { version = "0.25.8", default-features = false, optional = true }
 
 [features]
 default = ["heic", "encoder", "avif", "unci-compression"]
-# Compressed `unci` items (`defl`, `zlib`, `brot` via `miniz_oxide` and `brotli-decompressor`).
-unci-compression = ["dep:miniz_oxide", "dep:brotli-decompressor"]
+# Compressed `unci` items (`defl`, `zlib`, `brot` via `heifer-deflate` and `brotli-decompressor`).
+unci-compression = ["dep:heifer-deflate", "dep:brotli-decompressor"]
 # HEIC decoding (the `heifer-hevc-dec` crate). Without it, no HEVC code is compiled.
 heic = ["dep:heifer-hevc-dec"]
 # HEIC encoding (the `heifer-hevc-enc` crate). Without it, heifer only decodes.
