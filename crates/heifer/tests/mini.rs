@@ -1,5 +1,5 @@
 //! Files with a `mini` box (brand `mif3`) read like those with a `meta` box.
-#![cfg(all(feature = "heic", feature = "heic-encoder"))]
+#![cfg(all(feature = "heic", feature = "heic-encoder", feature = "metadata"))]
 
 use heifer::{EncodeOptions, FileKind, FileTypeResult, Image, Options, Region};
 use heifer_isobmff::HeifFile;
