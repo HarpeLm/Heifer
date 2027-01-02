@@ -264,9 +264,9 @@ fn encoder_applies_the_exif_orientation() {
     use image::ImageDecoder;
     use image::metadata::Orientation;
     let options = EncodeOptions::new().with_format(EncodeFormat::Lossless);
-    #[cfg(feature = "avif-encoder")]
+    #[cfg(all(feature = "avif", feature = "avif-encoder"))]
     let codecs = [heifer::EncodeCodec::Hevc, heifer::EncodeCodec::Av1];
-    #[cfg(not(feature = "avif-encoder"))]
+    #[cfg(not(all(feature = "avif", feature = "avif-encoder")))]
     let codecs = [heifer::EncodeCodec::Hevc];
     // With an alpha that changes too: it must be rotated with the colours.
     let mut img = gradient(24, 16);
@@ -356,14 +356,14 @@ fn lossless_16_bit_images_are_not_reduced_silently() {
     // What it says to do works.
     let reduced = heifer::decode(&write(&exact, options.with_bit_depth(10)).unwrap()).unwrap();
     assert_eq!(reduced.bit_depth, 10);
-    #[cfg(feature = "tiff-encoder")]
+    #[cfg(all(feature = "tiff", feature = "tiff-encoder"))]
     {
         let tiff = write(&exact, options.with_codec(heifer::EncodeCodec::Tiff)).unwrap();
         let tiff = heifer::decode(&tiff).unwrap();
         let samples = tiff.data.chunks_exact(4).flat_map(|p| &p[..3]);
         assert!(samples.eq(exact.as_rgb16().unwrap().as_raw()));
     }
-    #[cfg(feature = "png-encoder")]
+    #[cfg(all(feature = "png", feature = "png-encoder"))]
     {
         let png = write(&exact, options.with_codec(heifer::EncodeCodec::Png)).unwrap();
         let png = heifer::decode(&png).unwrap();
