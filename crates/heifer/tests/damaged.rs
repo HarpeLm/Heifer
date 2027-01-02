@@ -1,5 +1,5 @@
 //! Photos that are truncated or damaged in part, with `DecodeControl::with_damaged_tiles`.
-#![cfg(feature = "encoder")]
+#![cfg(all(feature = "heic", feature = "heic-encoder"))]
 
 use std::io::Cursor;
 
