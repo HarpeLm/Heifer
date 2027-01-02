@@ -708,6 +708,87 @@ fn truncated_brotli_data_are_invalid() {
     }
 }
 
+/// A Deflate stream that stores `data` as they are, in its zlib wrapper if `zlib`.
+#[cfg(feature = "unci-compression")]
+fn stored(data: &[u8], zlib: bool) -> Vec<u8> {
+    let mut out = if zlib { vec![0x78, 0x01] } else { Vec::new() };
+    let count = data.chunks(0xFFFF).len();
+    for (i, part) in data.chunks(0xFFFF).enumerate() {
+        out.push(u8::from(i + 1 == count));
+        out.extend((part.len() as u16).to_le_bytes());
+        out.extend((!(part.len() as u16)).to_le_bytes());
+        out.extend(part);
+    }
+    if zlib {
+        let (a, b) = data.iter().fold((1u32, 0u32), |(a, b), &v| {
+            let a = (a + u32::from(v)) % 65521;
+            (a, (b + a) % 65521)
+        });
+        out.extend((b << 16 | a).to_be_bytes());
+    }
+    out
+}
+
+/// Decodes one gray pixel from Deflate data, which may expand to 1 MiB + 4 bytes.
+#[cfg(feature = "unci-compression")]
+fn decode_deflate_pixel(data: &[u8], zlib: bool) -> Result<Image, Error> {
+    let mut layout = Layout::new(1, 1, &[c8()], &[0]);
+    layout.compression = Some(if zlib { *b"zlib" } else { *b"defl" });
+    heifer::decode(&uncompressed_file(&layout, data))
+}
+
+#[cfg(feature = "unci-compression")]
+#[test]
+fn deflate_data_may_expand_up_to_the_limit() {
+    for zlib in [false, true] {
+        let mut pixels = vec![7; (1 << 20) + 4];
+        let image = decode_deflate_pixel(&stored(&pixels, zlib), zlib).unwrap();
+        assert_eq!(rgba(&image, 0, 0), [7, 7, 7, 255]);
+
+        pixels.push(7);
+        let error = decode_deflate_pixel(&stored(&pixels, zlib), zlib).unwrap_err();
+        assert!(
+            matches!(&error, Error::Unsupported(why) if why.contains("size limit")),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(feature = "unci-compression")]
+#[test]
+fn compressed_deflate_data_are_read() {
+    // `zlib.compress(bytes([7]) * 100)` of Python, with and without its wrapper.
+    let data = [
+        0x78, 0x9C, 0x63, 0x67, 0xA7, 0x3D, 0x00, 0x00, 0x8A, 0x7A, 0x02, 0xBD,
+    ];
+    for (data, zlib) in [(&data[..], true), (&data[2..8], false)] {
+        let image = decode_deflate_pixel(data, zlib).unwrap();
+        assert_eq!(rgba(&image, 0, 0), [7, 7, 7, 255]);
+    }
+}
+
+#[cfg(feature = "unci-compression")]
+#[test]
+fn damaged_deflate_data_are_invalid() {
+    let invalid = |data: &[u8], zlib| {
+        let error = decode_deflate_pixel(data, zlib).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Invalid("invalid deflate payload in `unci` item")
+            ),
+            "{error}"
+        );
+    };
+    let whole = stored(&[7], false);
+    for end in 0..whole.len() {
+        invalid(&whole[..end], false);
+    }
+    let mut wrong_sum = stored(&[7], true);
+    *wrong_sum.last_mut().unwrap() ^= 1;
+    invalid(&wrong_sum, true);
+}
+
 /// A grid of 256×256 times the same gray pixel: item 2, whose location is `tile`, with the
 /// locations of other items in `more`.
 fn repeated_pixel(compression: Option<[u8; 4]>, locations: &[Vec<u8>], data: &[u8]) -> Vec<u8> {
