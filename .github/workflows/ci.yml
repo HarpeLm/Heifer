@@ -65,6 +65,11 @@ jobs:
       - run: cargo clippy -p heifer --no-default-features --features png-encoder --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features jpeg --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features unci-compression --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features _heif --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features color --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features metadata --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features hdr --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features image --all-targets -- -D warnings
       - uses: actions/cache@v5
         with:
           path: tests/fixtures
@@ -87,6 +92,11 @@ jobs:
       - run: cargo test -p heifer --no-default-features --features png
       - run: cargo test -p heifer --no-default-features --features png-encoder
       - run: cargo test -p heifer --no-default-features --features png,png-encoder
+      - run: cargo test -p heifer --no-default-features --features heic,color,metadata
+      - run: cargo test -p heifer --no-default-features --features avif,color,metadata
+      - run: cargo test -p heifer --no-default-features --features webp,color,metadata
+      - run: cargo test -p heifer --no-default-features --features png,color,metadata
+      - run: cargo test -p heifer --no-default-features --features tiff,color,metadata
   # No feature of `heifer` brings in a crate that scripts/feature-crates.txt does not list.
   features:
     runs-on: ubuntu-latest
