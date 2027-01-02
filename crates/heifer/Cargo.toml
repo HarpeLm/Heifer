@@ -29,7 +29,7 @@ heifer-webp-enc = { workspace = true, optional = true }
 image = { version = "0.25.8", default-features = false, optional = true }
 
 [features]
-default = ["heic", "encoder", "avif", "jpeg", "unci-compression"]
+default = ["heic", "encoder", "avif", "unci-compression"]
 # Compressed `unci` items (`defl`, `zlib`, `brot` via `miniz_oxide` and `brotli-decompressor`).
 unci-compression = ["dep:miniz_oxide", "dep:brotli-decompressor"]
 # HEIC decoding (the `heifer-hevc-dec` crate). Without it, no HEVC code is compiled.
