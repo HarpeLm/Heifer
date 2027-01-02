@@ -1,7 +1,7 @@
 //! Encoding of HEIC files: RGB(A) images to HEVC-coded HEIF, in 8 or 10 bits.
 //!
 //! ```
-//! # #[cfg(feature = "encoder")]
+//! # #[cfg(all(feature = "heic", feature = "heic-encoder"))]
 //! # {
 //! let (width, height) = (64, 48);
 //! let rgba = vec![200u8; width * height * 4];
@@ -23,27 +23,27 @@
 //! writes WebP files too (8-bit, 4:2:0 or lossless, with alpha), and with `tiff-encoder`, TIFF
 //! ones (8 or 16 bits, lossless, with alpha).
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
     Rows16, SequenceEncoder, SpareThreads, SpeedPreset, encode_rows16,
 };
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 use heifer_isobmff::boxes::ColorInfo;
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 use heifer_isobmff::boxes::HevcConfig;
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 use heifer_isobmff::writer::HeifWriter;
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 use heifer_isobmff::writer::{ALPHA_URN, ImageSpec, SequenceTrack};
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 use heifer_isobmff::{ItemId, is_image_profile};
 
 use crate::{Error, HdrImage, Image, Metadata};
 
-#[cfg(not(feature = "encoder"))]
+#[cfg(not(feature = "heic-encoder"))]
 fn no_hevc_encoder() -> Error {
-    Error::Unsupported("HEIC encoding requires the `encoder` feature".into())
+    Error::Unsupported("HEIC encoding requires the `heic-encoder` feature".into())
 }
 
 #[cfg(feature = "avif-encoder")]
@@ -56,17 +56,17 @@ mod tiff;
 mod webp;
 
 /// Size of the grid tiles of AVIF images.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 const TILE: u32 = 1024;
 
 /// Longest side and most samples of an HEVC image coded as a single picture. Tiles cost the
 /// predictions across their edges, but larger images are read much faster on several cores.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 const MAX_PICTURE: (u32, u64) = (2048, 1 << 21);
 
 /// Number of columns and rows of pictures that code an HEVC image, and their size: tiles of about
 /// a megapixel, that share the image evenly.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn hevc_tiles(width: u32, height: u32) -> (u32, u32, (u32, u32)) {
     if width.max(height) <= MAX_PICTURE.0 && u64::from(width) * u64::from(height) <= MAX_PICTURE.1 {
         return (1, 1, (width, height));
@@ -122,7 +122,7 @@ pub enum EncodeSpeed {
     Fastest,
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 impl EncodeSpeed {
     const fn preset(self) -> SpeedPreset {
         match self {
@@ -139,7 +139,7 @@ impl EncodeSpeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum EncodeCodec {
-    /// HEVC: a HEIC file (default; requires the `encoder` feature).
+    /// HEVC: a HEIC file (default; requires the `heic-encoder` feature).
     #[default]
     Hevc,
     /// AV1: an AVIF file (8/10/12-bit, YCbCr 4:2:0, 4:2:2, 4:4:4 or lossless; requires the
@@ -408,14 +408,14 @@ impl EncodeOptions {
     }
 
     pub(crate) fn check_supported(&self) -> Result<(), Error> {
-        #[cfg(not(feature = "encoder"))]
+        #[cfg(not(feature = "heic-encoder"))]
         if self.codec == EncodeCodec::Hevc {
             return Err(no_hevc_encoder());
         }
         Ok(())
     }
 
-    #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+    #[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
     fn sequence_keyframe_interval(&self) -> usize {
         if self.keyframe_interval == 0 {
             SEQUENCE_KEYFRAME_INTERVAL
@@ -662,7 +662,7 @@ pub fn encode_to_size(
 
 /// Units per second of the durations of an encoded sequence: milliseconds.
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder"
 ))]
@@ -692,7 +692,7 @@ const SEQUENCE_KEYFRAME_INTERVAL: usize = 30;
 /// frame and every colour.
 ///
 /// ```
-/// # #[cfg(feature = "encoder")]
+/// # #[cfg(feature = "heic-encoder")]
 /// # {
 /// let red = heifer::Image::filled(64, 48, 8, [255, 0, 0, 255]);
 /// let blue = heifer::Image::filled(64, 48, 8, [0, 0, 255, 255]);
@@ -787,7 +787,7 @@ pub fn encode_sequence_with_metadata(
         return avif::encode_sequence(frames, durations, bit_depth, has_alpha, src_max, options);
     }
 
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     {
         let mut writer = HeifWriter::new();
         // The first frame as a still image, coded like a photo (tiles, thumbnail).
@@ -963,7 +963,7 @@ pub fn encode_sequence_with_metadata(
         writer.set_sequence(track);
         Ok(writer.finish())
     }
-    #[cfg(not(feature = "encoder"))]
+    #[cfg(not(feature = "heic-encoder"))]
     {
         let _ = (bit_depth, has_alpha, pixel_at);
         Err(no_hevc_encoder())
@@ -1008,7 +1008,7 @@ pub fn encode_sequence_to_size(
     })
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn build_sequence_track(
     width: u32,
     height: u32,
@@ -1145,12 +1145,12 @@ pub fn encode_hdr_with_metadata(
     if options.is_png() {
         return Err(Error::Unsupported("HDR gain maps in PNG files".into()));
     }
-    #[cfg(not(any(feature = "encoder", feature = "avif-encoder")))]
+    #[cfg(not(any(feature = "heic-encoder", feature = "avif-encoder")))]
     {
         let _ = (base, hdr, metadata, options);
         Err(no_hevc_encoder())
     }
-    #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+    #[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
     {
         if (base.width, base.height) != (hdr.width, hdr.height) {
             return Err(Error::Invalid(
@@ -1201,7 +1201,7 @@ pub fn encode_hdr_with_metadata(
 /// The monochrome gain map of `hdr` relative to `base`, at half resolution: one byte per sample,
 /// where 255 is the headroom. The gain is the brightest channel ratio, averaged in log2 over
 /// each 2×2 block.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
     let (w, h) = (base.width as usize, base.height as usize);
     let max = base.max_value();
@@ -1245,7 +1245,7 @@ fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
 }
 
 /// Encodes `map` (one byte per sample) as a hidden monochrome image or grid.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn encode_monochrome(
     writer: &mut HeifWriter,
     width: u32,
@@ -1257,12 +1257,12 @@ fn encode_monochrome(
     if options.codec == EncodeCodec::Av1 {
         return avif::encode_monochrome(writer, width, height, map, options);
     }
-    #[cfg(not(feature = "encoder"))]
+    #[cfg(not(feature = "heic-encoder"))]
     {
         let _ = (writer, width, height, map, options);
         Err(no_hevc_encoder())
     }
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     {
         let source = Source {
             width,
@@ -1340,7 +1340,7 @@ fn check_input(width: u32, height: u32, len: usize, channels: usize) -> Result<(
 }
 
 /// sRGB colour space with the BT.601 matrix, full range: the usual colours of HEIC photos.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 const COLOR: ColorInfo = ColorInfo::Nclx {
     primaries: 1,
     transfer: 13,
@@ -1349,7 +1349,7 @@ const COLOR: ColorInfo = ColorInfo::Nclx {
 };
 
 /// sRGB colour space with the identity matrix (GBR planes), as lossless images are coded.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 const COLOR_GBR: ColorInfo = ColorInfo::Nclx {
     primaries: 1,
     transfer: 13,
@@ -1394,7 +1394,7 @@ pub(crate) fn encode_pixels(
         );
         return png::encode_pixels(size, bit_depth, has_alpha, metadata, options, pixels);
     }
-    #[cfg(not(any(feature = "encoder", feature = "avif-encoder")))]
+    #[cfg(not(any(feature = "heic-encoder", feature = "avif-encoder")))]
     {
         let _ = (
             width,
@@ -1408,7 +1408,7 @@ pub(crate) fn encode_pixels(
         );
         Err(no_hevc_encoder())
     }
-    #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+    #[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
     {
         options.check_supported()?;
         let mut writer = HeifWriter::new();
@@ -1428,7 +1428,7 @@ pub(crate) fn encode_pixels(
 }
 
 /// Encodes an image into `writer`, with a thumbnail and its metadata; returns the image's ID.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 #[allow(clippy::too_many_arguments)]
 fn encode_into(
     writer: &mut HeifWriter,
@@ -1520,7 +1520,7 @@ fn encode_into(
 }
 
 /// The image to encode: its size, bits per sample, and RGBA pixels by index.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 struct Source<F> {
     width: u32,
     height: u32,
@@ -1529,7 +1529,7 @@ struct Source<F> {
     pixels: F,
 }
 
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 impl<F: Fn(usize, &mut [[u16; 4]])> Source<F> {
     #[cfg(feature = "avif-encoder")]
     fn pixel(&self, i: usize) -> [u16; 4] {
@@ -1563,7 +1563,7 @@ fn rgba_pixels<T: Copy + Sync>(
 }
 
 /// The pixels that `pixel` gives by their index.
-#[cfg(any(feature = "encoder", feature = "avif-encoder", feature = "image"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder", feature = "image"))]
 pub(crate) fn one_by_one(
     pixel: impl Fn(usize) -> [u16; 4] + Sync,
 ) -> impl Fn(usize, &mut [[u16; 4]]) + Sync {
@@ -1586,17 +1586,17 @@ fn scaled(from: u32, to: u32) -> impl Fn(u16) -> u16 + Copy + Sync {
 }
 
 /// Longest side of thumbnails, in pixels (as in iPhone photos).
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 const THUMBNAIL: u32 = 320;
 
 /// Fewest pixels of an image that gets a thumbnail. Below, it would be 5 to 20% of the file,
 /// to spare viewers a few milliseconds.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 const THUMBNAIL_PIXELS: u64 = 1 << 22;
 
 /// A thumbnail of the image: its size and RGBA pixels, each the average of the pixels it
 /// covers.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn thumbnail<F: Fn(usize, &mut [[u16; 4]])>(source: &Source<F>) -> (u32, u32, Vec<[u16; 4]>) {
     let (w, h) = (source.width as usize, source.height as usize);
     let scale = f64::from(THUMBNAIL) / w.max(h) as f64;
@@ -1637,7 +1637,7 @@ fn thumbnail<F: Fn(usize, &mut [[u16; 4]])>(source: &Source<F>) -> (u32, u32, Ve
 
 /// Encodes the pixels into `writer`; returns the ID of the image (picture or grid). `icc`, if
 /// given, is attached to every image item and replaces the `nclx` colour information.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn encode_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
@@ -1660,13 +1660,13 @@ fn encode_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 }
 
 /// An image coded by [`code_image`], not yet written.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 enum Coded {
     /// One picture, and its alpha picture.
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     Single(EncodedPicture, Option<EncodedPicture>),
     /// Columns, rows, the tiles of a grid row by row, and those of its alpha grid.
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     Grid(
         (u32, u32),
         (u32, u32),
@@ -1678,7 +1678,7 @@ enum Coded {
 }
 
 /// `nclx` colour primaries, transfer characteristics and matrix of HEVC pictures.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn hevc_colour(icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat) -> [u16; 3] {
     let (primaries, transfer, matrix) = options.nclx.unwrap_or((1, 13, 6));
     let (primaries, transfer) = if icc.is_some() {
@@ -1694,7 +1694,7 @@ fn hevc_colour(icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat
 }
 
 /// Codes the pixels as a picture, or the tiles of a grid, and its alpha, for [`add_image`].
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
@@ -1706,12 +1706,12 @@ fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     if options.codec == EncodeCodec::Av1 {
         return avif::code_image(source, has_alpha, icc, options, format).map(Coded::Av1);
     }
-    #[cfg(not(feature = "encoder"))]
+    #[cfg(not(feature = "heic-encoder"))]
     {
         let _ = (source, has_alpha, icc, options, format);
         Err(no_hevc_encoder())
     }
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     {
         let (width, height) = (source.width, source.height);
         let qp = options.qp();
@@ -1773,7 +1773,7 @@ fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 
 /// Writes an image coded by [`code_image`] into `writer`; returns the ID of the image (picture
 /// or grid).
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn add_image(
     writer: &mut HeifWriter,
     coded: Coded,
@@ -1783,9 +1783,9 @@ fn add_image(
     options: &EncodeOptions,
     format: EncodeFormat,
 ) -> ItemId {
-    #[cfg(not(feature = "encoder"))]
+    #[cfg(not(feature = "heic-encoder"))]
     let _ = (size, bit_depth, format);
-    #[cfg(feature = "encoder")]
+    #[cfg(feature = "heic-encoder")]
     let hevc_nclx = |icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat| {
         let [primaries, transfer, matrix] = hevc_colour(icc, options, format);
         ColorInfo::Nclx {
@@ -1798,7 +1798,7 @@ fn add_image(
     match coded {
         #[cfg(feature = "avif-encoder")]
         Coded::Av1(coded) => avif::add_image(writer, &coded, icc, options),
-        #[cfg(feature = "encoder")]
+        #[cfg(feature = "heic-encoder")]
         Coded::Single(picture, alpha) => {
             let custom_nclx = hevc_nclx(icc, options, format);
             let nclx = icc.is_none().then_some(match (format, options.nclx) {
@@ -1812,7 +1812,7 @@ fn add_image(
             }
             image
         }
-        #[cfg(feature = "encoder")]
+        #[cfg(feature = "heic-encoder")]
         Coded::Grid((columns, rows), tile, tiles, alpha) => {
             let (width, height) = size;
             let custom_nclx = hevc_nclx(icc, options, format);
@@ -1853,7 +1853,7 @@ fn add_image(
 }
 
 /// Encodes all the tiles of a grid, in parallel. Returns them row by row.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn encode_tiles<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     (columns, rows): (u32, u32),
@@ -1920,7 +1920,7 @@ fn encode_tiles<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 /// Encodes the `size` region at `origin` of the image: its colour, in the chroma format and
 /// coding mode of `format`, or its alpha channel (monochrome, lossless when `format` is).
 /// Pixels outside the image repeat the nearest edge.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn encode_region<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     origin: (u32, u32),
@@ -1974,7 +1974,7 @@ fn encode_region<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 
 /// What `pick` makes of the pixels of line `y` of a region. Pixels outside the image repeat the
 /// nearest edge.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 #[inline(always)]
 fn split_line<const N: usize>(
     source: &Source<impl Fn(usize, &mut [[u16; 4]])>,
@@ -2008,7 +2008,7 @@ fn split_line<const N: usize>(
 
 /// How many of `threads` threads the conversion of `pixels` pixels is worth: starting one takes as
 /// long as converting ten thousand of them.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn threads_for(pixels: usize, threads: usize) -> usize {
     // Tests and fuzzing use small pictures, and must reach the threads.
     let per_thread = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 16 };
@@ -2017,7 +2017,7 @@ fn threads_for(pixels: usize, threads: usize) -> usize {
 
 /// Converts RGBA pixels into GBR planes (G = Y, B = Cb, R = Cr) with identity colour matrix for
 /// lossless coding.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn gbr_planes(
     at: &impl Fn(usize, usize) -> [u16; 4],
     w: usize,
@@ -2040,7 +2040,7 @@ fn gbr_planes(
 }
 
 /// Converts RGBA pixels to YCbCr planes, as [`ycbcr_lines`] does, on `threads` threads.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn ycbcr_planes_with_matrix(
     source: &Source<impl Fn(usize, &mut [[u16; 4]]) + Sync>,
     origin: (u32, u32),
@@ -2072,7 +2072,7 @@ fn ycbcr_planes_with_matrix(
 }
 
 /// How many luma samples a chroma sample stands for.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn subsampling(format: EncodeFormat) -> (usize, usize) {
     match format {
         EncodeFormat::Ycbcr444 => (1, 1),
@@ -2085,7 +2085,7 @@ fn subsampling(format: EncodeFormat) -> (usize, usize) {
 /// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
 /// The area has `w`×`h` pixels from `origin` on; those outside the image repeat the nearest edge.
 /// Fills the lines that `planes` hold, from luma line `first` on; without chroma if it is empty.
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 fn ycbcr_lines(
     source: &Source<impl Fn(usize, &mut [[u16; 4]])>,
     origin: (u32, u32),
@@ -2224,7 +2224,7 @@ fn ycbcr_lines(
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn hevc_config(picture: &EncodedPicture, bit_depth: u8) -> HevcConfig {
     HevcConfig::new(
         picture.profile_idc,
@@ -2235,7 +2235,7 @@ fn hevc_config(picture: &EncodedPicture, bit_depth: u8) -> HevcConfig {
     )
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn picture_spec(picture: &EncodedPicture, size: (u32, u32), bit_depth: u8) -> ImageSpec<'_> {
     let config = hevc_config(picture, bit_depth);
     let mut spec = ImageSpec::new(picture.width, picture.height, config, &picture.slices);
@@ -2246,7 +2246,7 @@ fn picture_spec(picture: &EncodedPicture, size: (u32, u32), bit_depth: u8) -> Im
 /// Adds a coded picture of an image of `size` (the picture may be larger: odd sizes are
 /// rounded up in 4:2:0, then cropped with `clap`). `color` is written as `nclx` for colour
 /// pictures; `icc` is attached to the item.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn add_picture(
     writer: &mut HeifWriter,
     picture: &EncodedPicture,
@@ -2267,7 +2267,7 @@ fn add_picture(
     id
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn add_alpha_picture(
     writer: &mut HeifWriter,
     image: ItemId,
@@ -2278,7 +2278,7 @@ fn add_alpha_picture(
     writer.add_alpha(image, &picture_spec(picture, size, bit_depth))
 }
 
-#[cfg(all(test, any(feature = "encoder", feature = "avif-encoder")))]
+#[cfg(all(test, any(feature = "heic-encoder", feature = "avif-encoder")))]
 mod tests {
     use super::*;
 
