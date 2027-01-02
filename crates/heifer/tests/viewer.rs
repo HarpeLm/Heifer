@@ -1,5 +1,10 @@
 //! `Viewer`: whatever was looked at before, a view is that part of the whole image.
-#![cfg(all(feature = "heic", feature = "heic-encoder"))]
+#![cfg(all(
+    feature = "heic",
+    feature = "heic-encoder",
+    feature = "color",
+    feature = "metadata"
+))]
 
 use std::sync::{Arc, Mutex};
 
