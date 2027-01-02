@@ -124,7 +124,7 @@ features are:
 | `png` | PNG and APNG decoding | `heifer-png` |
 | `png-encoder` | PNG and APNG encoding via `EncodeOptions::codec` | `encoder`, `png` |
 | `image` | `image` crate decoder, encoder and `image::open` hooks | `image` 0.25 |
-| `unci-compression` | compressed `unci` items (`defl`, `zlib`, `brot`) | `miniz_oxide`, `brotli-decompressor` |
+| `unci-compression` | compressed `unci` items (`defl`, `zlib`, `brot`) | `heifer-deflate`, `brotli-decompressor` |
 
 Decode-only builds use `default-features = false` plus the formats to read, for
 example `features = ["heic", "avif"]`. CI checks each format and encoder combination
