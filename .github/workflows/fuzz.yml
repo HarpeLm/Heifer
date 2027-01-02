@@ -27,29 +27,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pre-1.13 focus: all 20 slots go to targets covering code changed since 1.12.1
-        # (unchanged png, webp, cabac, info, image_decoder and container are paused until after 1.13).
+        # Every target of fuzz/Cargo.toml, and a second machine for the newest or deepest code. 20 entries:
+        # GitHub runs no more jobs at the same time, others would wait for hours. The second machines of
+        # encode and av1, which had run for 800 and 1200 hours, went to the two targets of JPEG.
         include:
-          - { target: jpeg,        shard: 1 }
-          - { target: jpeg,        shard: 2, overflow_checks: true }
-          - { target: jpeg,        shard: 3, overflow_checks: true }
-          - { target: jpeg_encode, shard: 1 }
-          - { target: jpeg_encode, shard: 2, overflow_checks: true }
-          - { target: jpeg_encode, shard: 3, overflow_checks: true }
-          - { target: hevc,        shard: 1 }
-          - { target: hevc,        shard: 2, overflow_checks: true }
-          - { target: hevc,        shard: 3, overflow_checks: true }
-          - { target: decode,      shard: 1 }
-          - { target: decode,      shard: 2, overflow_checks: true }
-          - { target: preview,     shard: 1 }
-          - { target: preview,     shard: 2, overflow_checks: true }
-          - { target: tiff,        shard: 1, overflow_checks: true }
-          - { target: av1,         shard: 1, overflow_checks: true }
-          - { target: parallel,    shard: 1, overflow_checks: true }
-          - { target: gain_map,    shard: 1, overflow_checks: true }
-          - { target: webp_encode, shard: 1, overflow_checks: true }
-          - { target: encode,      shard: 1, overflow_checks: true }
-          - { target: av1_encode,  shard: 1, overflow_checks: true }
+          - { target: hevc,          shard: 1 }
+          - { target: hevc,          shard: 2, overflow_checks: true }
+          - { target: decode,        shard: 1 }
+          - { target: parallel,      shard: 1 }
+          - { target: container,     shard: 1 }
+          - { target: cabac,         shard: 1 }
+          - { target: encode,        shard: 1, overflow_checks: true }
+          - { target: info,          shard: 1 }
+          - { target: image_decoder, shard: 1 }
+          - { target: preview,       shard: 1, overflow_checks: true }
+          - { target: gain_map,      shard: 1 }
+          - { target: av1,           shard: 1, overflow_checks: true }
+          - { target: av1_encode,    shard: 1, overflow_checks: true }
+          - { target: webp,          shard: 1 }
+          - { target: webp,          shard: 2, overflow_checks: true }
+          - { target: webp_encode,   shard: 1, overflow_checks: true }
+          - { target: tiff,          shard: 1, overflow_checks: true }
+          - { target: png,           shard: 1, overflow_checks: true }
+          - { target: jpeg,          shard: 1, overflow_checks: true }
+          - { target: jpeg_encode,   shard: 1, overflow_checks: true }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
