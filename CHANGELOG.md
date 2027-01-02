@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Changed**
+
+- **Compressed `unci` items (`heifer`)**: `heifer-deflate` now reads the Deflate and zlib ones instead of `miniz_oxide`, which is no longer a dependency. Data that expand past the limit give `Error::Unsupported`, as Brotli ones do, instead of `Error::Invalid`.
+
 ## 1.13.0 - 2027-01-02
 
 **Added**
