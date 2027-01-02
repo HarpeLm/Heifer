@@ -94,7 +94,7 @@ against conformance streams and reference decoders where available.
   decode their smallest HEVC thumbnail. From files whose thumbnails
   are exclusively `jpeg` items, such as those of Fujifilm cameras, they decode the smallest one with
   the shape of the photo (the smaller ones may have black bars), turned as the photo is. This is the
-  `jpeg` feature, on by default: without it, these files return `Error::Unsupported`.
+  `jpeg` feature, off by default: enable it to read these thumbnails; without it, these files return `Error::Unsupported`.
 - **Sequence-only files (`.heics` / MP4 without `meta`):** `read_info` and `read_info_reader`
   succeed with `has_primary_image = false` and `has_sequence = true`, and frames are read through
   `decode_sequence*` / `decode_sequence_reader*`. Still-image entry points (`decode`,
