@@ -188,8 +188,10 @@ mod with_the_feature {
     }
 
     /// Little-endian TIFF data whose only tag is an orientation of 6.
+    #[cfg(feature = "metadata")]
     const EXIF: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
 
+    #[cfg(feature = "metadata")]
     #[test]
     fn metadata() {
         let icc = profile(1.8);
@@ -218,7 +220,12 @@ mod with_the_feature {
     }
 
     /// The colours are converted as those of a HEIC file with the same pixels and profile.
-    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
+    #[cfg(all(
+        feature = "heic",
+        feature = "heic-encoder",
+        feature = "color",
+        feature = "metadata"
+    ))]
     #[test]
     fn colours_are_converted_like_those_of_heif() {
         let icc = profile(1.8);
