@@ -3,13 +3,16 @@
 
 use std::fmt::Debug;
 
+#[cfg(feature = "_heif")]
 use heifer::{
-    ALPHA_URN, AuxiliaryImage, ContentLightLevel, DEPTH_URN, Dataset, DecodeControl,
-    DecodeProgress, DepthInfo, DepthRepresentation, Error, Exif, FileKind, FileTypeResult, FourCC,
-    FrameInfo, GainMap, Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId,
-    MasteringDisplayColourVolume, Metadata, MetadataAction, MetadataPatch, Options, PreviewOptions,
-    ReadError, Region, RegionItem, Regions, Sample, SequenceFrames, SequenceInfo, SequenceReader,
-    ToneMapCurve, UserDescription, Viewer, color::ColorParams,
+    ALPHA_URN, AuxiliaryImage, DEPTH_URN, Geometry, HeifFile, ItemId, MetadataAction,
+    MetadataPatch, RegionItem, Regions, UserDescription, picture::ColorParams,
+};
+use heifer::{
+    ContentLightLevel, Dataset, DecodeControl, DecodeProgress, DepthInfo, DepthRepresentation,
+    Error, Exif, FileKind, FileTypeResult, FourCC, FrameInfo, GainMap, HdrImage, Image, ImageInfo,
+    Iptc, MasteringDisplayColourVolume, Metadata, Options, PreviewOptions, ReadError, Region,
+    Sample, SequenceFrames, SequenceInfo, SequenceReader, ToneMapCurve, Viewer,
 };
 
 fn assert_send<T: Send>() {}
@@ -30,8 +33,11 @@ fn public_errors_and_constants() {
     assert_error::<ReadError>();
     assert_debug::<ReadError>();
 
-    assert!(!ALPHA_URN.is_empty());
-    assert!(!DEPTH_URN.is_empty());
+    #[cfg(feature = "_heif")]
+    {
+        assert!(!ALPHA_URN.is_empty());
+        assert!(!DEPTH_URN.is_empty());
+    }
 }
 
 #[test]
@@ -71,11 +77,14 @@ fn public_options_and_info_types() {
     assert_clone::<ImageInfo>();
     assert_eq::<ImageInfo>();
 
-    assert_send_sync::<ColorParams>();
-    assert_debug::<ColorParams>();
-    assert_copy::<ColorParams>();
-    assert_clone::<ColorParams>();
-    assert_eq::<ColorParams>();
+    #[cfg(feature = "_heif")]
+    {
+        assert_send_sync::<ColorParams>();
+        assert_debug::<ColorParams>();
+        assert_copy::<ColorParams>();
+        assert_clone::<ColorParams>();
+        assert_eq::<ColorParams>();
+    }
 }
 
 #[test]
@@ -90,10 +99,13 @@ fn public_image_metadata_and_container_types() {
     assert_clone::<Image<u16>>();
     assert_eq::<Image<u16>>();
 
-    assert_send_sync::<AuxiliaryImage>();
-    assert_debug::<AuxiliaryImage>();
-    assert_clone::<AuxiliaryImage>();
-    assert_eq::<AuxiliaryImage>();
+    #[cfg(feature = "_heif")]
+    {
+        assert_send_sync::<AuxiliaryImage>();
+        assert_debug::<AuxiliaryImage>();
+        assert_clone::<AuxiliaryImage>();
+        assert_eq::<AuxiliaryImage>();
+    }
 
     assert_send_sync::<Metadata>();
     assert_debug::<Metadata>();
@@ -115,10 +127,13 @@ fn public_image_metadata_and_container_types() {
     assert_default::<MasteringDisplayColourVolume>();
     assert_eq::<MasteringDisplayColourVolume>();
 
-    assert_send_sync::<Regions>();
-    assert_debug::<Regions>();
-    assert_clone::<Regions>();
-    assert_eq::<Regions>();
+    #[cfg(feature = "_heif")]
+    {
+        assert_send_sync::<Regions>();
+        assert_debug::<Regions>();
+        assert_clone::<Regions>();
+        assert_eq::<Regions>();
+    }
 
     assert_send_sync::<Exif<'static>>();
     assert_debug::<Exif<'static>>();
@@ -178,29 +193,32 @@ fn public_image_metadata_and_container_types() {
     assert_clone::<FourCC>();
     assert_eq::<FourCC>();
 
-    assert_send_sync::<ItemId>();
-    assert_debug::<ItemId>();
-    assert_copy::<ItemId>();
-    assert_clone::<ItemId>();
-    assert_eq::<ItemId>();
+    #[cfg(feature = "_heif")]
+    {
+        assert_send_sync::<ItemId>();
+        assert_debug::<ItemId>();
+        assert_copy::<ItemId>();
+        assert_clone::<ItemId>();
+        assert_eq::<ItemId>();
 
-    assert_send_sync::<Geometry>();
-    assert_debug::<Geometry>();
-    assert_clone::<Geometry>();
-    assert_eq::<Geometry>();
+        assert_send_sync::<Geometry>();
+        assert_debug::<Geometry>();
+        assert_clone::<Geometry>();
+        assert_eq::<Geometry>();
 
-    assert_send_sync::<RegionItem>();
-    assert_debug::<RegionItem>();
-    assert_clone::<RegionItem>();
-    assert_eq::<RegionItem>();
+        assert_send_sync::<RegionItem>();
+        assert_debug::<RegionItem>();
+        assert_clone::<RegionItem>();
+        assert_eq::<RegionItem>();
 
-    assert_send_sync::<UserDescription>();
-    assert_debug::<UserDescription>();
-    assert_clone::<UserDescription>();
-    assert_eq::<UserDescription>();
+        assert_send_sync::<UserDescription>();
+        assert_debug::<UserDescription>();
+        assert_clone::<UserDescription>();
+        assert_eq::<UserDescription>();
 
-    assert_send_sync::<HeifFile<'static>>();
-    assert_debug::<HeifFile<'static>>();
+        assert_send_sync::<HeifFile<'static>>();
+        assert_debug::<HeifFile<'static>>();
+    }
 }
 
 #[cfg(any(
@@ -286,19 +304,22 @@ fn public_v1_2_types() {
     assert_default::<ToneMapCurve>();
     assert_eq::<ToneMapCurve>();
 
-    assert_send_sync::<MetadataAction<'static>>();
-    assert_debug::<MetadataAction<'static>>();
-    assert_copy::<MetadataAction<'static>>();
-    assert_clone::<MetadataAction<'static>>();
-    assert_default::<MetadataAction<'static>>();
-    assert_eq::<MetadataAction<'static>>();
+    #[cfg(feature = "_heif")]
+    {
+        assert_send_sync::<MetadataAction<'static>>();
+        assert_debug::<MetadataAction<'static>>();
+        assert_copy::<MetadataAction<'static>>();
+        assert_clone::<MetadataAction<'static>>();
+        assert_default::<MetadataAction<'static>>();
+        assert_eq::<MetadataAction<'static>>();
 
-    assert_send_sync::<MetadataPatch<'static>>();
-    assert_debug::<MetadataPatch<'static>>();
-    assert_copy::<MetadataPatch<'static>>();
-    assert_clone::<MetadataPatch<'static>>();
-    assert_default::<MetadataPatch<'static>>();
-    assert_eq::<MetadataPatch<'static>>();
+        assert_send_sync::<MetadataPatch<'static>>();
+        assert_debug::<MetadataPatch<'static>>();
+        assert_copy::<MetadataPatch<'static>>();
+        assert_clone::<MetadataPatch<'static>>();
+        assert_default::<MetadataPatch<'static>>();
+        assert_eq::<MetadataPatch<'static>>();
+    }
 }
 
 /// `Image`, `Sample`, `DecodeControl` and `DecodeProgress` come from `heifer-core`, where
