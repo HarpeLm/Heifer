@@ -351,7 +351,7 @@ fn sync_samples_that_are_not_random_access_pictures_decode_the_same_in_parallel(
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn encoded_sequences_read_back() {
     // 12 frames whose brightness grows, of an odd size (rounded up in 4:2:0, then cropped).
@@ -413,7 +413,7 @@ fn encoded_sequences_read_back() {
     assert!(heifer::decode_sequence_frame(&bytes, 7).is_ok());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn encode_sequence_refuses_bad_input() {
     let a = heifer::Image::filled(32, 32, 8, [10, 20, 30, 255]);
@@ -425,7 +425,7 @@ fn encode_sequence_refuses_bad_input() {
     assert!(heifer::encode_sequence(std::slice::from_ref(&a), &[f64::NAN], &o).is_err());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn transparent_sequences_keep_alpha_and_keyframe_interval() {
     // 10 frames of 65×49 with moving alpha and custom keyframe interval 4 (keyframes at 0, 4, 8).
@@ -507,7 +507,7 @@ fn transparent_sequences_keep_alpha_and_keyframe_interval() {
     assert!(heifer::encode_sequence_to_size(&frames, &durations, 100, &options).is_err());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn long_encoded_sequences_have_a_keyframe_every_30_frames() {
     // 64 frames of a scene moving 2 samples right per frame.
@@ -552,7 +552,7 @@ fn long_encoded_sequences_have_a_keyframe_every_30_frames() {
     eprintln!("64 frames {w}x{h}: {} bytes", bytes.len());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 /// macOS does not show the sequences that have B-frames.
 #[test]
 fn b_frames_are_only_written_when_asked_for() {
@@ -642,7 +642,7 @@ fn b_frames_preserve_variable_durations_and_reorder() {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn ten_bit_b_frame_alpha_sequences_preserve_precision() {
     // 5 frames of 10-bit RGBA with moving smooth gradient + transparency, using hierarchical
@@ -705,7 +705,7 @@ fn ten_bit_b_frame_alpha_sequences_preserve_precision() {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn sequence_formats_and_speed_presets_round_trip() {
     let (w, h) = (48u32, 32u32);
