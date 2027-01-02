@@ -204,7 +204,7 @@ fn public_image_metadata_and_container_types() {
 }
 
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder",
     feature = "tiff-encoder",
@@ -245,7 +245,7 @@ fn public_image_crate_types() {
     assert_send_sync::<HeifSequenceDecoder>();
 
     #[cfg(any(
-        feature = "encoder",
+        feature = "heic-encoder",
         feature = "avif-encoder",
         feature = "webp-encoder",
         feature = "tiff-encoder",
