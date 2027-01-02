@@ -48,10 +48,14 @@ fn every_function_reads_png_or_refuses_it_clearly() {
 mod with_the_feature {
     use super::*;
     use heifer::{DecodeControl, Error, FileKind, FourCC, Options};
-    use heifer_png::{Cicp, ContentLight, MasteringDisplay};
+    #[cfg(feature = "color")]
+    use heifer_png::Cicp;
+    #[cfg(feature = "metadata")]
+    use heifer_png::{ContentLight, MasteringDisplay};
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
+    #[cfg(feature = "color")]
     fn with_cicp(primaries: u8, transfer: u8) -> EncodeOptions {
         let mut options = EncodeOptions::default();
         options.metadata.cicp = Some(Cicp {
@@ -63,6 +67,7 @@ mod with_the_feature {
         options
     }
 
+    #[cfg(feature = "color")]
     fn srgb(options: &EncodeOptions) -> Vec<u8> {
         let image = Image::filled_samples(3, 2, 8, [200u8, 40, 90, 255]);
         let file = heifer_png::encode(&image, options).unwrap();
@@ -192,6 +197,7 @@ mod with_the_feature {
         assert!(heifer::decode(&file).is_ok());
     }
 
+    #[cfg(feature = "color")]
     #[test]
     fn colours_follow_the_code_points_then_the_profile() {
         let coded = [200, 40, 90];
@@ -231,6 +237,7 @@ mod with_the_feature {
         assert_eq!(image, heifer::decode(&file).unwrap());
     }
 
+    #[cfg(feature = "metadata")]
     #[test]
     fn metadata_have_the_units_of_heif() {
         let mut options = EncodeOptions::default();
@@ -261,6 +268,7 @@ mod with_the_feature {
         assert_eq!(display.white_point, (7, 8));
     }
 
+    #[cfg(feature = "metadata")]
     #[test]
     fn metadata_of_a_damaged_image_are_read() {
         let mut options = EncodeOptions::default();
