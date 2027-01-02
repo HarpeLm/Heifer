@@ -385,7 +385,9 @@ fn output_color_spaces_custom_icc_and_direct_hdr_encode_work() {
     });
     assert!(has_pq_nclx);
     assert_eq!(
-        file.content_light_level(file.primary_id).unwrap(),
+        file.content_light_level(file.primary_id)
+            .unwrap()
+            .map(Into::into),
         Some(clli)
     );
 
