@@ -229,7 +229,7 @@ Pas de version 1.14 : la prochaine version est la 2.0, quand elle est prête. Le
 - [x] **Étape 2. Poser le garde-fou.** `scripts/feature-crates.sh` active chaque feature seule, et la CI compare les crates obtenus à `scripts/feature-crates.txt`. La liste décrit pour l’instant la 1.13, HEVC compris. Fait le 2 janvier 2027.
   *Fini quand :* ajouter une dépendance de codec en trop fait échouer la CI.
 
-- [ ] **Étape 3. Séparer les codecs.** `default = []`, encodeurs sans HEVC, `heic-encoder` à la place de `encoder`, Brotli retiré. `main` passe en version 2.0 pour que le contrôle semver accepte les ruptures.
+- [x] **Étape 3. Séparer les codecs.** `default = []`, encodeurs sans HEVC, `heic-encoder` à la place de `encoder`, Brotli retiré. `main` passe en version 2.0 pour que le contrôle semver accepte les ruptures. Fait le 2 janvier 2027.
   *Fini quand :* la liste du garde-fou ne contient plus HEVC que pour `heic` et `heic-encoder`.
 
 - [ ] **Étape 4. Ranger `heifer` en dossiers.**
