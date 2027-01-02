@@ -123,7 +123,7 @@ fn read_info_reader_skips_pixel_payload() {
         );
     }
 
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     {
         let (w, h) = (1100u32, 700u32);
         let rgba: Vec<u8> = (0..w * h * 4)
@@ -176,7 +176,7 @@ fn read_info_rejects_invalid_and_unsupported() {
     assert!(read_info(&avif_bytes).is_err());
     assert!(read_info_reader(Cursor::new(&avif_bytes)).is_err());
 
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     {
         let valid = heifer::encode_rgb8(
             64,
@@ -190,7 +190,7 @@ fn read_info_rejects_invalid_and_unsupported() {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn read_info_classifies_heic_heif_and_sequence() {
     let rgb = vec![180u8; 64 * 48 * 3];
@@ -226,7 +226,7 @@ fn read_info_classifies_heic_heif_and_sequence() {
     assert_eq!(seq_info, read_info_reader(Cursor::new(&seq)).unwrap());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn read_info_clamps_oversized_ispe_to_sps() {
     let src = heifer::Image::filled(64, 64, 8, [100, 120, 140, 255]);
@@ -253,7 +253,7 @@ fn read_info_clamps_oversized_ispe_to_sps() {
     );
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(all(feature = "heic", feature = "heic-encoder"))]
 #[test]
 fn read_info_and_decode_clamp_transposed_ispe_to_sps() {
     let src = heifer::Image::filled(64, 32, 8, [100, 120, 140, 255]);
