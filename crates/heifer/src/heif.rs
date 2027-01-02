@@ -1179,7 +1179,7 @@ fn derived_cost(
     }
     let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
     let inputs = file.referenced_items(id, b"dimg");
-    let mut bytes = 0;
+    let mut bytes = file.stored_size(id)?;
     let mut pictures = 1;
     let (own, derived) = match &file.item(id)?.item_type.0 {
         b"grid" => {
@@ -1192,7 +1192,7 @@ fn derived_cost(
         }
         b"iden" => (0, true),
         _ => {
-            bytes = file.stored_size(id)?;
+            bytes = bytes.saturating_add(uncompressed::expansion(file, id)?);
             // Predicted images decode the items they refer to first, at every visit.
             let pred_refs = file.referenced_items(id, b"pred");
             pictures = 1 + pred_refs.len() as u64;
