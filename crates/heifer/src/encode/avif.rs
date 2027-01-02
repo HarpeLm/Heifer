@@ -227,6 +227,7 @@ pub(super) fn add_image(
 }
 
 /// Encodes a hidden monochrome 8-bit image (e.g. an HDR gain map) into `writer` as AV1.
+#[cfg(feature = "hdr")]
 pub(super) fn encode_monochrome(
     writer: &mut HeifWriter,
     width: u32,
