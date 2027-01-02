@@ -8,13 +8,13 @@
 //! to ±1 (alternate rendition) with the display headroom.
 
 use crate::control::ControlExt as _;
+use crate::heif::{item_info, nclx};
 use heifer_isobmff::{HeifFile, ItemId};
 
-use super::{HdrImage, Linearizer, Transfer, between, bilinear, linear_rows};
-use crate::{
-    DecodeControl, Error, Options, Region, Sample, decode_item_controlled, decode_item_with,
-    decode_region_item,
-};
+use super::{HdrImage, between, bilinear, linear_rows};
+use crate::color::transfer::{Linearizer, Transfer};
+use crate::heif::{decode_item_controlled, decode_item_with, decode_region_item};
+use crate::{DecodeControl, Error, Options, Region, Sample};
 
 /// Returns the `tmap` base and gain-map item IDs, if an ISO 21496-1 `tmap` exists.
 pub(crate) fn item_ids(file: &HeifFile<'_>) -> Vec<ItemId> {
@@ -72,7 +72,7 @@ fn decode_with<S: Sample>(
 ) -> Result<Option<HdrImage>, Error> {
     let map_options = &super::beside_linear::<u16>(options);
     let options = &super::beside_linear::<S>(options);
-    let (primaries, transfer) = match crate::nclx(file, gain.base)? {
+    let (primaries, transfer) = match nclx(file, gain.base)? {
         Some((primaries, transfer)) => (primaries, Transfer::from_nclx(Some(transfer))),
         None => (1, Transfer::from_nclx(None)),
     };
@@ -81,7 +81,7 @@ fn decode_with<S: Sample>(
         return Ok(None);
     }
     let full_size = if region.is_some() {
-        let info = crate::item_info(file, gain.base)?;
+        let info = item_info(file, gain.base)?;
         Some((info.width, info.height))
     } else {
         None
@@ -496,7 +496,7 @@ fn convert_primaries(rgb: [f32; 3], primaries: u16, to_srgb: bool) -> Result<[f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hdr::srgb_to_linear;
+    use crate::color::transfer::srgb_to_linear;
 
     fn ratio(numerator: u32, denominator: u32) -> [u8; 8] {
         [
