@@ -7,9 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use heifer::color::{ColorParams, frame_to_rgba_sized};
+use heifer::picture::{ColorParams, Frame, frame_to_rgba_sized};
 use heifer::{Error, Image, Options};
-use heifer_hevc_dec::Frame;
 use heifer_isobmff::boxes::{ColorInfo, Property};
 use heifer_isobmff::{HeifFile, ItemId};
 
