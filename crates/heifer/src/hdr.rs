@@ -22,7 +22,7 @@
 
 mod iso21496;
 
-#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+#[cfg(any(feature = "heic-encoder", feature = "avif-encoder"))]
 pub(crate) use iso21496::payload as tmap_payload;
 
 use std::sync::{Mutex, PoisonError};
