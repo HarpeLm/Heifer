@@ -21,7 +21,18 @@ fuzz_target!(|data: &[u8]| {
         assert!(s.is_finite());
     }
 
-    if let Ok(hdr) = heifer::decode_hdr_with_options(data, &options, 4.0) {
+    let hdr1 = heifer::decode_hdr_with_options(data, &options, 8.0);
+    let hdr4 = heifer::decode_hdr_with_options(data, &options.with_max_threads(4), 8.0);
+    match (&hdr1, &hdr4) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "parallel HDR decoding differs"),
+        (Err(_), Err(_)) => {}
+        (a, b) => panic!(
+            "sequential HDR {:?} vs parallel HDR {:?}",
+            a.as_ref().map(|_| ()),
+            b.as_ref().map(|_| ())
+        ),
+    }
+    if let Ok(hdr) = hdr1 {
         assert!(hdr.width > 0 && hdr.height > 0);
         assert!(hdr.headroom.is_finite() && hdr.headroom >= 1.0);
         assert_eq!(hdr.data.len(), hdr.width as usize * hdr.height as usize * 3);
