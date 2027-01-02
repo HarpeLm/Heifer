@@ -116,6 +116,7 @@ dependencies = [
  "heifer-av1-dec",
  "heifer-av1-enc",
  "heifer-core",
+ "heifer-deflate",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
@@ -125,7 +126,6 @@ dependencies = [
  "heifer-webp-dec",
  "heifer-webp-enc",
  "image",
- "miniz_oxide 0.8.9",
 ]
 
 [[package]]
