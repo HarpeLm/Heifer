@@ -21,8 +21,6 @@ dependencies = [
  "heifer-av1-dec",
  "heifer-av1-enc",
  "heifer-core",
- "heifer-hevc-dec",
- "heifer-hevc-enc",
  "heifer-isobmff",
 ]
 
@@ -40,17 +38,6 @@ dependencies = [
 [[package]]
 name = "heifer-core"
 version = "1.1.0"
-
-[[package]]
-name = "heifer-hevc-dec"
-version = "1.12.0"
-
-[[package]]
-name = "heifer-hevc-enc"
-version = "1.12.0"
-dependencies = [
- "heifer-hevc-dec",
-]
 
 [[package]]
 name = "heifer-isobmff"
