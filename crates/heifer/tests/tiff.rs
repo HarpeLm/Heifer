@@ -44,6 +44,7 @@ mod with_the_feature {
     use std::io::{Cursor, Read, Seek, SeekFrom};
 
     /// The profile, as one for the pixels of another colour space.
+    #[cfg(all(feature = "color", feature = "metadata"))]
     fn profile_for(space: &[u8; 4]) -> Vec<u8> {
         let mut icc = profile(1.8);
         icc[16..20].copy_from_slice(space);
@@ -113,6 +114,7 @@ mod with_the_feature {
         assert_eq!(FileKind::Tiff.mime_type(), "image/tiff");
     }
 
+    #[cfg(feature = "metadata")]
     #[test]
     fn metadata() {
         let mut options = with_profile(profile(1.8));
@@ -131,6 +133,7 @@ mod with_the_feature {
         assert_eq!(heifer::decode(&file).unwrap().width, 16);
     }
 
+    #[cfg(all(feature = "color", feature = "metadata"))]
     #[test]
     fn profiles_of_other_pixels_are_left_out() {
         let gray = page(1, |i| i as u8);
@@ -154,7 +157,12 @@ mod with_the_feature {
     }
 
     /// The colours are converted as those of a HEIC file with the same pixels and profile.
-    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
+    #[cfg(all(
+        feature = "heic",
+        feature = "heic-encoder",
+        feature = "color",
+        feature = "metadata"
+    ))]
     #[test]
     fn colours_are_converted_like_those_of_heif() {
         let lossless = heifer::EncodeOptions::new().with_format(heifer::EncodeFormat::Lossless);
@@ -204,10 +212,15 @@ mod with_the_feature {
         let (file, options) = (pages(), Options::default());
         let first = heifer::decode(&file).unwrap();
         assert_eq!(heifer::decode_all(&file).unwrap(), [first.clone(), first]);
-        let srgb = heifer::decode_all_srgb_rgba8(&file, &options).unwrap();
-        assert_eq!(srgb[0], heifer::decode_srgb_rgba8(&file, &options).unwrap());
-        assert_eq!(srgb[1], heifer::decode_rgba8(&file, &options).unwrap());
-        assert_ne!(srgb[0], srgb[1]);
+        #[cfg(feature = "color")]
+        {
+            let srgb = heifer::decode_all_srgb_rgba8(&file, &options).unwrap();
+            assert_eq!(srgb[0], heifer::decode_srgb_rgba8(&file, &options).unwrap());
+            assert_eq!(srgb[1], heifer::decode_rgba8(&file, &options).unwrap());
+            assert_ne!(srgb[0], srgb[1]);
+        }
+        #[cfg(not(feature = "color"))]
+        let _ = options;
     }
 
     #[test]
@@ -240,7 +253,9 @@ mod with_the_feature {
         if let Ok(image) = image {
             let info = heifer::read_info(file).unwrap();
             assert_eq!((info.width, info.height), (image.width, image.height));
+            #[cfg(feature = "metadata")]
             heifer::read_metadata(file).unwrap();
+            #[cfg(feature = "color")]
             heifer::decode_srgb(file).unwrap();
         }
     }
@@ -469,11 +484,18 @@ mod with_the_feature {
         let file = large(false, false);
         for from in [0, 12, 5000] {
             let failing = || Failing(Cursor::new(&file), from);
-            for error in [
+            #[cfg(feature = "metadata")]
+            let errors = vec![
                 heifer::read_info_reader(failing()).unwrap_err(),
                 heifer::read_metadata_reader(failing()).unwrap_err(),
                 heifer::decode_reader(failing()).unwrap_err(),
-            ] {
+            ];
+            #[cfg(not(feature = "metadata"))]
+            let errors = vec![
+                heifer::read_info_reader(failing()).unwrap_err(),
+                heifer::decode_reader(failing()).unwrap_err(),
+            ];
+            for error in errors {
                 assert!(
                     matches!(&error, heifer::ReadError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
                     "{error}"
