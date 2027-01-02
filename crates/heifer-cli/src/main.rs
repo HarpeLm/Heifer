@@ -1978,7 +1978,7 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
         let tiles = f.referenced_items(f.primary_id, b"dimg");
         tiles.iter().find_map(|&id| f.item(id).ok())
     });
-    let codec = tile.map_or(image.item_type, |tile| tile.item_type);
+    let codec = tile.map_or(image.item_type, |tile| tile.item_type.into());
     let mut fields = vec![
         ("file", Value::string(path)),
         ("width", Value::from_u32(width)),
