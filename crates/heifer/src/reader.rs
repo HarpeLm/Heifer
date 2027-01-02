@@ -1644,7 +1644,7 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     #[test]
     fn sequence_and_hdr_readers_match_in_memory() {
         // Verify HDR reader + HDR region reader on a real photo when fixtures are present.
