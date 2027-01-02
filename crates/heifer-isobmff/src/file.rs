@@ -1174,4 +1174,328 @@ mod tests {
             }
         }
     }
+
+    fn box_bytes(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut out = (content.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut content = Vec::with_capacity(4 + body.len());
+        content.push(version);
+        content.extend_from_slice(&flags.to_be_bytes()[1..]);
+        content.extend_from_slice(body);
+        box_bytes(kind, &content)
+    }
+
+    fn minimal_heif(handler: &[u8; 4], item_type: &[u8; 4]) -> Vec<u8> {
+        let ftyp = box_bytes(b"ftyp", b"heic\0\0\0\0heic");
+        let mut hdlr_body = vec![0; 4];
+        hdlr_body.extend_from_slice(handler);
+        hdlr_body.extend_from_slice(&[0; 13]);
+        let hdlr = full_box(b"hdlr", 0, 0, &hdlr_body);
+        let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+        let mut infe_body = Vec::new();
+        infe_body.extend_from_slice(&1u16.to_be_bytes());
+        infe_body.extend_from_slice(&0u16.to_be_bytes());
+        infe_body.extend_from_slice(item_type);
+        infe_body.push(0);
+        let infe = full_box(b"infe", 2, 0, &infe_body);
+        let mut iinf_body = 1u16.to_be_bytes().to_vec();
+        iinf_body.extend_from_slice(&infe);
+        let iinf = full_box(b"iinf", 0, 0, &iinf_body);
+        let mut meta_body = hdlr;
+        meta_body.extend_from_slice(&pitm);
+        meta_body.extend_from_slice(&iinf);
+        let meta = full_box(b"meta", 0, 0, &meta_body);
+        [ftyp, meta].concat()
+    }
+
+    #[test]
+    fn parse_checks_handler_only_for_non_image_primary() {
+        let bad = minimal_heif(b"mdta", b"mine");
+        assert!(matches!(
+            HeifFile::parse(&bad),
+            Err(Error::InvalidBox { box_type, .. }) if box_type == FourCC(*b"hdlr")
+        ));
+        let ok = minimal_heif(b"mdta", b"hvc1");
+        assert_eq!(HeifFile::parse(&ok).unwrap().primary_id, 1);
+    }
+
+    fn make_profile(space: &[u8; 4]) -> Vec<u8> {
+        let mut icc = vec![0u8; 40];
+        icc[16..20].copy_from_slice(space);
+        icc[36..40].copy_from_slice(b"acsp");
+        icc
+    }
+
+    fn empty_file(data: &[u8]) -> HeifFile<'_> {
+        HeifFile {
+            data,
+            file_type: FileType {
+                major_brand: FourCC(*b"heic"),
+                minor_version: 0,
+                compatible_brands: Vec::new(),
+            },
+            primary_id: 1,
+            items: Vec::new(),
+            properties: Vec::new(),
+            references: Vec::new(),
+            idat: None,
+            auxiliary_type_data: Vec::new(),
+            malformed: BTreeMap::new(),
+            index: HashMap::new(),
+            refs_from: HashMap::new(),
+            refs_to: HashMap::new(),
+            refs_indexed_len: 0,
+            copied: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn copied_bytes_stored_size_and_extents_size_track_nested_items() {
+        let payload = [0xABu8; 64];
+        let mut file = empty_file(&payload);
+        let item = |id: ItemId, loc: ItemLocation| Item {
+            id,
+            item_type: FourCC(*b"hvc1"),
+            name: String::new(),
+            hidden: false,
+            content_type: None,
+            properties: Vec::new(),
+            location: Some(loc),
+        };
+        let ext = |index: u64, offset: u64, length: u64| boxes::Extent {
+            index,
+            offset,
+            length,
+        };
+        // Item 1 has two extents (10 + 20 = 30 bytes) so using it as a source copies 30 bytes.
+        file.items = vec![
+            item(
+                1,
+                ItemLocation {
+                    id: 1,
+                    construction_method: ConstructionMethod::File,
+                    extents: vec![ext(0, 0, 10), ext(0, 10, 20)],
+                },
+            ),
+            item(
+                2,
+                ItemLocation {
+                    id: 2,
+                    construction_method: ConstructionMethod::Item,
+                    extents: vec![ext(1, 0, 12), ext(1, 12, 8)],
+                },
+            ),
+            item(
+                3,
+                ItemLocation {
+                    id: 3,
+                    construction_method: ConstructionMethod::Item,
+                    extents: vec![ext(1, 0, 5)],
+                },
+            ),
+        ];
+        file.references = vec![
+            ItemReference {
+                ref_type: FourCC(*b"iloc"),
+                from: 2,
+                to: vec![1],
+            },
+            ItemReference {
+                ref_type: FourCC(*b"iloc"),
+                from: 3,
+                to: vec![2],
+            },
+        ];
+        file.index = index_items(&file.items);
+        let (refs_from, refs_to) = index_references(&file.references);
+        file.refs_from = refs_from;
+        file.refs_to = refs_to;
+        file.refs_indexed_len = file.references.len();
+        file.copied = file.copied_bytes();
+
+        assert_eq!(file.file_size(), 64);
+        assert_eq!(file.stored_size(1).unwrap(), 30);
+        assert_eq!(file.stored_size(2).unwrap(), 20 + 30);
+        assert_eq!(file.stored_size(3).unwrap(), 5 + (20 + 30));
+
+        assert_eq!(file.extents_size(&[ext(0, 10, 0)]), 54);
+        assert_eq!(file.extents_size(&[ext(0, 60, 10)]), 0);
+        assert_eq!(file.extents_size(&[ext(0, 60, 4)]), 4);
+    }
+
+    #[test]
+    fn construct_from_items_enforces_max_depth() {
+        let payload = [1u8; 8];
+        let mut file = empty_file(&payload);
+        let ext = |index: u64, offset: u64, length: u64| boxes::Extent {
+            index,
+            offset,
+            length,
+        };
+        file.items.push(Item {
+            id: 1,
+            item_type: FourCC(*b"hvc1"),
+            name: String::new(),
+            hidden: false,
+            content_type: None,
+            properties: Vec::new(),
+            location: Some(ItemLocation {
+                id: 1,
+                construction_method: ConstructionMethod::File,
+                extents: vec![ext(0, 0, 4)],
+            }),
+        });
+        // Chain of MAX_CONSTRUCTION_DEPTH + 1 constructed items (depth 0..=8) exceeds limit.
+        for id in 2..=(MAX_CONSTRUCTION_DEPTH + 2) {
+            file.items.push(Item {
+                id,
+                item_type: FourCC(*b"hvc1"),
+                name: String::new(),
+                hidden: false,
+                content_type: None,
+                properties: Vec::new(),
+                location: Some(ItemLocation {
+                    id,
+                    construction_method: ConstructionMethod::Item,
+                    extents: vec![ext(1, 0, 4)],
+                }),
+            });
+            file.references.push(ItemReference {
+                ref_type: FourCC(*b"iloc"),
+                from: id,
+                to: vec![id - 1],
+            });
+        }
+        file.index = index_items(&file.items);
+        let (refs_from, refs_to) = index_references(&file.references);
+        file.refs_from = refs_from;
+        file.refs_to = refs_to;
+        file.refs_indexed_len = file.references.len();
+
+        let err = file.item_data(MAX_CONSTRUCTION_DEPTH + 2).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidBox { box_type, .. } if box_type == FourCC(*b"iloc")
+        ));
+    }
+
+    #[test]
+    fn concat_enforces_and_decrements_budget() {
+        let mut budget = Budget {
+            items: 4,
+            bytes: 10,
+        };
+        let first = concat(&[b"abcd", b"ef"], 100, &mut budget).unwrap();
+        assert_eq!(first, b"abcdef");
+        assert_eq!(budget.bytes, 4);
+        assert!(concat(&[b"12345"], 100, &mut budget).is_err());
+        let exact = concat(&[b"1234"], 100, &mut budget).unwrap();
+        assert_eq!(exact, b"1234");
+        assert_eq!(budget.bytes, 0);
+        assert!(concat(&[b"x"], 100, &mut budget).is_err());
+    }
+
+    #[test]
+    fn icc_profile_filters_cmyk_except_for_uncompressed_and_accessors_work() {
+        let rgb = make_profile(b"RGB ");
+        let gray = make_profile(b"GRAY");
+        let cmyk = make_profile(b"CMYK");
+        assert!(is_image_profile(&rgb));
+        assert!(is_image_profile(&gray));
+        assert!(!is_image_profile(&cmyk));
+        assert!(!is_image_profile(&[]));
+        assert!(is_image_profile(b"not-icc"));
+
+        let uncc = UncompressedConfig {
+            version: 1,
+            profile: u32::from_be_bytes(*b"rgb3"),
+            components: Vec::new(),
+            sampling: 0,
+            interleave: 1,
+            block_size: 0,
+            components_little_endian: false,
+            block_pad_lsb: false,
+            block_little_endian: false,
+            block_reversed: false,
+            pad_unknown: false,
+            pixel_size: 0,
+            row_align_size: 0,
+            tile_align_size: 0,
+            columns: 1,
+            rows: 1,
+        };
+        let cmpd = ComponentDescriptions {
+            components: vec![boxes::ComponentDescription {
+                component_type: 4,
+                uri: None,
+            }],
+        };
+        let clli = boxes::ContentLightLevel::new(800, 300);
+        let mdcv =
+            boxes::MasteringDisplayColourVolume::new([(1, 2), (3, 4), (5, 6)], (7, 8), 1000, 10);
+        let mut file = empty_file(&[]);
+        file.properties = vec![
+            Property::Color(boxes::ColorInfo::Icc(cmyk.clone())),
+            Property::Color(boxes::ColorInfo::Icc(Vec::new())),
+            Property::UncompressedConfig(uncc.clone()),
+            Property::ComponentDescriptions(cmpd.clone()),
+            Property::ContentLightLevel(clli),
+            Property::MasteringDisplayColourVolume(mdcv),
+            Property::AuxiliaryType("urn:test".into()),
+        ];
+        file.auxiliary_type_data = vec![None, None, None, None, None, None, Some(vec![7, 8])];
+        let assoc = |index: u16| PropertyAssociation {
+            index,
+            essential: false,
+        };
+        file.items = vec![
+            Item {
+                id: 1,
+                item_type: FourCC(*b"hvc1"),
+                name: String::new(),
+                hidden: false,
+                content_type: None,
+                properties: vec![assoc(1), assoc(5), assoc(6), assoc(7)],
+                location: None,
+            },
+            Item {
+                id: 2,
+                item_type: FourCC(*b"unci"),
+                name: String::new(),
+                hidden: false,
+                content_type: None,
+                properties: vec![assoc(2), assoc(1), assoc(3), assoc(4)],
+                location: None,
+            },
+            Item {
+                id: 3,
+                item_type: FourCC(*b"unci"),
+                name: String::new(),
+                hidden: false,
+                content_type: None,
+                properties: vec![assoc(2), assoc(3)],
+                location: None,
+            },
+        ];
+        file.index = index_items(&file.items);
+
+        assert_eq!(file.icc_profile(1).unwrap(), None);
+        assert_eq!(file.icc_profile(2).unwrap(), Some(cmyk.as_slice()));
+        assert_eq!(file.icc_profile(3).unwrap(), None);
+        assert_eq!(file.uncompressed_config(2).unwrap(), Some(&uncc));
+        assert_eq!(file.uncompressed_config(1).unwrap(), None);
+        assert_eq!(file.component_descriptions(2).unwrap(), Some(cmpd));
+        assert_eq!(file.component_descriptions(1).unwrap(), None);
+        assert_eq!(file.content_light_level(1).unwrap(), Some(clli));
+        assert_eq!(file.mastering_display_colour_volume(1).unwrap(), Some(mdcv));
+        assert_eq!(file.auxiliary_subtypes(1).unwrap(), Some(&[7, 8][..]));
+        assert_eq!(file.auxiliary_subtypes(2).unwrap(), None);
+        assert!(file.item_properties(99).is_err());
+        assert!(file.item(99).is_err());
+    }
 }
