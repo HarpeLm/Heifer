@@ -707,3 +707,107 @@ fn truncated_brotli_data_are_invalid() {
         );
     }
 }
+
+/// A grid of 256×256 times the same gray pixel: item 2, whose location is `tile`, with the
+/// locations of other items in `more`.
+fn repeated_pixel(compression: Option<[u8; 4]>, locations: &[Vec<u8>], data: &[u8]) -> Vec<u8> {
+    let mut layout = Layout::new(1, 1, &[c8()], &[0]);
+    layout.compression = compression;
+    let count = locations.len() as u16;
+    let mut iloc = vec![0x44, 0x04];
+    iloc.extend(count.to_be_bytes());
+    iloc.extend(locations.concat());
+
+    let mut ipco = [ispe(256, 256), ispe(1, 1), cmpd(&[0]), uncc(&layout)].concat();
+    let mut of_tile = vec![2, 3, 4];
+    if let Some(compression) = compression {
+        let content = [compression, [0; 4]].concat();
+        ipco.extend(full_box(b"cmpC", 0, 0, &content));
+        of_tile.push(5);
+    }
+    let mut ipma = 2u32.to_be_bytes().to_vec();
+    ipma.extend([0, 1, 1, 1, 0, 2, of_tile.len() as u8]);
+    ipma.extend(of_tile);
+
+    let mut hdlr = vec![0; 4];
+    hdlr.extend_from_slice(b"pict");
+    hdlr.extend_from_slice(&[0; 13]);
+    let mut iinf = count.to_be_bytes().to_vec();
+    iinf.extend(infe(1, b"grid"));
+    iinf.extend(infe(2, b"unci"));
+    for id in 3..=count {
+        iinf.extend(infe(id, b"data"));
+    }
+    // 65,536 inputs do not fit in one reference.
+    let dimg = |n: u16| {
+        let mut content = vec![0, 1];
+        content.extend(n.to_be_bytes());
+        content.extend([0u8, 2].repeat(usize::from(n)));
+        bx(b"dimg", &content)
+    };
+    let mut iref = dimg(255 * 256);
+    for id in 3..=count {
+        let content = [[0, 2], [0, 1], id.to_be_bytes()].concat();
+        iref.extend(bx(b"iloc", &content));
+    }
+    let mut meta = full_box(b"hdlr", 0, 0, &hdlr);
+    meta.extend(full_box(b"pitm", 0, 0, &1u16.to_be_bytes()));
+    meta.extend(full_box(b"iloc", 1, 0, &iloc));
+    meta.extend(full_box(b"iinf", 0, 0, &iinf));
+    meta.extend(full_box(b"iref", 0, 0, &iref));
+    let ipma = full_box(b"ipma", 0, 0, &ipma);
+    meta.extend(bx(b"iprp", &[bx(b"ipco", &ipco), ipma].concat()));
+    // The grid: 255 rows of 256 columns.
+    let grid = [0, 0, 254, 255, 1, 0, 0, 255];
+    meta.extend(bx(b"idat", &[&grid[..], data].concat()));
+
+    let mut bytes = bx(b"ftyp", b"mif1\0\0\0\0mif1heic");
+    bytes.extend(full_box(b"meta", 0, 0, &meta));
+    bytes
+}
+
+/// The location of an item: its construction method, then the index, offset and length of each
+/// of its extents.
+fn location(id: u16, method: u16, extents: &[[u32; 3]]) -> Vec<u8> {
+    let count = extents.len() as u16;
+    let mut location = [id, method, 0, count].map(u16::to_be_bytes).concat();
+    for value in extents.iter().flatten() {
+        location.extend(value.to_be_bytes());
+    }
+    location
+}
+
+/// The location of the grid that [`repeated_pixel`] writes.
+fn grid_location() -> Vec<u8> {
+    location(1, 1, &[[0, 0, 8]])
+}
+
+/// A file of 130 kB expanded the same megabyte 65,280 times, which took 8 seconds.
+#[cfg(feature = "unci-compression")]
+#[test]
+fn compressed_tiles_are_not_expanded_too_often() {
+    let data = [&BROTLI_MIB[..], &BROTLI_END_4].concat();
+    let tile = location(2, 1, &[[0, 8, data.len() as u32]]);
+    let file = repeated_pixel(Some(*b"brot"), &[grid_location(), tile], &data);
+    let error = heifer::decode(&file).unwrap_err();
+    assert!(matches!(error, Error::Invalid(why) if why.contains("too often")));
+}
+
+#[test]
+fn tiles_made_from_an_item_count_what_building_it_copies() {
+    let size = 1u32 << 20;
+    let data = vec![7; size as usize];
+    let decode = |source: &[[u32; 3]]| {
+        // The tile is the first byte of item 3.
+        let tile = location(2, 2, &[[1, 0, 1]]);
+        let locations = [grid_location(), tile, location(3, 1, source)];
+        heifer::decode(&repeated_pixel(None, &locations, &data))
+    };
+    // Nothing is copied from an item in one piece.
+    let image = decode(&[[0, 8, size]]).unwrap();
+    assert_eq!((image.width, image.height), (256, 255));
+    assert_eq!(rgba(&image, 255, 254), [7, 7, 7, 255]);
+    // Joining two halves for each of the 65,280 tiles copied 64 GiB.
+    let error = decode(&[[0, 8, size / 2], [0, 8, size / 2]]).unwrap_err();
+    assert!(matches!(error, Error::Invalid(why) if why.contains("too often")));
+}
