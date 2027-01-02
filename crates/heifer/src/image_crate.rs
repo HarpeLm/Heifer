@@ -49,7 +49,13 @@ use crate::reader::{
 };
 use crate::{Image, ImageInfo, Metadata, Options, check_size, read_still_info};
 
-#[cfg(feature = "encoder")]
+#[cfg(any(
+    feature = "encoder",
+    feature = "avif-encoder",
+    feature = "webp-encoder",
+    feature = "tiff-encoder",
+    feature = "png-encoder"
+))]
 pub use encoder::HeifEncoder;
 
 /// File extensions handled by heifer.
@@ -534,7 +540,13 @@ impl ImageDecoder for HookDecoder<'_> {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(any(
+    feature = "encoder",
+    feature = "avif-encoder",
+    feature = "webp-encoder",
+    feature = "tiff-encoder",
+    feature = "png-encoder"
+))]
 mod encoder {
     use std::io::Write;
 
@@ -561,6 +573,8 @@ mod encoder {
     /// RGBA samples, for [`encode_with_metadata`](crate::encode_with_metadata).
     ///
     /// ```
+    /// # #[cfg(feature = "encoder")]
+    /// # {
     /// use heifer::EncodeOptions;
     /// use heifer::image_crate::HeifEncoder;
     /// use image::{ExtendedColorType, ImageEncoder};
@@ -576,6 +590,7 @@ mod encoder {
     /// encoder.write_image(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)?;
     /// assert_eq!(heifer::read_metadata(&heic)?.exif.as_deref(), Some(&tiff[..]));
     /// # Ok(())
+    /// # }
     /// # }
     /// ```
     ///
@@ -681,6 +696,9 @@ mod encoder {
                     _ => [sample(p), sample(p + 1), sample(p + 2), sample(p + 3)],
                 }
             };
+            self.options
+                .check_supported()
+                .map_err(|e| ImageError::Encoding(EncodingError::new(hint(&self.options), e)))?;
             if wide {
                 let samples = buf.chunks_exact(2);
                 let samples = samples.map(|v| u16::from_ne_bytes([v[0], v[1]]));
