@@ -232,7 +232,7 @@ Pas de version 1.14 : la prochaine version est la 2.0, quand elle est prête. Le
 - [x] **Étape 3. Séparer les codecs.** `default = []`, encodeurs sans HEVC, `heic-encoder` à la place de `encoder`, Brotli retiré. `main` passe en version 2.0 pour que le contrôle semver accepte les ruptures. Fait le 2 janvier 2027.
   *Fini quand :* la liste du garde-fou ne contient plus HEVC que pour `heic` et `heic-encoder`.
 
-- [ ] **Étape 4. Ranger `heifer` en dossiers.**
+- [x] **Étape 4. Ranger `heifer` en dossiers.** Fait le 2 janvier 2027.
   1. déplacer les fichiers vers `heif/`, `color/`, `metadata/` et `hdr/`, sans changer le code ;
   2. regrouper les `cfg` dans un fichier par codec ;
   3. créer `picture.rs` et supprimer `no_hevc.rs` ;
