@@ -50,7 +50,8 @@
 //! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`, and `heic`.
 //! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
 //! - `avif-encoder`: enables AVIF encoding via `heifer_av1_enc`, chosen with
-//!   `EncodeOptions::codec` (still images, 4:2:0 or 4:4:4, with alpha); implies `encoder` and `avif`.
+//!   `EncodeOptions::with_codec` (still images and sequences, 4:2:0 to lossless, with alpha);
+//!   implies `avif`, without enabling `encoder` or any HEVC code.
 //! - `webp`: enables WebP decoding via `heifer_webp_dec`: lossy, lossless, alpha and animation.
 //!   The functions that take a whole file read WebP too, except those about what only HEIF has
 //!   (regions, thumbnails, auxiliary images, gain maps, HDR, lossless metadata edits), which
@@ -58,26 +59,32 @@
 //!   image. The EXIF orientation is not applied to the pixels: read it with [`Exif::orientation`].
 //!   The `image` hooks leave WebP to `image` itself.
 //! - `webp-encoder`: enables WebP encoding via `heifer_webp_enc`, chosen with
-//!   `EncodeOptions::codec` (stills and animations, lossy 4:2:0 or lossless, with alpha and
-//!   metadata); implies `encoder` and `webp`.
+//!   `EncodeOptions::with_codec` (stills and animations, lossy 4:2:0 or lossless, with alpha and
+//!   metadata); implies `webp`, without enabling `encoder` or any HEVC code.
 //! - `tiff`: enables TIFF and BigTIFF decoding via `heifer_tiff`, in the same functions as WebP.
 //!   Integer samples keep up to 16 bits, and floating-point ones become 16-bit. [`decode_all`]
 //!   gives every page, reduced-size copies included, and the other functions the first one. CMYK
 //!   and CIELab files are converted to RGB without their ICC profile, which [`read_metadata`]
 //!   leaves out. The orientation is left to the caller too. For files larger than the memory, and
 //!   for regions, use `heifer_tiff::Decoder`.
-//! - `tiff-encoder`: enables lossless TIFF encoding, chosen with `EncodeOptions::codec` (stills of
-//!   8 or 16 bits, with alpha and metadata); implies `encoder` and `tiff`.
+//! - `tiff-encoder`: enables lossless TIFF encoding, chosen with `EncodeOptions::with_codec`
+//!   (stills of 8 or 16 bits, with alpha and metadata); implies `tiff`, without enabling `encoder`
+//!   or any HEVC code.
 //! - `png`: enables PNG and APNG decoding via `heifer_png`, in the same functions as WebP. An
 //!   animation is a sequence, and the still image is the one of viewers without support for them.
 //!   Colours follow the `cICP` chunk if its code points are known, else the ICC profile, else they
 //!   are taken as sRGB: the `gAMA` and `cHRM` chunks are not applied. The orientation is left to
 //!   the caller too.
-//! - `png-encoder`: enables lossless PNG encoding, chosen with `EncodeOptions::codec` (stills and
-//!   animations of 8 or 16 bits, with alpha and metadata); implies `encoder` and `png`.
+//! - `png-encoder`: enables lossless PNG encoding, chosen with `EncodeOptions::with_codec` (stills
+//!   and animations of 8 or 16 bits, with alpha and metadata); implies `png`, without enabling
+//!   `encoder` or any HEVC code.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
+//!
+//! When `encoder` is disabled and another `*-encoder` feature is enabled, `EncodeOptions::codec`
+//! still defaults to `EncodeCodec::Hevc`, which returns [`Error::Unsupported`]; select the enabled
+//! format with `EncodeOptions::with_codec`.
 //!
 //! For decode-only builds without encoder dependencies, use `default-features = false` with the
 //! formats to decode, among `features = ["heic", "avif", "webp", "tiff", "png"]` (and `"image"` if needed).
@@ -114,7 +121,13 @@ mod canvas;
 pub mod color;
 mod control;
 mod depth;
-#[cfg(feature = "encoder")]
+#[cfg(any(
+    feature = "encoder",
+    feature = "avif-encoder",
+    feature = "webp-encoder",
+    feature = "tiff-encoder",
+    feature = "png-encoder"
+))]
 mod encode;
 mod format;
 mod hdr;
@@ -150,7 +163,13 @@ mod heif;
 use control::ControlExt as _;
 pub use control::{DecodeControl, DecodeProgress};
 pub use depth::{DepthInfo, DepthRepresentation};
-#[cfg(feature = "encoder")]
+#[cfg(any(
+    feature = "encoder",
+    feature = "avif-encoder",
+    feature = "webp-encoder",
+    feature = "tiff-encoder",
+    feature = "png-encoder"
+))]
 pub use encode::{
     EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_bgr8, encode_bgra8,
     encode_gray8, encode_hdr, encode_hdr_with_metadata, encode_rgb8, encode_rgba8, encode_sequence,
