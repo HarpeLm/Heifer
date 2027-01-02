@@ -248,9 +248,12 @@ fn metadata_are_kept() {
         assert_eq!(read.exif_fields().unwrap().orientation(), Some(1));
         assert_eq!(heifer::decode(&file).unwrap(), image);
     }
-    let options = EncodeOptions::new();
-    let heics = heifer::encode_sequence_with_metadata(frames, &[1.0], &metadata, &options);
-    assert_unsupported(heics, "metadata in HEIC");
+    #[cfg(feature = "encoder")]
+    {
+        let options = EncodeOptions::new();
+        let heics = heifer::encode_sequence_with_metadata(frames, &[1.0], &metadata, &options);
+        assert_unsupported(heics, "metadata in HEIC");
+    }
 }
 
 #[test]
@@ -330,10 +333,13 @@ fn animations_keep_frames_durations_and_loops() {
     assert_eq!(info.frames.len(), 1);
     assert!((info.duration() - 0.3).abs() < 1e-9);
 
-    // HEIC sequences do not say how many times to play.
-    let heics = heifer::encode_sequence(&frames, &durations, &EncodeOptions::new()).unwrap();
-    let info = heifer::read_sequence(&heics).unwrap().unwrap();
-    assert_eq!((info.loop_count, info.repeats_forever), (1, false));
+    #[cfg(feature = "encoder")]
+    {
+        // HEIC sequences do not say how many times to play.
+        let heics = heifer::encode_sequence(&frames, &durations, &EncodeOptions::new()).unwrap();
+        let info = heifer::read_sequence(&heics).unwrap().unwrap();
+        assert_eq!((info.loop_count, info.repeats_forever), (1, false));
+    }
 }
 
 #[test]
