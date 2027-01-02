@@ -1,5 +1,5 @@
 //! Pictures whose rows of CTBs are decoded side by side: the same as in order, even damaged.
-#![cfg(feature = "encoder")]
+#![cfg(all(feature = "heic", feature = "heic-encoder"))]
 
 use heifer::{EncodeOptions, Options, decode_rgba8, encode_rgba8};
 use heifer_hevc_dec::nal::{NalUnit, split_annex_b};
