@@ -62,6 +62,8 @@ pub struct HeifFile<'a> {
     /// Length of `references` when `refs_from`/`refs_to` were built (falls back to linear scan
     /// if the public `references` field is mutated after parsing).
     refs_indexed_len: usize,
+    /// Bytes copied to build the sources of the items made from other items.
+    copied: HashMap<ItemId, u64>,
 }
 
 impl<'a> HeifFile<'a> {
@@ -98,6 +100,7 @@ impl<'a> HeifFile<'a> {
                 refs_from,
                 refs_to,
                 refs_indexed_len,
+                copied: HashMap::new(),
                 items,
                 auxiliary_type_data: vec![None; properties.len()],
                 malformed: BTreeMap::new(),
@@ -210,7 +213,7 @@ impl<'a> HeifFile<'a> {
 
         let (refs_from, refs_to) = index_references(&references);
         let refs_indexed_len = references.len();
-        Ok(Self {
+        let mut file = Self {
             data,
             file_type,
             primary_id,
@@ -224,7 +227,62 @@ impl<'a> HeifFile<'a> {
             idat,
             auxiliary_type_data,
             malformed,
-        })
+            copied: HashMap::new(),
+        };
+        file.copied = file.copied_bytes();
+        Ok(file)
+    }
+
+    /// For each item made from others, the bytes that [`item_data`](Self::item_data) copies to
+    /// build them, at every call.
+    fn copied_bytes(&self) -> HashMap<ItemId, u64> {
+        let extents = |id| {
+            let location = self.item(id).ok().and_then(|i| i.location.as_ref());
+            location.map_or(&[][..], |l| &l.extents)
+        };
+        let built = |i: &&Item| {
+            let location = i.location.as_ref();
+            location.is_some_and(|l| l.construction_method == ConstructionMethod::Item)
+        };
+        // The sources of each item, and what joining the extents of each of them copies.
+        let mut joined = HashMap::new();
+        let mut items = Vec::new();
+        for item in self.items.iter().filter(built) {
+            let references = self.referenced_items(item.id, b"iloc");
+            let mut used: Vec<u64> = extents(item.id).iter().map(|e| e.index.max(1)).collect();
+            used.sort_unstable();
+            used.dedup();
+            let sources: Vec<ItemId> = used
+                .iter()
+                .filter_map(|&i| references.get(usize::try_from(i - 1).ok()?).copied())
+                .collect();
+            for &id in &sources {
+                joined.entry(id).or_insert_with(|| match extents(id) {
+                    [_] => 0,
+                    extents => self.extents_size(extents),
+                });
+            }
+            items.push((item.id, sources));
+        }
+        // One round for each level of items made from items.
+        let mut copied: HashMap<ItemId, u64> = HashMap::new();
+        for _ in 0..MAX_CONSTRUCTION_DEPTH {
+            let of = |id: ItemId| {
+                let below = copied.get(&id).copied().unwrap_or(0);
+                below.saturating_add(joined[&id])
+            };
+            let next = |(id, sources): &(ItemId, Vec<ItemId>)| {
+                (
+                    *id,
+                    sources
+                        .iter()
+                        .map(|&id| of(id))
+                        .fold(0, u64::saturating_add),
+                )
+            };
+            copied = items.iter().map(next).collect();
+        }
+        copied
     }
 
     /// Returns the item with the given ID.
@@ -405,22 +463,26 @@ impl<'a> HeifFile<'a> {
         self.data.len() as u64
     }
 
-    /// Bytes an item's data takes in the file, from its extents alone: an upper bound of the
-    /// size of [`item_data`](Self::item_data), without copying it. Extents past the end of the
-    /// file, which cannot be read, count for nothing.
+    /// Bytes that [`item_data`](Self::item_data) reads at most for an item, without reading them:
+    /// its extents, and for an item made from others what building them copies. Extents past the
+    /// end of the file, which cannot be read, count for nothing.
     pub fn stored_size(&self, id: ItemId) -> Result<u64, Error> {
+        let location = self.item(id)?.location.as_ref();
+        let own = location.map_or(0, |l| self.extents_size(&l.extents));
+        Ok(own.saturating_add(self.copied.get(&id).copied().unwrap_or(0)))
+    }
+
+    fn extents_size(&self, extents: &[boxes::Extent]) -> u64 {
         let all = self.data.len() as u64;
-        Ok(self.item(id)?.location.as_ref().map_or(0, |loc| {
-            loc.extents.iter().fold(0u64, |total, e| {
-                let available = all.saturating_sub(e.offset);
-                let length = match e.length {
-                    0 => available,
-                    length if length <= available => length,
-                    _ => 0,
-                };
-                total.saturating_add(length)
-            })
-        }))
+        extents.iter().fold(0u64, |total, e| {
+            let available = all.saturating_sub(e.offset);
+            let length = match e.length {
+                0 => available,
+                length if length <= available => length,
+                _ => 0,
+            };
+            total.saturating_add(length)
+        })
     }
 
     fn construct_item(
@@ -1043,6 +1105,7 @@ mod tests {
             refs_from: HashMap::new(),
             refs_to: HashMap::new(),
             refs_indexed_len: 0,
+            copied: HashMap::new(),
         };
         assert_eq!(file.icc_profile(1).unwrap(), None);
     }
@@ -1090,6 +1153,7 @@ mod tests {
             refs_from,
             refs_to,
             refs_indexed_len: refs.len(),
+            copied: HashMap::new(),
         };
         let linear = HeifFile {
             refs_from: HashMap::new(),
