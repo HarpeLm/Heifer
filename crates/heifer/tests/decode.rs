@@ -50,6 +50,7 @@ fn decodes_every_top_level_image() {
     }
 }
 
+#[cfg(feature = "color")]
 #[test]
 fn decode_all_srgb_rgba8_matches_the_single_image_path() {
     let Some(bytes) = load("collection.heic") else {
@@ -289,6 +290,7 @@ fn a_truncated_real_file_keeps_its_complete_image() {
     assert!(heifer::decode_all(&bytes).is_err());
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn metadata_of_real_photos() {
     // (file, make, model, date, orientation, gps, has xmp, has icc)
@@ -360,6 +362,7 @@ fn metadata_of_real_photos() {
     }
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn files_without_metadata() {
     let Some(bytes) = load("grid.heic") else {
@@ -372,7 +375,7 @@ fn files_without_metadata() {
 }
 
 #[test]
-#[cfg(feature = "heic-encoder")]
+#[cfg(all(feature = "heic-encoder", feature = "metadata"))]
 fn reads_iptc_of_a_real_file() {
     let Some(p) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/real/heif_other__L_exif_xmp_iptc.heic")
@@ -478,10 +481,13 @@ fn real_fixtures_feature_checks_and_entry_point_parity() {
             .unwrap_or_else(|e| panic!("{name} info_reader: {e}"));
         assert_eq!(info, info_rdr, "{name}: info parity");
 
-        let meta = heifer::read_metadata(bytes).unwrap_or_else(|e| panic!("{name} meta: {e}"));
-        let meta_rdr = heifer::read_metadata_reader(Cursor::new(bytes))
-            .unwrap_or_else(|e| panic!("{name} meta_reader: {e}"));
-        assert_eq!(meta, meta_rdr, "{name}: metadata parity");
+        #[cfg(feature = "metadata")]
+        {
+            let meta = heifer::read_metadata(bytes).unwrap_or_else(|e| panic!("{name} meta: {e}"));
+            let meta_rdr = heifer::read_metadata_reader(Cursor::new(bytes))
+                .unwrap_or_else(|e| panic!("{name} meta_reader: {e}"));
+            assert_eq!(meta, meta_rdr, "{name}: metadata parity");
+        }
 
         let full = heifer::decode_with_options(bytes, &options)
             .unwrap_or_else(|e| panic!("{name} decode: {e}"));
@@ -501,12 +507,15 @@ fn real_fixtures_feature_checks_and_entry_point_parity() {
             full_8,
             "{name}: rgba8 reader parity"
         );
-        let srgb_8 = heifer::decode_srgb_rgba8(bytes, &options).unwrap();
-        assert_eq!(
-            heifer::decode_reader_srgb_rgba8(Cursor::new(bytes), &options).unwrap(),
-            srgb_8,
-            "{name}: srgb_rgba8 reader parity"
-        );
+        #[cfg(feature = "color")]
+        {
+            let srgb_8 = heifer::decode_srgb_rgba8(bytes, &options).unwrap();
+            assert_eq!(
+                heifer::decode_reader_srgb_rgba8(Cursor::new(bytes), &options).unwrap(),
+                srgb_8,
+                "{name}: srgb_rgba8 reader parity"
+            );
+        }
         let region = heifer::Region::new(
             full.width / 4,
             full.height / 4,
@@ -525,7 +534,9 @@ fn real_fixtures_feature_checks_and_entry_point_parity() {
             expected_roi,
             "{name}: reader region parity"
         );
-        let preview_opts = heifer::PreviewOptions::new(160, 160).with_decode_options(options);
+        let preview_opts = heifer::PreviewOptions::new(160, 160)
+            .with_to_srgb(cfg!(feature = "color"))
+            .with_decode_options(options);
         assert_eq!(
             heifer::decode_preview_rgba8(bytes, &preview_opts).unwrap(),
             heifer::decode_reader_preview_rgba8(Cursor::new(bytes), &preview_opts).unwrap(),
@@ -584,36 +595,44 @@ fn real_fixtures_feature_checks_and_entry_point_parity() {
     // ISO 21496-1 `tmap` gain map, HDR decoding, and embedded thumbnail on Samsung photo.
     if let Some(samsung) = load("real/heif_special__aux_YCbCr.heic") {
         let mt = heifer::Options::new().with_max_threads(4);
-        let gm = heifer::read_gain_map(&samsung)
-            .unwrap()
-            .expect("Samsung ISO 21496-1 gain map");
-        let gm_rdr = heifer::read_gain_map_reader(Cursor::new(&samsung), &mt)
-            .unwrap()
-            .expect("Samsung gain map reader");
-        assert_eq!(gm, gm_rdr);
-        assert!(gm.headroom > 1.0);
-        let hdr =
-            heifer::decode_hdr_with_options(&samsung, &mt, heifer::APPLE_MAX_HEADROOM).unwrap();
-        let hdr_rdr = heifer::decode_hdr_reader_with_options(
-            Cursor::new(&samsung),
-            &mt,
-            heifer::APPLE_MAX_HEADROOM,
-        )
-        .unwrap();
-        assert_eq!(hdr, hdr_rdr);
-        assert!(hdr.headroom > 1.0 && !hdr.gain_map_failed);
-        let roi = heifer::Region::new(100, 120, 64, 48);
-        assert_eq!(
-            heifer::decode_hdr_region_with_options(&samsung, roi, &mt, heifer::APPLE_MAX_HEADROOM)
-                .unwrap(),
-            heifer::decode_hdr_reader_region_with_options(
+        #[cfg(feature = "hdr")]
+        {
+            let gm = heifer::read_gain_map(&samsung)
+                .unwrap()
+                .expect("Samsung ISO 21496-1 gain map");
+            let gm_rdr = heifer::read_gain_map_reader(Cursor::new(&samsung), &mt)
+                .unwrap()
+                .expect("Samsung gain map reader");
+            assert_eq!(gm, gm_rdr);
+            assert!(gm.headroom > 1.0);
+            let hdr =
+                heifer::decode_hdr_with_options(&samsung, &mt, heifer::APPLE_MAX_HEADROOM).unwrap();
+            let hdr_rdr = heifer::decode_hdr_reader_with_options(
                 Cursor::new(&samsung),
-                roi,
                 &mt,
                 heifer::APPLE_MAX_HEADROOM,
             )
-            .unwrap()
-        );
+            .unwrap();
+            assert_eq!(hdr, hdr_rdr);
+            assert!(hdr.headroom > 1.0 && !hdr.gain_map_failed);
+            let roi = heifer::Region::new(100, 120, 64, 48);
+            assert_eq!(
+                heifer::decode_hdr_region_with_options(
+                    &samsung,
+                    roi,
+                    &mt,
+                    heifer::APPLE_MAX_HEADROOM
+                )
+                .unwrap(),
+                heifer::decode_hdr_reader_region_with_options(
+                    Cursor::new(&samsung),
+                    roi,
+                    &mt,
+                    heifer::APPLE_MAX_HEADROOM,
+                )
+                .unwrap()
+            );
+        }
         let thumb = heifer::decode_thumbnail_with_options(&samsung, &mt)
             .unwrap()
             .expect("Samsung thumbnail");
@@ -626,30 +645,34 @@ fn real_fixtures_feature_checks_and_entry_point_parity() {
     // Auxiliary depth/gain-map items, HDR, thumbnail, and reader parity on iPhone photo.
     if let Some(pug) = load("real/heif_other__pug.heic") {
         let mt = heifer::Options::new().with_max_threads(4);
-        assert_eq!(
-            heifer::read_gain_map(&pug).unwrap(),
-            heifer::read_gain_map_reader(Cursor::new(&pug), &mt).unwrap()
-        );
-        let hdr = heifer::decode_hdr_with_options(&pug, &mt, heifer::APPLE_MAX_HEADROOM).unwrap();
-        let hdr_rdr = heifer::decode_hdr_reader_with_options(
-            Cursor::new(&pug),
-            &mt,
-            heifer::APPLE_MAX_HEADROOM,
-        )
-        .unwrap();
-        assert_eq!(hdr, hdr_rdr);
-        let roi = heifer::Region::new(100, 120, 64, 48);
-        assert_eq!(
-            heifer::decode_hdr_region_with_options(&pug, roi, &mt, heifer::APPLE_MAX_HEADROOM)
-                .unwrap(),
-            heifer::decode_hdr_reader_region_with_options(
+        #[cfg(feature = "hdr")]
+        {
+            assert_eq!(
+                heifer::read_gain_map(&pug).unwrap(),
+                heifer::read_gain_map_reader(Cursor::new(&pug), &mt).unwrap()
+            );
+            let hdr =
+                heifer::decode_hdr_with_options(&pug, &mt, heifer::APPLE_MAX_HEADROOM).unwrap();
+            let hdr_rdr = heifer::decode_hdr_reader_with_options(
                 Cursor::new(&pug),
-                roi,
                 &mt,
                 heifer::APPLE_MAX_HEADROOM,
             )
-            .unwrap()
-        );
+            .unwrap();
+            assert_eq!(hdr, hdr_rdr);
+            let roi = heifer::Region::new(100, 120, 64, 48);
+            assert_eq!(
+                heifer::decode_hdr_region_with_options(&pug, roi, &mt, heifer::APPLE_MAX_HEADROOM)
+                    .unwrap(),
+                heifer::decode_hdr_reader_region_with_options(
+                    Cursor::new(&pug),
+                    roi,
+                    &mt,
+                    heifer::APPLE_MAX_HEADROOM,
+                )
+                .unwrap()
+            );
+        }
         assert_eq!(
             heifer::decode_thumbnail_with_options(&pug, &mt).unwrap(),
             heifer::decode_thumbnail_reader_with_options(Cursor::new(&pug), &mt).unwrap()
