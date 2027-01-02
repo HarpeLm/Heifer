@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 use heifer::{Error, ReadError};
 use heifer::{
     Image, Options, PreviewOptions, decode_preview_rgba8, decode_reader_preview_rgba8,
@@ -63,7 +63,7 @@ fn decode_reader_srgb_rgba8_matches_slice() {
     }
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn fallback_to_coded_color_returns_coded_pixels_for_unsupported_icc() {
     let mut pixels = Vec::with_capacity(16 * 16 * 4);
@@ -217,7 +217,7 @@ fn avif_grid_supports_multithread_and_bounded_preview() {
     assert_eq!(preview.data, expected.data);
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 fn encoded_grid(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
@@ -228,7 +228,7 @@ fn encoded_grid(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) ->
     heifer::encode_rgba8(width, height, &rgba, &heifer::EncodeOptions::new()).unwrap()
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn grid_preview_matches_u64_reference_at_many_sizes() {
     // 2 × 2 tiles of 1088×832, cut short on the right and at the bottom.
@@ -264,7 +264,7 @@ fn grid_preview_matches_u64_reference_at_many_sizes() {
 
 /// A single picture that is cropped, as its size is odd, and large enough to be drawn as its rows
 /// are decoded.
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn single_preview_is_the_mean_of_the_picture() {
     let (width, height) = (1301, 901);
@@ -291,7 +291,7 @@ fn single_preview_is_the_mean_of_the_picture() {
     assert!(decode_preview_rgba8(cut, &PreviewOptions::new(97, 0)).is_err());
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(feature = "heic-encoder")]
 #[test]
 fn grid_preview_uses_u64_sums_where_u32_would_overflow() {
     // 4105 × 4104 = 16,846,920 pixels averaged into one: their 8-bit sums exceed `u32::MAX`.
