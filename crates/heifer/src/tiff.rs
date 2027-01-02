@@ -7,15 +7,20 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use heifer_isobmff::FourCC;
-use heifer_tiff::{Decoder, Photometric, Region};
+#[cfg(any(feature = "color", feature = "metadata"))]
+use heifer_tiff::Photometric;
+use heifer_tiff::{Decoder, Region};
 
-use crate::format::{self, is_for_pixels, is_tiff};
-use crate::heif::{DERIVED_PIXEL_MULTIPLIER, OutputColor, convert_icc};
-use crate::{
-    Error, FileKind, Image, ImageInfo, Metadata, Options, PreviewOptions, ReadError, Sample, icc,
-    preview,
-};
+#[cfg(any(feature = "color", feature = "metadata"))]
+use crate::Metadata;
+#[cfg(feature = "color")]
+use crate::color;
+#[cfg(feature = "color")]
+use crate::format::convert_icc;
+#[cfg(any(feature = "color", feature = "metadata"))]
+use crate::format::is_for_pixels;
+use crate::format::{self, DERIVED_PIXEL_MULTIPLIER, FourCC, OutputColor, is_tiff, shrink_preview};
+use crate::{Error, FileKind, Image, ImageInfo, Options, PreviewOptions, ReadError, Sample};
 
 /// The file if it is a TIFF one. Its size and metadata are found without reading all of it.
 pub(crate) fn read<R: Read + Seek>(reader: &mut R) -> io::Result<Option<File<'_, R>>> {
@@ -198,6 +203,7 @@ fn limits<S: Sample>(options: &Options) -> Result<heifer_tiff::Options, Error> {
 }
 
 /// The profile, if it is one for the decoded pixels: those of CMYK and CIELab files are RGB.
+#[cfg(any(feature = "color", feature = "metadata"))]
 fn usable(icc: Option<Vec<u8>>, photometric: Photometric) -> Option<Vec<u8>> {
     use Photometric::{BlackIsZero, WhiteIsZero};
     let gray = matches!(photometric, WhiteIsZero | BlackIsZero);
@@ -225,7 +231,14 @@ pub(crate) fn decode<S: Sample, F: Source + ?Sized>(
     let bytes = &*file.whole()?;
     let image = decode_coded(bytes, options)?;
     Ok(convert(image, options, color, || {
-        Ok(read_metadata(bytes)?.icc_profile)
+        #[cfg(any(feature = "color", feature = "metadata"))]
+        {
+            Ok(read_metadata(bytes)?.icc_profile)
+        }
+        #[cfg(not(any(feature = "color", feature = "metadata")))]
+        {
+            Ok(None)
+        }
     })?)
 }
 
@@ -237,7 +250,7 @@ fn decode_coded<S: Sample>(bytes: &[u8], options: &Options) -> Result<Image<S>, 
 }
 
 fn convert<S: Sample>(
-    mut image: Image<S>,
+    #[cfg_attr(not(feature = "color"), allow(unused_mut))] mut image: Image<S>,
     options: &Options,
     color: OutputColor<'_>,
     icc: impl FnOnce() -> Result<Option<Vec<u8>>, Error>,
@@ -245,18 +258,28 @@ fn convert<S: Sample>(
     if matches!(color, OutputColor::Coded) {
         return Ok(image);
     }
-    if let Some(icc) = icc()? {
-        return convert_icc(&icc, image, options, color);
+    #[cfg(not(feature = "color"))]
+    {
+        let _ = (options, icc, &mut image);
+        Err(format::no_color())
     }
-    // Without a profile, the pixels are taken as sRGB ones.
-    match color {
-        OutputColor::Coded => {}
-        OutputColor::Space(target) => icc::from_primaries_to(&mut image, 1, 13, None, target)?,
-        OutputColor::Profile(output, bpc) => {
-            icc::from_primaries_to_output_profile(&mut image, 1, 13, None, output, bpc)?;
+    #[cfg(feature = "color")]
+    {
+        if let Some(icc) = icc()? {
+            return convert_icc(&icc, image, options, color);
         }
+        // Without a profile, the pixels are taken as sRGB ones.
+        match color {
+            OutputColor::Coded => {}
+            OutputColor::Space(target) => {
+                color::from_primaries_to(&mut image, 1, 13, None, target)?
+            }
+            OutputColor::Profile(output, bpc) => {
+                color::from_primaries_to_output_profile(&mut image, 1, 13, None, output, bpc)?;
+            }
+        }
+        Ok(image)
     }
-    Ok(image)
 }
 
 /// Every page.
@@ -286,7 +309,15 @@ pub(crate) fn decode_all<S: Sample>(
         };
         let image = deepen(decoder.decode(whole)?);
         images.push(convert(image, options, color, || {
-            Ok(usable(decoder.metadata()?.icc, photometric))
+            #[cfg(any(feature = "color", feature = "metadata"))]
+            {
+                Ok(usable(decoder.metadata()?.icc, photometric))
+            }
+            #[cfg(not(any(feature = "color", feature = "metadata")))]
+            {
+                let _ = (&decoder, photometric);
+                Ok(None)
+            }
         })?);
     }
     Ok(images)
@@ -297,13 +328,20 @@ pub(crate) fn decode_preview<F: Source + ?Sized>(
     options: &PreviewOptions,
 ) -> Result<Image<u8>, F::Error> {
     let bytes = &*file.whole()?;
-    let image = preview::shrink(decode_coded(bytes, &options.decode)?, options);
+    let image = shrink_preview(decode_coded(bytes, &options.decode)?, options);
     let color = match options.to_srgb {
         true => OutputColor::SRGB,
         false => OutputColor::Coded,
     };
     Ok(convert(image, &options.decode, color, || {
-        Ok(read_metadata(bytes)?.icc_profile)
+        #[cfg(any(feature = "color", feature = "metadata"))]
+        {
+            Ok(read_metadata(bytes)?.icc_profile)
+        }
+        #[cfg(not(any(feature = "color", feature = "metadata")))]
+        {
+            Ok(None)
+        }
     })?)
 }
 
@@ -346,6 +384,7 @@ pub(crate) fn read_info<F: Source + ?Sized>(file: &F) -> Result<ImageInfo, F::Er
     })
 }
 
+#[cfg(any(feature = "color", feature = "metadata"))]
 pub(crate) fn read_metadata<F: Source + ?Sized>(file: &F) -> Result<Metadata, F::Error> {
     let parts = file.read_parts(|decoder| {
         let info = describe_page(decoder)?;
