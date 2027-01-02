@@ -194,7 +194,7 @@ fn exif_iptc(exif: Option<Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(
-    feature = "encoder",
+    feature = "heic-encoder",
     feature = "avif-encoder",
     feature = "webp-encoder",
     feature = "tiff-encoder",
@@ -295,7 +295,7 @@ impl<'a> Exif<'a> {
     }
 
     #[cfg(any(
-        feature = "encoder",
+        feature = "heic-encoder",
         feature = "avif-encoder",
         feature = "webp-encoder",
         feature = "tiff-encoder",
@@ -1049,7 +1049,7 @@ mod tests {
 
     /// Found by review: an orientation entry cut before its value panicked when encoding.
     #[cfg(any(
-        feature = "encoder",
+        feature = "heic-encoder",
         feature = "avif-encoder",
         feature = "webp-encoder",
         feature = "tiff-encoder",
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(!stripped.windows(iim.len()).any(|w| w == iim));
     }
 
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     #[test]
     fn remux_transforms_and_reader_work() {
         let pixels = vec![128u8; 4 * 4 * 3];
