@@ -364,9 +364,10 @@ const fn scaled(multiplier: i8, value: i8) -> i32 {
 impl Cross {
     #[inline]
     fn apply(self, p: u32) -> u32 {
-        let (r, g, b) = ((p >> 16) as i32, (p >> 8) as i8, p as i32);
-        let new_r = r - scaled(self.green_to_red, g);
-        let new_b = b - scaled(self.green_to_blue, g) - scaled(self.red_to_blue, r as i8);
+        let [b, g, r, _] = p.to_le_bytes();
+        let new_r = i32::from(r) - scaled(self.green_to_red, g as i8);
+        let new_b =
+            i32::from(b) - scaled(self.green_to_blue, g as i8) - scaled(self.red_to_blue, r as i8);
         (p & 0xff00_ff00) | ((new_r as u32 & 0xff) << 16) | (new_b as u32 & 0xff)
     }
 
@@ -829,4 +830,43 @@ pub(super) fn palette_deltas(colours: &[u32]) -> Vec<u32> {
             delta
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_apply_does_not_overflow_near_i32_bounds() {
+        let pixels = [
+            0x8000_0000u32,
+            0x8000_0001,
+            0x8001_0100,
+            0x7fff_ffff,
+            0x7fff_fffe,
+        ];
+        let multipliers = [-128i8, -1, 0, 1, 127];
+        for p in pixels {
+            let [b, g, r, _] = p.to_le_bytes();
+            for green_to_red in multipliers {
+                for green_to_blue in multipliers {
+                    for red_to_blue in multipliers {
+                        let cross = Cross {
+                            green_to_red,
+                            green_to_blue,
+                            red_to_blue,
+                        };
+                        let out = cross.apply(p);
+                        assert_eq!(out & 0xff00_ff00, p & 0xff00_ff00);
+                        let expected_r = r.wrapping_sub(scaled(green_to_red, g as i8) as u8);
+                        let expected_b = b
+                            .wrapping_sub(scaled(green_to_blue, g as i8) as u8)
+                            .wrapping_sub(scaled(red_to_blue, r as i8) as u8);
+                        assert_eq!((out >> 16) as u8, expected_r);
+                        assert_eq!(out as u8, expected_b);
+                    }
+                }
+            }
+        }
+    }
 }
