@@ -121,11 +121,11 @@ dependencies = [
  "brotli-decompressor",
  "heifer-av1-dec",
  "heifer-core",
+ "heifer-deflate",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
  "image",
- "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -135,6 +135,10 @@ version = "1.12.0"
 [[package]]
 name = "heifer-core"
 version = "1.2.0"
+
+[[package]]
+name = "heifer-deflate"
+version = "1.0.0"
 
 [[package]]
 name = "heifer-demo"
