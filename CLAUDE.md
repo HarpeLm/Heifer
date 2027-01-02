@@ -20,6 +20,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p heifer --no-default-features --features heic --all-targets -- -D warnings   # decode-only build
 cargo clippy -p heifer --no-default-features --features avif --all-targets -- -D warnings   # without HEVC
 cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings   # AVIF encoder
+./scripts/feature-crates.sh | diff -u scripts/feature-crates.txt -   # crates that each feature brings in
 ./scripts/fetch-fixtures.sh            # tests needing real files skip when missing
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
