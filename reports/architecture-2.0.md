@@ -186,7 +186,7 @@ file.metadata()?;
 
 Options, couleur de sortie, limites et annulation se donnent à l’ouverture. Cela remplace les fonctions `decode_*`. `heifer_tiff::Decoder` marche déjà ainsi, et `reader.rs` sait déjà ne lire que les octets utiles.
 
-Les noms et signatures exacts seront fixés par le prototype (étape 5).
+Les noms et signatures exacts seront fixés par le prototype (étape 6).
 
 ### Ce qu’on garde
 
@@ -220,49 +220,46 @@ Plans YCbCr natifs en sortie, `f32`, palettes, `Capabilities`, liste d’avertis
 
 ## 8. Les étapes
 
-À faire dans l’ordre. Chaque étape laisse `main` en état de marche.
+Pas de version 1.14 : la prochaine version est la 2.0, quand elle est prête. Le travail se fait directement sur `main`, qui peut donc casser l’API 1.x. S’il faut corriger une faille d’ici là, une 1.13.x part du tag `v1.13.0`, sans le reste.
 
-### En 1.x, sans rien casser
+À faire dans l’ordre. Chaque étape laisse `main` compilable et testé.
 
 - [x] **Étape 1. Retirer `miniz_oxide`.** `heifer-deflate` lit les items `unci` compressés. Fait le 2 janvier 2027.
 
-- [ ] **Étape 2. Poser le garde-fou.** Un script de CI active chaque feature seule et compare les crates `heifer-*` de `cargo tree` à une liste attendue. La liste décrit d’abord la 1.x, HEVC compris ; l’étape 7 la réduira.
+- [ ] **Étape 2. Poser le garde-fou.** Un script de CI active chaque feature seule et compare les crates `heifer-*` de `cargo tree` à une liste attendue. La liste décrit d’abord la 1.13, HEVC compris.
   *Fini quand :* ajouter une dépendance de codec en trop fait échouer la CI.
 
-- [ ] **Étape 3. Ranger `heifer` en dossiers.**
+- [ ] **Étape 3. Séparer les codecs.** `default = []`, encodeurs sans HEVC, `heic-encoder` à la place de `encoder`, Brotli retiré. `main` passe en version 2.0 pour que le contrôle semver accepte les ruptures.
+  *Fini quand :* la liste du garde-fou ne contient plus HEVC que pour `heic` et `heic-encoder`.
+
+- [ ] **Étape 4. Ranger `heifer` en dossiers.**
   1. déplacer les fichiers vers `heif/`, `color/`, `metadata/` et `hdr/`, sans changer le code ;
   2. regrouper les `cfg` dans un fichier par codec ;
-  3. créer `picture.rs` et supprimer `no_hevc.rs`.
+  3. créer `picture.rs` et supprimer `no_hevc.rs` ;
+  4. ajouter les features `_heif`, `color`, `metadata` et `hdr`.
 
-  *Fini quand :* l’API est identique (`cargo-semver-checks`), les pixels aussi sur le corpus, et la vitesse n’a pas baissé.
+  *Fini quand :* les pixels sont identiques sur le corpus et la vitesse n’a pas baissé.
 
-- [ ] **Étape 4. Séparer lecture et écriture dans PNG, JPEG et TIFF.** Features `decode` et `encode`, plus `deflate`, `jpeg` et `webp` pour TIFF. Tout reste activé par défaut dans ces crates en 1.x. `heifer_deflate::copy` passe dans `heifer-core`, car LZMA et Zstandard en ont besoin. Brancher aussi `heifer-jpeg` comme format complet de `heifer` : la 1.13 ne lit que les miniatures JPEG.
+- [ ] **Étape 5. Séparer lecture et écriture dans PNG, JPEG et TIFF.** Features `decode` et `encode`, plus `deflate`, `jpeg` et `webp` pour TIFF. Utilisés seuls, ces crates gardent tout par défaut, donc restent en 1.x. `heifer_deflate::copy` passe dans `heifer-core`, car LZMA et Zstandard en ont besoin. Brancher aussi `heifer-jpeg` comme format complet de `heifer` : la 1.13 ne lit que les miniatures JPEG.
   *Fini quand :* chaque moitié compile et passe ses tests seule.
 
-- [ ] **Étape 5. Ajouter `open()`.** Prototype sur HEIF et TIFF, mesure de la vitesse, de la mémoire et de la taille, puis les autres formats. Les anciennes fonctions restent et passent par lui. `heifer-cli` l’utilise en premier.
+- [ ] **Étape 6. Ajouter `open()`.** Prototype sur HEIF et TIFF, mesure de la vitesse, de la mémoire et de la taille, puis les autres formats. Les anciennes fonctions restent le temps de comparer les résultats.
   *Fini quand :* tout ce que font les fonctions `decode_*` est possible avec `open()`, sans être plus lent.
 
-- [ ] **Étape 6. Sortir la 1.14.** Fuzzing, puis publication. Les utilisateurs peuvent passer à `open()` avant la 2.0. Les anciennes fonctions deviennent `#[deprecated]`.
-
-### Sur une branche 2.0
-
-- [ ] **Étape 7. Changer les features.** `default = []`, encodeurs sans HEVC, `heic-encoder`, `_heif`, `color`, `metadata`, `hdr`, compressions de TIFF.
-  *Fini quand :* la liste du garde-fou ne contient plus aucun codec non demandé.
-
-- [ ] **Étape 8. Nettoyer l’API.** Retirer les anciennes fonctions et Brotli, rendre le codec obligatoire dans `EncodeOptions`, refaire `Error`, sortir les types de `heifer-isobmff`, déplacer `image` dans `heifer-image`.
+- [ ] **Étape 7. Nettoyer l’API.** Retirer les anciennes fonctions, rendre le codec obligatoire dans `EncodeOptions`, refaire `Error`, sortir les types de `heifer-isobmff`, déplacer `image` dans `heifer-image`.
   *Fini quand :* l’API est la même avec et sans features.
 
-- [ ] **Étape 9. Préparer la sortie.** Guide de migration, README, `heifer-cli`, `heifer-js`, tailles mesurées par feature. Publier une `2.0.0-beta.1` et la faire essayer par quelques projets qui utilisent déjà `heifer`.
+- [ ] **Étape 8. Préparer la sortie.** Guide de migration de la 1.13 à la 2.0, README, `heifer-cli`, `heifer-js`, tailles mesurées par feature.
 
-- [ ] **Étape 10. Sortir la 2.0.0**, après le fuzzing.
+- [ ] **Étape 9. Publier une `2.0.0-beta.1`** et la faire essayer par quelques projets qui utilisent déjà `heifer`. Cargo ne l’installe que si on la demande.
 
-### Ensuite
+- [ ] **Étape 10. Sortir la 2.0.0**, après le fuzzing et les retours de la bêta.
 
-`heifer-brotli`, nouveaux codecs, crates `-common` pour WebP et AV1 si utile.
+Ensuite : `heifer-brotli`, nouveaux codecs, crates `-common` pour WebP et AV1 si utile.
 
 ## 9. Ce qui casse pour les utilisateurs
 
-| En 1.x | En 2.0 |
+| En 1.13 | En 2.0 |
 |---|---|
 | `heifer = "1"` lit HEIC et AVIF, écrit HEIC | `features = ["heic", "avif", "heic-encoder"]` |
 | `encoder` | `heic-encoder` |
