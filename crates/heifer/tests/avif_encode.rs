@@ -531,7 +531,7 @@ fn avif_sequence_gop_pyramid_and_alpha_round_trip() {
     }
 }
 
-#[cfg(not(feature = "encoder"))]
+#[cfg(not(feature = "heic-encoder"))]
 #[test]
 fn hevc_encoding_is_refused_without_encoder_feature() {
     let image = photo(32, 24, false);
@@ -546,7 +546,7 @@ fn hevc_encoding_is_refused_without_encoder_feature() {
     ] {
         match result {
             Err(heifer::Error::Unsupported(msg)) => {
-                assert!(msg.contains("encoder"), "unexpected message: {msg}");
+                assert!(msg.contains("heic-encoder"), "unexpected message: {msg}");
             }
             other => panic!("expected Unsupported error, got {other:?}"),
         }
