@@ -1,5 +1,5 @@
 //! Pixels that a clean aperture (`clap`) leaves out must not show in those it keeps.
-#![cfg(feature = "encoder")]
+#![cfg(all(feature = "heic", feature = "heic-encoder"))]
 
 use heifer::{EncodeOptions, Image, MetadataPatch, Options, Region, TransformAction};
 use heifer_isobmff::CleanAperture;
