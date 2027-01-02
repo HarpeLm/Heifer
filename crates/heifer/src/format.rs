@@ -104,7 +104,12 @@ pub(crate) fn read_all<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8
 }
 
 /// Whether the colour space of a profile is the one of RGB pixels, or of gray ones.
-#[cfg(any(feature = "tiff", feature = "png"))]
+#[cfg(any(
+    feature = "tiff",
+    feature = "png",
+    feature = "tiff-encoder",
+    feature = "png-encoder"
+))]
 pub(crate) fn is_for_pixels(icc: &[u8], gray: bool) -> bool {
     match icc.get(16..20) {
         Some(b"RGB ") => true,
