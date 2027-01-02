@@ -901,4 +901,116 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         assert!(parse_track(&trak(&[2, 1, 1, 1, 1, 1]), 1, 10).is_err());
     }
+
+    #[test]
+    fn parse_tracks_enforces_shared_sample_budget() {
+        let trak = |samples: u32| {
+            let stbl = [
+                bx(b"stsd", &table(&[0])),
+                bx(b"stsz", &table(&[1, samples])),
+                bx(b"stco", &table(&[1, 0])),
+                bx(b"stsc", &table(&[1, 1, 1, 1])),
+                bx(b"stts", &table(&[1, samples, 1])),
+            ];
+            let mdia = [
+                bx(b"mdhd", &table(&[0, 0, 10, 10, 0])),
+                bx(b"hdlr", &table(&[0; 6])),
+                bx(b"minf", &bx(b"stbl", &stbl.concat())),
+            ];
+            bx(
+                b"trak",
+                &[bx(b"tkhd", &[0; 84]), bx(b"mdia", &mdia.concat())].concat(),
+            )
+        };
+        let half = (MAX_SAMPLES / 2 + 1) as u32;
+        let moov = bx(b"moov", &[trak(half), trak(half)].concat());
+        assert!(parse_tracks(&moov).is_err());
+    }
+
+    #[test]
+    fn count_and_stsz_reject_excess_entries() {
+        let bad_stco = {
+            let stbl = [
+                bx(b"stsd", &table(&[0])),
+                bx(b"stsz", &table(&[1, 1])),
+                bx(b"stco", &table(&[100, 0, 1])),
+                bx(b"stsc", &table(&[1, 1, 1, 1])),
+                bx(b"stts", &table(&[0])),
+            ];
+            let mdia = [
+                bx(b"mdhd", &table(&[0; 5])),
+                bx(b"hdlr", &table(&[0; 6])),
+                bx(b"minf", &bx(b"stbl", &stbl.concat())),
+            ];
+            [bx(b"tkhd", &[0; 84]), bx(b"mdia", &mdia.concat())].concat()
+        };
+        assert!(parse_track(&bad_stco, 1, 10).is_err());
+
+        let bad_stsz = {
+            let stbl = [
+                bx(b"stsd", &table(&[0])),
+                bx(b"stsz", &table(&[0, 100, 1, 2])),
+                bx(b"stco", &table(&[1, 0])),
+                bx(b"stsc", &table(&[1, 1, 1, 1])),
+                bx(b"stts", &table(&[0])),
+            ];
+            let mdia = [
+                bx(b"mdhd", &table(&[0; 5])),
+                bx(b"hdlr", &table(&[0; 6])),
+                bx(b"minf", &bx(b"stbl", &stbl.concat())),
+            ];
+            [bx(b"tkhd", &[0; 84]), bx(b"mdia", &mdia.concat())].concat()
+        };
+        assert!(parse_track(&bad_stsz, 1, MAX_SAMPLES).is_err());
+    }
+
+    #[test]
+    fn stereo_eyes_parses_flags() {
+        assert_eq!(stereo_eyes(&[]).unwrap(), None);
+        for (flags, expected) in [
+            (0b0011, Some(false)),
+            (0b1011, Some(true)),
+            (0b0001, None),
+            (0b1010, None),
+        ] {
+            let stri = bx(b"stri", &[0, 0, 0, 0, flags]);
+            let children = bx(b"vexu", &bx(b"eyes", &stri));
+            assert_eq!(
+                stereo_eyes(&children).unwrap(),
+                expected,
+                "flags {flags:#b}"
+            );
+        }
+    }
+
+    #[test]
+    fn duration_seconds_edits_and_movie_time_conversion() {
+        let mut t = track(&[0, 0]);
+        t.samples[0].duration = 4;
+        t.samples[1].duration = 6;
+        t.timescale = 0;
+        assert_eq!(t.duration_seconds(), 0.0);
+        t.timescale = 4;
+        assert!((t.duration_seconds() - 2.5).abs() < 1e-12);
+        assert_eq!(movie_to_track_time(100, 10, 30), 300);
+
+        let make_edts = |repeat: u8, rate: u16| {
+            let mut elst = table(&[1, 50, 0, u32::from(rate) << 16]);
+            elst[3] = repeat;
+            bx(b"elst", &elst)
+        };
+        let (edits, rep) = parse_edits(&make_edts(0, 1), 10, 20).unwrap();
+        assert!(!rep);
+        assert_eq!(
+            edits,
+            vec![Edit {
+                duration: 100,
+                media_time: 0,
+                dwell: false,
+            }]
+        );
+        let (edits, rep) = parse_edits(&make_edts(1, 0), 10, 20).unwrap();
+        assert!(rep);
+        assert!(edits[0].dwell);
+    }
 }
