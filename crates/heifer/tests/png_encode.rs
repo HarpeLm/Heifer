@@ -1,11 +1,14 @@
 //! PNG files written by the public encoding functions, read back with heifer.
 
-use heifer::{EncodeCodec, EncodeOptions, EncodeSpeed, Error, HdrImage, Image, Metadata};
+#[cfg(feature = "hdr")]
+use heifer::HdrImage;
+use heifer::{EncodeCodec, EncodeOptions, EncodeSpeed, Error, Image, Metadata};
 use heifer_png::ColorType;
 
 const PNG: EncodeOptions = EncodeOptions::new().with_codec(EncodeCodec::Png);
 
 /// Little-endian TIFF data whose only tag is an orientation of 6.
+#[cfg(feature = "metadata")]
 const EXIF: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
 
 /// A textured picture, with translucent pixels if `alpha`.
@@ -61,8 +64,11 @@ fn every_function_writes_png_or_refuses() {
     }
     let result = heifer::encode_to_size(&image, &metadata, 100, &PNG);
     assert_unsupported(result, "lossless");
-    let hdr = HdrImage::new(40, 30, 4.0, vec![1.0; 40 * 30 * 3]);
-    assert_unsupported(heifer::encode_hdr(&image, &hdr, &PNG), "HDR");
+    #[cfg(feature = "hdr")]
+    {
+        let hdr = HdrImage::new(40, 30, 4.0, vec![1.0; 40 * 30 * 3]);
+        assert_unsupported(heifer::encode_hdr(&image, &hdr, &PNG), "HDR");
+    }
 }
 
 #[test]
@@ -123,6 +129,7 @@ fn long_frames_are_refused() {
     }
 }
 
+#[cfg(feature = "metadata")]
 #[test]
 fn metadata_are_kept() {
     let image = picture(8, false, true);
@@ -197,7 +204,7 @@ fn samples_match_the_profile() {
         let metadata = Metadata::default().with_icc_profile(icc(space));
         let image = picture(8, gray, false);
         let file = heifer::encode_with_metadata(&image, &metadata, &PNG).unwrap();
-        let read = heifer::read_metadata(&file).unwrap().icc_profile;
+        let read = heifer_png::read_metadata(&file).unwrap().icc;
         assert_eq!(read.is_some(), kept, "{gray} {space:?}");
         assert_eq!(heifer_png::read_info(&file).unwrap().color_type, color);
         assert_eq!(heifer::decode(&file).unwrap(), image);
