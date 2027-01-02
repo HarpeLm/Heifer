@@ -287,6 +287,30 @@ fn decompress_cmpc(
     }
 }
 
+/// Bytes that the data of an image may expand to.
+fn max_expanded((width, height): (u32, u32), config: &UncompressedConfig) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(config.components.len().max(1))
+        .saturating_mul(4)
+        .saturating_add(1024 * 1024)
+}
+
+/// What expanding the data of a compressed `unci` item costs, in bytes of coded data that take as
+/// long to decode: a few bytes can expand to a megabyte, each time a grid repeats them.
+pub(crate) fn expansion(file: &HeifFile<'_>, id: ItemId) -> Result<u64, Error> {
+    let compressed = |p: &Property| matches!(p, Property::Unknown(t, _) if t.0 == *b"cmpC");
+    if file.item(id)?.item_type.0 != *b"unci" || !file.item_properties(id)?.any(compressed) {
+        return Ok(0);
+    }
+    Ok(
+        match (file.image_size(id)?, file.uncompressed_config(id)?) {
+            (Some(size), Some(config)) => max_expanded(size, config) as u64 / 256,
+            _ => 0,
+        },
+    )
+}
+
 /// Decodes an uncompressed image item, as a primary image or as an auxiliary one, and gives its
 /// whole size: the image may end where the clean aperture does.
 pub(crate) fn decode<S: Sample>(
@@ -303,11 +327,7 @@ pub(crate) fn decode<S: Sample>(
     check_size(width, height, options.max_canvas_for::<S>())?;
 
     let raw_data = file.item_data(id)?;
-    let max_output = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(config.components.len().max(1))
-        .saturating_mul(4)
-        .saturating_add(1024 * 1024);
+    let max_output = max_expanded((width, height), config);
     let decompressed = decompress_cmpc(file, id, raw_data.as_ref(), max_output)?;
     let mut owned_data = decompressed.unwrap_or_else(|| raw_data.as_ref().to_vec());
     if config.block_size > 1 && config.block_little_endian {
