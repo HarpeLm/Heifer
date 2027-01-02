@@ -76,3 +76,130 @@ fn bytes_after_the_major_brand_are_ignored() {
     bytes.extend_from_slice(b"mif1heic\0\0\0\0");
     assert_eq!(check_file_type(&bytes), FileTypeResult::Supported);
 }
+
+#[cfg(not(feature = "color"))]
+#[test]
+fn color_functions_report_missing_color_feature() {
+    let bytes = ftyp(b"heic");
+    let err = heifer::decode_srgb(&bytes).unwrap_err();
+    assert!(
+        matches!(&err, heifer::Error::Unsupported(msg) if msg.contains("`color` feature")),
+        "{err}"
+    );
+}
+
+#[cfg(not(feature = "metadata"))]
+#[test]
+fn metadata_functions_report_missing_metadata_feature() {
+    let bytes = ftyp(b"heic");
+    let err = heifer::read_metadata(&bytes).unwrap_err();
+    assert!(
+        matches!(&err, heifer::Error::Unsupported(msg) if msg.contains("`metadata` feature")),
+        "{err}"
+    );
+}
+
+#[cfg(not(feature = "hdr"))]
+#[test]
+fn hdr_functions_report_missing_hdr_feature() {
+    let bytes = ftyp(b"heic");
+    for err in [
+        heifer::decode_hdr(&bytes).unwrap_err(),
+        heifer::read_gain_map(&bytes).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&err, heifer::Error::Unsupported(msg) if msg.contains("`hdr` feature")),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(not(feature = "_heif"))]
+#[test]
+fn heif_files_report_missing_heif_feature() {
+    for (brand, expected) in [
+        (b"heic", "`heic` feature"),
+        (b"avif", "`avif` feature"),
+        (b"mif1", "`heic` or `avif` feature"),
+    ] {
+        let bytes = ftyp(brand);
+        let err = heifer::decode(&bytes).unwrap_err();
+        assert!(
+            matches!(&err, heifer::Error::Unsupported(msg) if msg.contains(expected)),
+            "{brand:?}: {err}"
+        );
+    }
+}
+
+#[cfg(all(feature = "png", not(feature = "color")))]
+#[test]
+fn decode_and_to_rgba8_work_without_color_for_png() {
+    let samples = heifer_png::Samples::new(
+        2,
+        2,
+        3,
+        heifer_png::SampleData::U8(vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30]),
+    );
+    let file = heifer_png::encode_samples(&samples, &heifer_png::EncodeOptions::default()).unwrap();
+    let image = heifer::decode(&file).unwrap();
+    assert_eq!(
+        image.to_rgba8(),
+        vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255
+        ]
+    );
+}
+
+#[cfg(all(feature = "tiff", not(feature = "color")))]
+#[test]
+fn decode_and_to_rgba8_work_without_color_for_tiff() {
+    let samples = heifer_tiff::Samples::new(
+        2,
+        2,
+        3,
+        heifer_tiff::SampleData::U8(vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30]),
+    );
+    let file =
+        heifer_tiff::encode_samples(&samples, &heifer_tiff::EncodeOptions::default()).unwrap();
+    let image = heifer::decode(&file).unwrap();
+    assert_eq!(
+        image.to_rgba8(),
+        vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255
+        ]
+    );
+}
+
+#[cfg(all(feature = "heic", not(feature = "color")))]
+#[test]
+fn decode_and_to_rgba8_work_without_color_for_heic() {
+    let path = format!(
+        "{}/../../tests/fixtures/single_image.heic",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let image = heifer::decode(&bytes).unwrap();
+    assert_eq!(
+        image.to_rgba8().len(),
+        (image.width * image.height * 4) as usize
+    );
+}
+
+#[cfg(all(feature = "avif", not(feature = "color")))]
+#[test]
+fn decode_and_to_rgba8_work_without_color_for_avif() {
+    let path = format!(
+        "{}/../../tests/fixtures/avif/fox.profile0.8bpc.yuv420.avif",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let image = heifer::decode(&bytes).unwrap();
+    assert_eq!(
+        image.to_rgba8().len(),
+        (image.width * image.height * 4) as usize
+    );
+}
