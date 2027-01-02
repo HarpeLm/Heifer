@@ -203,7 +203,13 @@ fn public_image_metadata_and_container_types() {
     assert_debug::<HeifFile<'static>>();
 }
 
-#[cfg(feature = "encoder")]
+#[cfg(any(
+    feature = "encoder",
+    feature = "avif-encoder",
+    feature = "webp-encoder",
+    feature = "tiff-encoder",
+    feature = "png-encoder"
+))]
 #[test]
 fn public_encoder_types() {
     use heifer::{EncodeFormat, EncodeOptions, EncodeSpeed};
@@ -238,7 +244,13 @@ fn public_image_crate_types() {
     assert_send::<HeifSequenceDecoder>();
     assert_send_sync::<HeifSequenceDecoder>();
 
-    #[cfg(feature = "encoder")]
+    #[cfg(any(
+        feature = "encoder",
+        feature = "avif-encoder",
+        feature = "webp-encoder",
+        feature = "tiff-encoder",
+        feature = "png-encoder"
+    ))]
     {
         use heifer::image_crate::HeifEncoder;
         assert_send_sync::<HeifEncoder<Vec<u8>>>();
