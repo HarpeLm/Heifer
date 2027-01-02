@@ -5,6 +5,8 @@
 **Changed**
 
 - **Features (`heifer`, breaking — 2.0)**: no codec is enabled by default (`default = []`), `encoder` is renamed to `heic-encoder`, and each encoder feature (`heic-encoder`, `avif-encoder`, `webp-encoder`, `tiff-encoder`, `png-encoder`) stands on its own without pulling in HEVC or its format's decoder feature.
+- **Optional container and processing features (`heifer`, breaking — 2.0)**: `heifer-isobmff` is now optional behind the internal `_heif` feature (enabled only by `heic`, `heic-encoder`, `avif` and `avif-encoder`), so WebP, PNG, TIFF, JPEG and empty builds no longer compile the HEIF container crate. Colour management (`color`), metadata parsing/editing (`metadata`), and HDR gain maps/transfer curves (`hdr`, which enables `color`) are now opt-in features; `decode()` and `Image::to_rgba8()` still work without `color`, and calling disabled `color`, `metadata`, `hdr`, or HEIF APIs returns `Error::Unsupported` naming the missing feature.
+- **Internal layout (`heifer`)**: source files are organized into `heif/`, `color/`, `metadata/`, `hdr/`, and `encode/` folders with per-codec files (`heif/hevc.rs`, `heif/av1.rs`, `heif/jpeg.rs`, `heif/unci.rs`), `error.rs`, `format.rs`, `dispatch.rs`, and `picture.rs` replacing `no_hevc.rs` and `layers.rs`.
 - **Compressed `unci` items (`heifer`, breaking — 2.0)**: `heifer-deflate` now reads the Deflate and zlib ones instead of `miniz_oxide`, and `brotli-decompressor` is removed (`brot` items return `Error::Unsupported` until a pure safe-Rust `heifer-brotli` crate is added). Data that expand past the limit give `Error::Unsupported` instead of `Error::Invalid`.
 
 ## 1.13.0 - 2027-01-02
