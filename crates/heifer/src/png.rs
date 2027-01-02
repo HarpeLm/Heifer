@@ -16,15 +16,6 @@ use crate::{
     Sample, SequenceInfo, icc, preview,
 };
 
-impl From<heifer_png::Error> for Error {
-    fn from(e: heifer_png::Error) -> Self {
-        match e {
-            heifer_png::Error::Limits => Self::LimitExceeded("image exceeds size limit"),
-            e => Self::Png(e),
-        }
-    }
-}
-
 /// The whole file if it is a PNG one.
 pub(crate) fn read<R: Read + Seek>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     format::read_whole(reader, is_png)
