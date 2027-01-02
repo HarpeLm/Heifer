@@ -34,24 +34,25 @@ default = ["heic", "encoder", "avif", "unci-compression"]
 unci-compression = ["dep:miniz_oxide", "dep:brotli-decompressor"]
 # HEIC decoding (the `heifer-hevc-dec` crate). Without it, no HEVC code is compiled.
 heic = ["dep:heifer-hevc-dec"]
-# HEIC encoding (the `heifer-hevc-enc` crate). Without it, no HEVC encoder is compiled.
+# HEIC encoding (the `heifer-hevc-enc` crate). Without it, heifer only decodes.
 encoder = ["heic", "dep:heifer-hevc-enc"]
 # AVIF decoding (`av01` items via `heifer-av1-dec`).
 avif = ["dep:heifer-av1-dec"]
-# AVIF encoding (`heifer-av1-enc`), chosen with `EncodeOptions::codec`.
-avif-encoder = ["avif", "dep:heifer-av1-enc"]
+# AVIF encoding (`heifer-av1-enc`), chosen with `EncodeOptions::codec`. It extends the HEIC
+# encoding API, so it needs `encoder` too.
+avif-encoder = ["encoder", "avif", "dep:heifer-av1-enc"]
 # WebP decoding (the `heifer-webp-dec` crate).
 webp = ["dep:heifer-webp-dec"]
 # WebP encoding (`heifer-webp-enc`), chosen with `EncodeOptions::codec` like AVIF.
-webp-encoder = ["webp", "dep:heifer-webp-enc"]
+webp-encoder = ["encoder", "webp", "dep:heifer-webp-enc"]
 # TIFF decoding (the `heifer-tiff` crate).
 tiff = ["dep:heifer-tiff"]
 # TIFF encoding (the same crate), chosen with `EncodeOptions::codec` like AVIF.
-tiff-encoder = ["tiff"]
+tiff-encoder = ["encoder", "tiff"]
 # PNG and APNG decoding (the `heifer-png` crate).
 png = ["dep:heifer-png"]
 # PNG and APNG encoding (the same crate), chosen with `EncodeOptions::codec` like AVIF.
-png-encoder = ["png"]
+png-encoder = ["encoder", "png"]
 # JPEG thumbnails of HEIF files (the `heifer-jpeg` crate), the only ones of Fujifilm cameras.
 jpeg = ["dep:heifer-jpeg"]
 # Integration with the `image` crate (decoder, encoder, hooks for image::open).
