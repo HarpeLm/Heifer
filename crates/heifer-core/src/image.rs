@@ -463,4 +463,134 @@ mod tests {
         canvas.draw(&Image::filled(1, 1, 10, [1023; 4]), 0, 0);
         assert_eq!(canvas.data, [255; 4]);
     }
+
+    #[test]
+    fn sample_trait_values_for_u8_and_u16() {
+        assert_eq!(u8::depth(10), 8);
+        assert_eq!(u16::depth(10), 10);
+        assert_eq!(u8::from_u16(128), 128);
+        assert_eq!(u8::from_u16(255), 255);
+        assert_eq!(u8::to_u16(200), 200);
+        assert_eq!(u16::from_u16(1023), 1023);
+        assert_eq!(u16::to_u16(1023), 1023);
+    }
+
+    #[test]
+    fn filled_samples_and_pixel_indexing_on_non_square_image() {
+        let filled = Image::<u8>::filled_samples(3, 2, 8, [10, 20, 30, 40]);
+        assert_eq!(filled.data.len(), 3 * 2 * 4);
+        assert_eq!(filled.pixel(2, 1), [10, 20, 30, 40]);
+
+        let mut data = Vec::with_capacity(3 * 2 * 4);
+        for y in 0..2u16 {
+            for x in 0..3u16 {
+                let base = (y * 3 + x) * 10;
+                data.extend([base + 1, base + 2, base + 3, base + 4]);
+            }
+        }
+        let img = Image {
+            width: 3,
+            height: 2,
+            bit_depth: 8,
+            has_alpha: true,
+            data,
+        };
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let base = (y * 3 + x) as u16 * 10;
+                assert_eq!(img.pixel(x, y), [base + 1, base + 2, base + 3, base + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn draw_clips_edges_and_blends_across_bit_depths() {
+        let mut src = Image::new(3, 2, 10, false, Vec::with_capacity(3 * 2 * 4));
+        for i in 0..6u16 {
+            src.data
+                .extend([100 + i * 150, 200 + i * 100, 1023 - i * 120, 512]);
+        }
+        src.has_alpha = true;
+
+        let mut canvas = Image::filled(3, 3, 8, [40, 80, 120, 200]);
+        canvas.draw(&src, -1, -1);
+        assert!(canvas.has_alpha);
+        // Only source (1..=2, 1) lands on canvas (0..=1, 0).
+        let expect_blend = |dst: [u16; 4], s: [u16; 4]| {
+            let max = 1023u32;
+            let shift = |v: u16| ((u32::from(v) * 255 + max / 2) / max) as u16;
+            let a = u32::from(s[3]);
+            let r = ((u32::from(shift(s[0])) * a + u32::from(dst[0]) * (max - a) + max / 2) / max)
+                as u16;
+            let g = ((u32::from(shift(s[1])) * a + u32::from(dst[1]) * (max - a) + max / 2) / max)
+                as u16;
+            let b = ((u32::from(shift(s[2])) * a + u32::from(dst[2]) * (max - a) + max / 2) / max)
+                as u16;
+            let alpha =
+                (u32::from(shift(s[3])) + u32::from(dst[3]) * (max - a) / max).min(255) as u16;
+            [r, g, b, alpha]
+        };
+        assert_eq!(
+            canvas.pixel(0, 0),
+            expect_blend([40, 80, 120, 200], src.pixel(1, 1))
+        );
+        assert_eq!(
+            canvas.pixel(1, 0),
+            expect_blend([40, 80, 120, 200], src.pixel(2, 1))
+        );
+        assert_eq!(canvas.pixel(2, 0), [40, 80, 120, 200]);
+        assert_eq!(canvas.pixel(0, 1), [40, 80, 120, 200]);
+
+        let mut right = Image::filled(3, 3, 8, [10, 20, 30, 255]);
+        right.draw(&src, 2, 1);
+        assert_eq!(
+            right.pixel(2, 1),
+            expect_blend([10, 20, 30, 255], src.pixel(0, 0))
+        );
+        assert_eq!(
+            right.pixel(2, 2),
+            expect_blend([10, 20, 30, 255], src.pixel(0, 1))
+        );
+        assert_eq!(right.pixel(1, 1), [10, 20, 30, 255]);
+
+        let mut keep_alpha = Image::filled(1, 1, 8, [0, 0, 0, 100]);
+        keep_alpha.has_alpha = true;
+        keep_alpha.draw(&Image::filled(1, 1, 8, [200, 100, 50, 255]), 0, 0);
+        assert!(keep_alpha.has_alpha);
+        assert_eq!(keep_alpha.pixel(0, 0), [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn to_rgba8_clamps_8bit_and_into_rgb8_handles_non_square() {
+        let wide8 = Image {
+            width: 2,
+            height: 1,
+            bit_depth: 8,
+            has_alpha: true,
+            data: vec![0, 127, 255, 300, 10, 20, 30, 255],
+        };
+        assert_eq!(wide8.to_rgba8(), vec![0, 127, 255, 255, 10, 20, 30, 255]);
+
+        let wide10 = Image {
+            width: 1,
+            height: 1,
+            bit_depth: 10,
+            has_alpha: false,
+            data: vec![0, 512, 1023, 1023],
+        };
+        assert_eq!(wide10.to_rgba8(), vec![0, 128, 255, 255]);
+
+        let mut data = Vec::with_capacity(3 * 2 * 4);
+        for i in 0..6u8 {
+            data.extend([i * 3, i * 3 + 1, i * 3 + 2, 255]);
+        }
+        let img8 = Image::<u8> {
+            width: 3,
+            height: 2,
+            bit_depth: 8,
+            has_alpha: false,
+            data,
+        };
+        assert_eq!(img8.into_rgb8(), (0..18u8).collect::<Vec<_>>());
+    }
 }
