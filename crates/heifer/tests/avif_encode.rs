@@ -530,3 +530,26 @@ fn avif_sequence_gop_pyramid_and_alpha_round_trip() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(not(feature = "encoder"))]
+#[test]
+fn hevc_encoding_is_refused_without_encoder_feature() {
+    let image = photo(32, 24, false);
+    let rgba = image.to_rgba8();
+    let hdr = HdrImage::new(32, 24, 4.0, vec![1.0; 32 * 24 * 3]);
+    let default = EncodeOptions::new();
+    for result in [
+        heifer::encode(&image, &default),
+        heifer::encode_rgba8(32, 24, &rgba, &default),
+        heifer::encode_sequence(std::slice::from_ref(&image), &[0.1], &default),
+        heifer::encode_hdr(&image, &hdr, &default),
+    ] {
+        match result {
+            Err(heifer::Error::Unsupported(msg)) => {
+                assert!(msg.contains("encoder"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Unsupported error, got {other:?}"),
+        }
+    }
+    assert!(heifer::encode(&image, &avif()).is_ok());
+}
