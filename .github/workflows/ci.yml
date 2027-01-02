@@ -44,9 +44,11 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy -p heifer --no-default-features --features heic --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features heic-encoder --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features heic,image --all-targets -- -D warnings
       # Without any HEVC code.
       - run: cargo clippy -p heifer --no-default-features --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features avif --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features avif,image --all-targets -- -D warnings
       # AVIF encoding alone, without the `image` integration.
       - run: cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings
@@ -62,22 +64,29 @@ jobs:
       - run: cargo clippy -p heifer --no-default-features --features png --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features png-encoder --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features jpeg --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features unci-compression --all-targets -- -D warnings
       - uses: actions/cache@v5
         with:
           path: tests/fixtures
           key: fixtures-${{ runner.os }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
+      - run: cargo test -p heifer --no-default-features
       - run: cargo test -p heifer --no-default-features --features heic,image
+      - run: cargo test -p heifer --no-default-features --features heic-encoder
       - run: cargo test -p heifer --no-default-features --features avif,image
       - run: cargo test -p heifer --no-default-features --features avif-encoder
-      - run: cargo test -p heifer --no-default-features --features avif-encoder,image
+      - run: cargo test -p heifer --no-default-features --features avif,avif-encoder
+      - run: cargo test -p heifer --no-default-features --features avif,avif-encoder,image
       - run: cargo test -p heifer --no-default-features --features webp
       - run: cargo test -p heifer --no-default-features --features webp-encoder
+      - run: cargo test -p heifer --no-default-features --features webp,webp-encoder
       - run: cargo test -p heifer --no-default-features --features tiff
       - run: cargo test -p heifer --no-default-features --features tiff-encoder
+      - run: cargo test -p heifer --no-default-features --features tiff,tiff-encoder
       - run: cargo test -p heifer --no-default-features --features png
       - run: cargo test -p heifer --no-default-features --features png-encoder
+      - run: cargo test -p heifer --no-default-features --features png,png-encoder
   # No feature of `heifer` brings in a crate that scripts/feature-crates.txt does not list.
   features:
     runs-on: ubuntu-latest
