@@ -5,15 +5,25 @@
 use std::io::{Read, Seek};
 use std::sync::{Mutex, PoisonError};
 
-use heifer_isobmff::{ContentLightLevel, FourCC, MasteringDisplayColourVolume};
-use heifer_png::{Animation, ColorType};
+use heifer_png::Animation;
+#[cfg(any(feature = "color", feature = "metadata"))]
+use heifer_png::ColorType;
 
+#[cfg(feature = "metadata")]
+use crate::Metadata;
+#[cfg(feature = "color")]
+use crate::color;
 use crate::control::ControlExt as _;
-use crate::format::{self, is_for_pixels, is_png};
-use crate::heif::{OutputColor, convert_icc};
+#[cfg(feature = "color")]
+use crate::format::convert_icc;
+#[cfg(any(feature = "color", feature = "metadata"))]
+use crate::format::is_for_pixels;
+use crate::format::{self, FourCC, OutputColor, is_png, shrink_preview};
+#[cfg(feature = "metadata")]
+use crate::format::{ContentLightLevel, MasteringDisplayColourVolume};
 use crate::{
-    DecodeControl, Error, FileKind, FrameInfo, Image, ImageInfo, Metadata, Options, PreviewOptions,
-    Sample, SequenceInfo, icc, preview,
+    DecodeControl, Error, FileKind, FrameInfo, Image, ImageInfo, Options, PreviewOptions, Sample,
+    SequenceInfo,
 };
 
 /// The whole file if it is a PNG one.
@@ -48,53 +58,62 @@ pub(crate) fn decode<S: Sample>(
 
 fn convert<S: Sample>(
     bytes: &[u8],
-    mut image: Image<S>,
+    #[cfg_attr(not(feature = "color"), allow(unused_mut))] mut image: Image<S>,
     options: &Options,
     color: OutputColor<'_>,
 ) -> Result<Image<S>, Error> {
     if matches!(color, OutputColor::Coded) {
         return Ok(image);
     }
-    let metadata = heifer_png::read_metadata(bytes)?;
-    let icc = usable(bytes, metadata.icc);
-    // The matrix of RGB samples is always 0, and unspecified code points say nothing.
-    let cicp = metadata.cicp.filter(|c| c.matrix == 0);
-    let cicp = cicp.filter(|c| (c.primaries, c.transfer) != (2, 2));
-    // The code points win over a profile. Without both, the pixels are taken as sRGB ones.
-    // shortcut: gAMA and cHRM alone are not used, until a file that needs them shows up.
-    if let (None, Some(icc)) = (cicp, &icc) {
-        return convert_icc(icc, image, options, color);
+    #[cfg(not(feature = "color"))]
+    {
+        let _ = (bytes, options, &mut image);
+        Err(format::no_color())
     }
-    let (primaries, transfer) = cicp.map_or((1, 13), |c| (c.primaries, c.transfer));
-    let unspecified = |value: u8, default| if value == 2 { default } else { value.into() };
-    let (primaries, transfer) = (unspecified(primaries, 1), unspecified(transfer, 13));
-    let peak = [
-        metadata.content_light.map(|light| light.max_content),
-        metadata.mastering_display.map(|m| m.max_luminance),
-    ];
-    let peak = peak.into_iter().flatten().find(|&value| value > 0);
-    let peak = peak.map(|value| value as f32 / 10_000.0);
-    let converted = match color {
-        OutputColor::Coded => Ok(()),
-        _ if cicp.is_some_and(|c| !c.full_range) => Err(Error::Unsupported(
-            "PNG samples that do not use their whole range".into(),
-        )),
-        OutputColor::Space(target) => {
-            icc::from_primaries_to(&mut image, primaries, transfer, peak, target)
+    #[cfg(feature = "color")]
+    {
+        let metadata = heifer_png::read_metadata(bytes)?;
+        let icc = usable(bytes, metadata.icc);
+        // The matrix of RGB samples is always 0, and unspecified code points say nothing.
+        let cicp = metadata.cicp.filter(|c| c.matrix == 0);
+        let cicp = cicp.filter(|c| (c.primaries, c.transfer) != (2, 2));
+        // The code points win over a profile. Without both, the pixels are taken as sRGB ones.
+        // shortcut: gAMA and cHRM alone are not used, until a file that needs them shows up.
+        if let (None, Some(icc)) = (cicp, &icc) {
+            return convert_icc(icc, image, options, color);
         }
-        OutputColor::Profile(output, bpc) => icc::from_primaries_to_output_profile(
-            &mut image, primaries, transfer, peak, output, bpc,
-        ),
-    };
-    match (converted, icc) {
-        // Nothing is converted yet.
-        (Err(Error::Unsupported(_)), Some(icc)) => convert_icc(&icc, image, options, color),
-        (Err(Error::Unsupported(_)), None) if options.fallback_to_coded_color => Ok(image),
-        (converted, _) => converted.map(|()| image),
+        let (primaries, transfer) = cicp.map_or((1, 13), |c| (c.primaries, c.transfer));
+        let unspecified = |value: u8, default| if value == 2 { default } else { value.into() };
+        let (primaries, transfer) = (unspecified(primaries, 1), unspecified(transfer, 13));
+        let peak = [
+            metadata.content_light.map(|light| light.max_content),
+            metadata.mastering_display.map(|m| m.max_luminance),
+        ];
+        let peak = peak.into_iter().flatten().find(|&value| value > 0);
+        let peak = peak.map(|value| value as f32 / 10_000.0);
+        let converted = match color {
+            OutputColor::Coded => Ok(()),
+            _ if cicp.is_some_and(|c| !c.full_range) => Err(Error::Unsupported(
+                "PNG samples that do not use their whole range".into(),
+            )),
+            OutputColor::Space(target) => {
+                color::from_primaries_to(&mut image, primaries, transfer, peak, target)
+            }
+            OutputColor::Profile(output, bpc) => color::from_primaries_to_output_profile(
+                &mut image, primaries, transfer, peak, output, bpc,
+            ),
+        };
+        match (converted, icc) {
+            // Nothing is converted yet.
+            (Err(Error::Unsupported(_)), Some(icc)) => convert_icc(&icc, image, options, color),
+            (Err(Error::Unsupported(_)), None) if options.fallback_to_coded_color => Ok(image),
+            (converted, _) => converted.map(|()| image),
+        }
     }
 }
 
 /// The profile, if it is one for the pixels. A damaged image is no reason to hide other metadata.
+#[cfg(any(feature = "color", feature = "metadata"))]
 fn usable(bytes: &[u8], icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
     let icc = icc?;
     let color = heifer_png::read_info(bytes).ok()?.color_type;
@@ -103,7 +122,7 @@ fn usable(bytes: &[u8], icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn decode_preview(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
-    let image = preview::shrink(
+    let image = shrink_preview(
         decode::<u8>(bytes, &options.decode, OutputColor::Coded)?,
         options,
     );
@@ -129,6 +148,7 @@ pub(crate) fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
     })
 }
 
+#[cfg(feature = "metadata")]
 pub(crate) fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
     let metadata = heifer_png::read_metadata(bytes)?;
     // Whole candelas per square metre, as HEIF has them.
