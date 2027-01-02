@@ -154,7 +154,7 @@ mod with_the_feature {
     }
 
     /// The colours are converted as those of a HEIC file with the same pixels and profile.
-    #[cfg(feature = "encoder")]
+    #[cfg(all(feature = "heic", feature = "heic-encoder"))]
     #[test]
     fn colours_are_converted_like_those_of_heif() {
         let lossless = heifer::EncodeOptions::new().with_format(heifer::EncodeFormat::Lossless);
