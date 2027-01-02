@@ -677,7 +677,7 @@ fn info_gives_the_decoded_depth_of_ycgco_r() {
         check("sequence", &writer.finish(), depth);
     }
 
-    #[cfg(feature = "avif-encoder")]
+    #[cfg(all(feature = "avif", feature = "avif-encoder"))]
     for (matrix, depth) in [(16, 8), (17, 9)] {
         use heifer_av1_enc::encoder as av1;
         let planes = av1::Planes {
