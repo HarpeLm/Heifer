@@ -29,6 +29,11 @@ cargo clippy -p heifer --no-default-features --features heic,image --all-targets
 ```
 
 ```bash
+# The crates that each feature brings in. After a change that is meant, write the output to the file.
+./scripts/feature-crates.sh | diff -u scripts/feature-crates.txt -
+```
+
+```bash
 ./scripts/fetch-fixtures.sh   # once: tests that need real files skip when they are missing
 ```
 
