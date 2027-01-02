@@ -258,10 +258,14 @@ fn decompress_cmpc(
     #[cfg(feature = "unci-compression")]
     {
         let out = match compression_type {
-            b"defl" => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, max_output)
-                .map_err(|_| Error::Invalid("invalid deflate payload in `unci` item"))?,
-            b"zlib" => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, max_output)
-                .map_err(|_| Error::Invalid("invalid zlib payload in `unci` item"))?,
+            b"defl" | b"zlib" => {
+                heifer_deflate::decode_to_vec(raw, max_output).map_err(|error| match error {
+                    heifer_deflate::Error::TooLarge => {
+                        unsupported("exceeds decompressed size limit")
+                    }
+                    _ => Error::Invalid("invalid deflate payload in `unci` item"),
+                })?
+            }
             b"brot" => {
                 let mut out = Bounded::new(max_output);
                 let result = brotli_decompressor::BrotliDecompress(&mut &raw[..], &mut out);
