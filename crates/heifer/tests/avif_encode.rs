@@ -4,7 +4,9 @@
 
 use std::process::Command;
 
-use heifer::{EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, HdrImage, Image, Options};
+#[cfg(any(feature = "hdr", not(feature = "heic-encoder")))]
+use heifer::HdrImage;
+use heifer::{EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, Image, Options};
 
 fn photo(width: u32, height: u32, alpha: bool) -> Image {
     let mut image = Image::filled(width, height, 8, [0, 0, 0, 255]);
@@ -144,6 +146,7 @@ fn quality_trades_size_for_fidelity() {
     assert!(small.len() < large.len());
 }
 
+#[cfg(feature = "hdr")]
 #[test]
 fn hdr_gain_map_avif_round_trips() {
     let base = photo(64, 48, false);
@@ -542,7 +545,6 @@ fn hevc_encoding_is_refused_without_encoder_feature() {
         heifer::encode(&image, &default),
         heifer::encode_rgba8(32, 24, &rgba, &default),
         heifer::encode_sequence(std::slice::from_ref(&image), &[0.1], &default),
-        heifer::encode_hdr(&image, &hdr, &default),
     ] {
         match result {
             Err(heifer::Error::Unsupported(msg)) => {
@@ -550,6 +552,17 @@ fn hevc_encoding_is_refused_without_encoder_feature() {
             }
             other => panic!("expected Unsupported error, got {other:?}"),
         }
+    }
+    let expected_hdr = if cfg!(feature = "hdr") {
+        "heic-encoder"
+    } else {
+        "hdr"
+    };
+    match heifer::encode_hdr(&image, &hdr, &default) {
+        Err(heifer::Error::Unsupported(msg)) => {
+            assert!(msg.contains(expected_hdr), "unexpected message: {msg}");
+        }
+        other => panic!("expected Unsupported error, got {other:?}"),
     }
     assert!(heifer::encode(&image, &avif()).is_ok());
 }
