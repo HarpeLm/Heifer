@@ -42,12 +42,15 @@ use image::hooks::GenericReader;
 use image::metadata::Orientation;
 use image::{ColorType, ImageDecoder, ImageError, ImageResult, Limits};
 
+use crate::format::check_size;
+#[cfg(feature = "metadata")]
 use crate::metadata::exif_upright;
-use crate::reader::{
-    ReadError, decode_reader_rgba8, decode_reader_with_options, read_metadata_reader,
-    read_still_info_reader,
+use crate::{
+    Image, ImageInfo, Options, ReadError, decode_reader_rgba8, decode_reader_with_options,
+    read_still_info, read_still_info_reader,
 };
-use crate::{Image, ImageInfo, Metadata, Options, check_size, read_still_info};
+#[cfg(feature = "metadata")]
+use crate::{Metadata, read_metadata_reader};
 
 #[cfg(any(
     feature = "heic-encoder",
@@ -64,7 +67,9 @@ const EXTENSIONS: &[&str] = &[
     "heic",
     #[cfg(feature = "heic")]
     "heics",
+    #[cfg(feature = "_heif")]
     "heif",
+    #[cfg(feature = "_heif")]
     "heifs",
     #[cfg(feature = "heic")]
     "hif",
@@ -90,8 +95,11 @@ const SIGNATURES: &[(&str, &[u8])] = &[
     #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftyphevx"),
     // Generic brands: the decoder finds the codec in the file.
+    #[cfg(feature = "_heif")]
     ("heif", b"\0\0\0\0ftypmif1"),
+    #[cfg(feature = "_heif")]
     ("heif", b"\0\0\0\0ftypmif2"),
+    #[cfg(feature = "_heif")]
     ("heif", b"\0\0\0\0ftypmsf1"),
     #[cfg(feature = "avif")]
     ("avif", b"\0\0\0\0ftypavif"),
@@ -151,6 +159,7 @@ pub fn register_image_decoder_hooks_with_options(options: Options) -> bool {
 pub struct HeifDecoder {
     bytes: Vec<u8>,
     info: ImageInfo,
+    #[cfg(feature = "metadata")]
     metadata: Option<Metadata>,
     options: Options,
     limits: Option<Limits>,
@@ -179,6 +188,7 @@ impl HeifDecoder {
         Ok(Self {
             bytes: bytes.to_vec(),
             info,
+            #[cfg(feature = "metadata")]
             metadata: None,
             options: *options,
             limits: None,
@@ -193,12 +203,14 @@ impl HeifDecoder {
         Ok(Self {
             bytes,
             info,
+            #[cfg(feature = "metadata")]
             metadata: None,
             options: *options,
             limits: None,
         })
     }
 
+    #[cfg(feature = "metadata")]
     fn metadata(&mut self) -> ImageResult<&Metadata> {
         if self.metadata.is_none() {
             self.metadata = Some(crate::read_metadata(&self.bytes).map_err(decoding_error)?);
@@ -212,6 +224,7 @@ impl HeifDecoder {
 struct HookDecoder<'a> {
     reader: GenericReader<'a>,
     info: ImageInfo,
+    #[cfg(feature = "metadata")]
     metadata: Option<Metadata>,
     options: Options,
     limits: Option<Limits>,
@@ -225,12 +238,14 @@ impl<'a> HookDecoder<'a> {
         Ok(Self {
             reader,
             info,
+            #[cfg(feature = "metadata")]
             metadata: None,
             options: *options,
             limits: None,
         })
     }
 
+    #[cfg(feature = "metadata")]
     fn metadata(&mut self) -> ImageResult<&Metadata> {
         if self.metadata.is_none() {
             let meta = read_metadata_reader(&mut self.reader).map_err(read_error)?;
@@ -324,7 +339,7 @@ impl HeifSequenceDecoder {
 impl<'a> image::AnimationDecoder<'a> for HeifSequenceDecoder {
     fn into_frames(self) -> image::Frames<'a> {
         let (delays, limits) = (self.delays, self.limits);
-        let frames = match crate::sequence::decode_sequence_owned(self.bytes, &self.options) {
+        let frames = match crate::dispatch::decode_sequence_owned(self.bytes, &self.options) {
             Ok(frames) => frames,
             Err(e) => return image::Frames::new(Box::new(std::iter::once(Err(decoding_error(e))))),
         };
@@ -450,15 +465,36 @@ impl ImageDecoder for HeifDecoder {
     }
 
     fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.icc_profile.clone())
+        #[cfg(feature = "metadata")]
+        {
+            Ok(self.metadata()?.icc_profile.clone())
+        }
+        #[cfg(not(feature = "metadata"))]
+        {
+            Ok(None)
+        }
     }
 
     fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.exif.as_deref().map(exif_upright))
+        #[cfg(feature = "metadata")]
+        {
+            Ok(self.metadata()?.exif.as_deref().map(exif_upright))
+        }
+        #[cfg(not(feature = "metadata"))]
+        {
+            Ok(None)
+        }
     }
 
     fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.xmp.clone())
+        #[cfg(feature = "metadata")]
+        {
+            Ok(self.metadata()?.xmp.clone())
+        }
+        #[cfg(not(feature = "metadata"))]
+        {
+            Ok(None)
+        }
     }
 
     /// HEIF transforms (`irot`/`imir`) are already applied, and the EXIF orientation is only
@@ -501,15 +537,36 @@ impl ImageDecoder for HookDecoder<'_> {
     }
 
     fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.icc_profile.clone())
+        #[cfg(feature = "metadata")]
+        {
+            Ok(self.metadata()?.icc_profile.clone())
+        }
+        #[cfg(not(feature = "metadata"))]
+        {
+            Ok(None)
+        }
     }
 
     fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.exif.as_deref().map(exif_upright))
+        #[cfg(feature = "metadata")]
+        {
+            Ok(self.metadata()?.exif.as_deref().map(exif_upright))
+        }
+        #[cfg(not(feature = "metadata"))]
+        {
+            Ok(None)
+        }
     }
 
     fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.xmp.clone())
+        #[cfg(feature = "metadata")]
+        {
+            Ok(self.metadata()?.xmp.clone())
+        }
+        #[cfg(not(feature = "metadata"))]
+        {
+            Ok(None)
+        }
     }
 
     fn orientation(&mut self) -> ImageResult<Orientation> {
@@ -709,9 +766,11 @@ mod encoder {
                     })?;
             }
             // Only a tag that `exif_upright` resets: any other would turn the image again later.
-            let exif = self.metadata.exif_fields();
-            let exif = exif.filter(|e| e.orientation_position().is_some());
-            let orientation = exif.and_then(|e| e.orientation());
+            let orientation = self
+                .metadata
+                .exif
+                .as_deref()
+                .and_then(crate::metadata::exif_orientation_if_writable);
             let n = width as usize * height as usize;
             let has_alpha = channels % 2 == 0 && (0..n).any(|i| pixel(i)[3] != top);
             let heic = encode_pixels(
