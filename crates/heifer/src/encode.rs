@@ -1,11 +1,14 @@
 //! Encoding of HEIC files: RGB(A) images to HEVC-coded HEIF, in 8 or 10 bits.
 //!
 //! ```
+//! # #[cfg(feature = "encoder")]
+//! # {
 //! let (width, height) = (64, 48);
 //! let rgba = vec![200u8; width * height * 4];
 //! let heic = heifer::encode_rgba8(width as u32, height as u32, &rgba, &Default::default()).unwrap();
 //! let image = heifer::decode(&heic).unwrap();
 //! assert_eq!((image.width, image.height), (64, 48));
+//! # }
 //! ```
 //!
 //! By default, images are converted to YCbCr 4:2:0 (BT.601 matrix, full range, sRGB colour
@@ -20,15 +23,28 @@
 //! writes WebP files too (8-bit, 4:2:0 or lossless, with alpha), and with `tiff-encoder`, TIFF
 //! ones (8 or 16 bits, lossless, with alpha).
 
+#[cfg(feature = "encoder")]
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
     Rows16, SequenceEncoder, SpareThreads, SpeedPreset, encode_rows16,
 };
-use heifer_isobmff::boxes::{ColorInfo, HevcConfig};
-use heifer_isobmff::writer::{ALPHA_URN, HeifWriter, ImageSpec, SequenceTrack};
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+use heifer_isobmff::boxes::ColorInfo;
+#[cfg(feature = "encoder")]
+use heifer_isobmff::boxes::HevcConfig;
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+use heifer_isobmff::writer::HeifWriter;
+#[cfg(feature = "encoder")]
+use heifer_isobmff::writer::{ALPHA_URN, ImageSpec, SequenceTrack};
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 use heifer_isobmff::{ItemId, is_image_profile};
 
 use crate::{Error, HdrImage, Image, Metadata};
+
+#[cfg(not(feature = "encoder"))]
+fn no_hevc_encoder() -> Error {
+    Error::Unsupported("HEIC encoding requires the `encoder` feature".into())
+}
 
 #[cfg(feature = "avif-encoder")]
 mod avif;
@@ -40,14 +56,17 @@ mod tiff;
 mod webp;
 
 /// Size of the grid tiles of AVIF images.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 const TILE: u32 = 1024;
 
 /// Longest side and most samples of an HEVC image coded as a single picture. Tiles cost the
 /// predictions across their edges, but larger images are read much faster on several cores.
+#[cfg(feature = "encoder")]
 const MAX_PICTURE: (u32, u64) = (2048, 1 << 21);
 
 /// Number of columns and rows of pictures that code an HEVC image, and their size: tiles of about
 /// a megapixel, that share the image evenly.
+#[cfg(feature = "encoder")]
 fn hevc_tiles(width: u32, height: u32) -> (u32, u32, (u32, u32)) {
     if width.max(height) <= MAX_PICTURE.0 && u64::from(width) * u64::from(height) <= MAX_PICTURE.1 {
         return (1, 1, (width, height));
@@ -103,6 +122,7 @@ pub enum EncodeSpeed {
     Fastest,
 }
 
+#[cfg(feature = "encoder")]
 impl EncodeSpeed {
     const fn preset(self) -> SpeedPreset {
         match self {
@@ -119,7 +139,7 @@ impl EncodeSpeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum EncodeCodec {
-    /// HEVC: a HEIC file (default).
+    /// HEVC: a HEIC file (default; requires the `encoder` feature).
     #[default]
     Hevc,
     /// AV1: an AVIF file (8/10/12-bit, YCbCr 4:2:0, 4:2:2, 4:4:4 or lossless; requires the
@@ -387,6 +407,15 @@ impl EncodeOptions {
         })
     }
 
+    pub(crate) fn check_supported(&self) -> Result<(), Error> {
+        #[cfg(not(feature = "encoder"))]
+        if self.codec == EncodeCodec::Hevc {
+            return Err(no_hevc_encoder());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
     fn sequence_keyframe_interval(&self) -> usize {
         if self.keyframe_interval == 0 {
             SEQUENCE_KEYFRAME_INTERVAL
@@ -574,6 +603,7 @@ pub fn encode_with_metadata(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_image(image)?;
+    options.check_supported()?;
     let max = u32::from(image.max_value());
     options.check_lossless(max, image.data.iter().copied())?;
     let bit_depth = options.target_bit_depth(image.bit_depth);
@@ -631,6 +661,11 @@ pub fn encode_to_size(
 }
 
 /// Units per second of the durations of an encoded sequence: milliseconds.
+#[cfg(any(
+    feature = "encoder",
+    feature = "avif-encoder",
+    feature = "webp-encoder"
+))]
 const SEQUENCE_TIMESCALE: u32 = 1000;
 
 /// Frames from one keyframe (IDR picture) to the next in an encoded sequence: about a second
@@ -657,12 +692,15 @@ const SEQUENCE_KEYFRAME_INTERVAL: usize = 30;
 /// frame and every colour.
 ///
 /// ```
+/// # #[cfg(feature = "encoder")]
+/// # {
 /// let red = heifer::Image::filled(64, 48, 8, [255, 0, 0, 255]);
 /// let blue = heifer::Image::filled(64, 48, 8, [0, 0, 255, 255]);
 /// let bytes = heifer::encode_sequence(&[red, blue], &[0.5, 0.5], &heifer::EncodeOptions::new())
 ///     .unwrap();
 /// let sequence = heifer::read_sequence(&bytes).unwrap().unwrap();
 /// assert_eq!(sequence.frames.len(), 2);
+/// # }
 /// ```
 pub fn encode_sequence(
     frames: &[Image],
@@ -737,6 +775,7 @@ pub fn encode_sequence_with_metadata(
     if options.codec == EncodeCodec::Png {
         return png::encode_sequence(frames, durations, bit_depth, metadata, options, pixel_at);
     }
+    options.check_supported()?;
     if *metadata != Metadata::default() {
         return Err(Error::Unsupported(
             "metadata in HEIC and AVIF sequences".into(),
@@ -748,177 +787,187 @@ pub fn encode_sequence_with_metadata(
         return avif::encode_sequence(frames, durations, bit_depth, has_alpha, src_max, options);
     }
 
-    let mut writer = HeifWriter::new();
-    // The first frame as a still image, coded like a photo (tiles, thumbnail).
-    encode_into(
-        &mut writer,
-        width,
-        height,
-        bit_depth,
-        has_alpha,
-        None,
-        1,
-        options,
-        one_by_one(|i| pixel_at(first, i)),
-    )?;
+    #[cfg(feature = "encoder")]
+    {
+        let mut writer = HeifWriter::new();
+        // The first frame as a still image, coded like a photo (tiles, thumbnail).
+        encode_into(
+            &mut writer,
+            width,
+            height,
+            bit_depth,
+            has_alpha,
+            None,
+            1,
+            options,
+            one_by_one(|i| pixel_at(first, i)),
+        )?;
 
-    // Groups of pictures, encoded in parallel: an IDR picture, then reordered P and B pictures.
-    let interval = options.sequence_keyframe_interval();
-    let b_frames = options.b_frames;
-    let lossless = options.format == EncodeFormat::Lossless;
-    let chroma_format = match options.format {
-        EncodeFormat::Ycbcr420 => ChromaFormat::Chroma420,
-        EncodeFormat::Ycbcr422 => ChromaFormat::Chroma422,
-        EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => ChromaFormat::Chroma444,
-    };
-    let speed = options.speed.preset();
-    let (primaries, transfer, default_matrix) = options.nclx.unwrap_or((1, 13, 6));
-    let matrix = if lossless { 0 } else { default_matrix };
-    let config = EncoderConfig::default()
-        .with_qp(options.qp())
-        .with_colour((primaries as u8, transfer as u8, matrix as u8))
-        .with_speed(speed);
-    let alpha_config = EncoderConfig::default()
-        .with_qp(options.qp())
-        .with_speed(speed);
-    let coding = CodingOptions::new(chroma_format, lossless);
-    let alpha_coding = CodingOptions::new(ChromaFormat::Monochrome, lossless);
-    let groups: Vec<(usize, &[Image])> = frames
-        .chunks(interval)
-        .enumerate()
-        .map(|(g, chunk)| (g * interval, chunk))
-        .collect();
-    type CodedPair = (EncodedSequenceFrame, Option<EncodedSequenceFrame>);
-    let encode_chunk = |chunk: &[(usize, &[Image])]| -> Vec<Result<CodedPair, Error>> {
-        let mut out = Vec::new();
-        for &(group_start, group) in chunk {
-            let mut encoder = SequenceEncoder::new(width, height, coding, config, interval)
-                .with_b_frames(b_frames);
-            let mut alpha_encoder = has_alpha.then(|| {
-                SequenceEncoder::new(width, height, alpha_coding, alpha_config, interval)
-                    .with_b_frames(b_frames)
-            });
-            let mut push_batch =
-                |colour_batch: Vec<EncodedSequenceFrame>,
-                 alpha_batch: Option<Vec<EncodedSequenceFrame>>| {
-                    match alpha_batch {
-                        Some(alphas) => {
-                            debug_assert_eq!(colour_batch.len(), alphas.len());
-                            for (mut c, mut a) in colour_batch.into_iter().zip(alphas) {
-                                debug_assert_eq!(c.display_index, a.display_index);
-                                c.display_index += group_start;
-                                a.display_index += group_start;
-                                out.push(Ok((c, Some(a))));
+        // Groups of pictures, encoded in parallel: an IDR picture, then reordered P and B pictures.
+        let interval = options.sequence_keyframe_interval();
+        let b_frames = options.b_frames;
+        let lossless = options.format == EncodeFormat::Lossless;
+        let chroma_format = match options.format {
+            EncodeFormat::Ycbcr420 => ChromaFormat::Chroma420,
+            EncodeFormat::Ycbcr422 => ChromaFormat::Chroma422,
+            EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => ChromaFormat::Chroma444,
+        };
+        let speed = options.speed.preset();
+        let (primaries, transfer, default_matrix) = options.nclx.unwrap_or((1, 13, 6));
+        let matrix = if lossless { 0 } else { default_matrix };
+        let config = EncoderConfig::default()
+            .with_qp(options.qp())
+            .with_colour((primaries as u8, transfer as u8, matrix as u8))
+            .with_speed(speed);
+        let alpha_config = EncoderConfig::default()
+            .with_qp(options.qp())
+            .with_speed(speed);
+        let coding = CodingOptions::new(chroma_format, lossless);
+        let alpha_coding = CodingOptions::new(ChromaFormat::Monochrome, lossless);
+        let groups: Vec<(usize, &[Image])> = frames
+            .chunks(interval)
+            .enumerate()
+            .map(|(g, chunk)| (g * interval, chunk))
+            .collect();
+        type CodedPair = (EncodedSequenceFrame, Option<EncodedSequenceFrame>);
+        let encode_chunk = |chunk: &[(usize, &[Image])]| -> Vec<Result<CodedPair, Error>> {
+            let mut out = Vec::new();
+            for &(group_start, group) in chunk {
+                let mut encoder = SequenceEncoder::new(width, height, coding, config, interval)
+                    .with_b_frames(b_frames);
+                let mut alpha_encoder = has_alpha.then(|| {
+                    SequenceEncoder::new(width, height, alpha_coding, alpha_config, interval)
+                        .with_b_frames(b_frames)
+                });
+                let mut push_batch =
+                    |colour_batch: Vec<EncodedSequenceFrame>,
+                     alpha_batch: Option<Vec<EncodedSequenceFrame>>| {
+                        match alpha_batch {
+                            Some(alphas) => {
+                                debug_assert_eq!(colour_batch.len(), alphas.len());
+                                for (mut c, mut a) in colour_batch.into_iter().zip(alphas) {
+                                    debug_assert_eq!(c.display_index, a.display_index);
+                                    c.display_index += group_start;
+                                    a.display_index += group_start;
+                                    out.push(Ok((c, Some(a))));
+                                }
+                            }
+                            None => {
+                                for mut c in colour_batch {
+                                    c.display_index += group_start;
+                                    out.push(Ok((c, None)));
+                                }
                             }
                         }
-                        None => {
-                            for mut c in colour_batch {
-                                c.display_index += group_start;
-                                out.push(Ok((c, None)));
-                            }
-                        }
-                    }
-                };
-            for frame in group {
-                let at = |x: usize, y: usize| pixel_at(frame, y * width as usize + x);
-                let (c0, c1, c2) = if lossless {
-                    gbr_planes(&at, width as usize, height as usize)
-                } else {
-                    let source = Source {
-                        width,
-                        height,
-                        bit_depth,
-                        pixels: one_by_one(|i| pixel_at(frame, i)),
                     };
-                    let size = (width as usize, height as usize);
-                    ycbcr_planes_with_matrix(&source, (0, 0), size, options.format, matrix, 1)
-                };
-                let planes = Planes16 {
-                    y: &c0,
-                    chroma: Some((&c1, &c2)),
-                    bit_depth,
-                };
-                let colour_batch = match encoder.push(planes) {
+                for frame in group {
+                    let at = |x: usize, y: usize| pixel_at(frame, y * width as usize + x);
+                    let (c0, c1, c2) = if lossless {
+                        gbr_planes(&at, width as usize, height as usize)
+                    } else {
+                        let source = Source {
+                            width,
+                            height,
+                            bit_depth,
+                            pixels: one_by_one(|i| pixel_at(frame, i)),
+                        };
+                        let size = (width as usize, height as usize);
+                        ycbcr_planes_with_matrix(&source, (0, 0), size, options.format, matrix, 1)
+                    };
+                    let planes = Planes16 {
+                        y: &c0,
+                        chroma: Some((&c1, &c2)),
+                        bit_depth,
+                    };
+                    let colour_batch = match encoder.push(planes) {
+                        Ok(batch) => batch,
+                        Err(e) => {
+                            out.push(Err(Error::from(e)));
+                            return out;
+                        }
+                    };
+                    let alpha_batch = match &mut alpha_encoder {
+                        Some(enc) => {
+                            let alpha_y: Vec<u16> = (0..(width as usize * height as usize))
+                                .map(|i| pixel_at(frame, i)[3])
+                                .collect();
+                            let alpha_planes = Planes16 {
+                                y: &alpha_y,
+                                chroma: None,
+                                bit_depth,
+                            };
+                            match enc.push(alpha_planes) {
+                                Ok(batch) => Some(batch),
+                                Err(e) => {
+                                    out.push(Err(Error::from(e)));
+                                    return out;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    push_batch(colour_batch, alpha_batch);
+                }
+                let colour_rest = match encoder.flush() {
                     Ok(batch) => batch,
                     Err(e) => {
                         out.push(Err(Error::from(e)));
                         return out;
                     }
                 };
-                let alpha_batch = match &mut alpha_encoder {
-                    Some(enc) => {
-                        let alpha_y: Vec<u16> = (0..(width as usize * height as usize))
-                            .map(|i| pixel_at(frame, i)[3])
-                            .collect();
-                        let alpha_planes = Planes16 {
-                            y: &alpha_y,
-                            chroma: None,
-                            bit_depth,
-                        };
-                        match enc.push(alpha_planes) {
-                            Ok(batch) => Some(batch),
-                            Err(e) => {
-                                out.push(Err(Error::from(e)));
-                                return out;
-                            }
+                let alpha_rest = match &mut alpha_encoder {
+                    Some(enc) => match enc.flush() {
+                        Ok(batch) => Some(batch),
+                        Err(e) => {
+                            out.push(Err(Error::from(e)));
+                            return out;
                         }
-                    }
+                    },
                     None => None,
                 };
-                push_batch(colour_batch, alpha_batch);
+                push_batch(colour_rest, alpha_rest);
             }
-            let colour_rest = match encoder.flush() {
-                Ok(batch) => batch,
-                Err(e) => {
-                    out.push(Err(Error::from(e)));
-                    return out;
-                }
-            };
-            let alpha_rest = match &mut alpha_encoder {
-                Some(enc) => match enc.flush() {
-                    Ok(batch) => Some(batch),
-                    Err(e) => {
-                        out.push(Err(Error::from(e)));
-                        return out;
-                    }
-                },
-                None => None,
-            };
-            push_batch(colour_rest, alpha_rest);
-        }
-        out
-    };
-    let threads = options.threads().clamp(1, groups.len());
-    let coded: Vec<Result<CodedPair, Error>> = if threads <= 1 {
-        // No thread at all: WebAssembly without threads cannot spawn any.
-        encode_chunk(&groups)
-    } else {
-        let per_thread = groups.len().div_ceil(threads);
-        let encode_chunk = &encode_chunk;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .chunks(per_thread)
-                .map(|chunk| scope.spawn(move || encode_chunk(chunk)))
-                .collect();
-            handles
+            out
+        };
+        let threads = options.threads().clamp(1, groups.len());
+        let coded: Vec<Result<CodedPair, Error>> = if threads <= 1 {
+            // No thread at all: WebAssembly without threads cannot spawn any.
+            encode_chunk(&groups)
+        } else {
+            let per_thread = groups.len().div_ceil(threads);
+            let encode_chunk = &encode_chunk;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = groups
+                    .chunks(per_thread)
+                    .map(|chunk| scope.spawn(move || encode_chunk(chunk)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().expect("encoding thread panicked"))
+                    .collect()
+            })
+        };
+        let coded = coded.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let colour_coded: Vec<EncodedSequenceFrame> =
+            coded.iter().map(|(c, _)| c.clone()).collect();
+        let mut track = build_sequence_track(width, height, bit_depth, durations, &colour_coded)?;
+        if has_alpha {
+            let alpha_coded: Vec<EncodedSequenceFrame> = coded
                 .into_iter()
-                .flat_map(|h| h.join().expect("encoding thread panicked"))
-                .collect()
-        })
-    };
-    let coded = coded.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let colour_coded: Vec<EncodedSequenceFrame> = coded.iter().map(|(c, _)| c.clone()).collect();
-    let mut track = build_sequence_track(width, height, bit_depth, durations, &colour_coded)?;
-    if has_alpha {
-        let alpha_coded: Vec<EncodedSequenceFrame> = coded
-            .into_iter()
-            .map(|(_, a)| a.expect("alpha coded for every frame"))
-            .collect();
-        let alpha_track = build_sequence_track(width, height, bit_depth, durations, &alpha_coded)?;
-        track.set_alpha(alpha_track);
+                .map(|(_, a)| a.expect("alpha coded for every frame"))
+                .collect();
+            let alpha_track =
+                build_sequence_track(width, height, bit_depth, durations, &alpha_coded)?;
+            track.set_alpha(alpha_track);
+        }
+        writer.set_sequence(track);
+        Ok(writer.finish())
     }
-    writer.set_sequence(track);
-    Ok(writer.finish())
+    #[cfg(not(feature = "encoder"))]
+    {
+        let _ = (bit_depth, has_alpha, pixel_at);
+        Err(no_hevc_encoder())
+    }
 }
 
 /// Encodes an image sequence at a high quality whose file fits in `max_bytes`; returns the file
@@ -959,6 +1008,7 @@ pub fn encode_sequence_to_size(
     })
 }
 
+#[cfg(feature = "encoder")]
 fn build_sequence_track(
     width: u32,
     height: u32,
@@ -1095,53 +1145,63 @@ pub fn encode_hdr_with_metadata(
     if options.is_png() {
         return Err(Error::Unsupported("HDR gain maps in PNG files".into()));
     }
-    if (base.width, base.height) != (hdr.width, hdr.height) {
-        return Err(Error::Invalid(
-            "HDR image size does not match the base image",
-        ));
+    #[cfg(not(any(feature = "encoder", feature = "avif-encoder")))]
+    {
+        let _ = (base, hdr, metadata, options);
+        Err(no_hevc_encoder())
     }
-    if hdr.data.len() != base.width as usize * base.height as usize * 3 {
-        return Err(Error::Invalid(
-            "HDR pixel buffer size does not match the image size",
-        ));
-    }
-    // Validates the headroom before any expensive work.
-    let payload = crate::hdr::tmap_payload(hdr.headroom)?;
+    #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+    {
+        if (base.width, base.height) != (hdr.width, hdr.height) {
+            return Err(Error::Invalid(
+                "HDR image size does not match the base image",
+            ));
+        }
+        if hdr.data.len() != base.width as usize * base.height as usize * 3 {
+            return Err(Error::Invalid(
+                "HDR pixel buffer size does not match the image size",
+            ));
+        }
+        options.check_supported()?;
+        // Validates the headroom before any expensive work.
+        let payload = crate::hdr::tmap_payload(hdr.headroom)?;
 
-    let max = u32::from(base.max_value());
-    options.check_lossless(max, base.data.iter().copied())?;
-    let bit_depth = options.target_bit_depth(base.bit_depth);
-    let target = (1u32 << bit_depth) - 1;
-    let scale = scaled(max, target);
-    let mut writer = HeifWriter::new();
-    let image = encode_into(
-        &mut writer,
-        base.width,
-        base.height,
-        bit_depth,
-        base.has_alpha,
-        Some(metadata),
-        1,
-        options,
-        rgba_pixels(&base.data, scale),
-    )?;
+        let max = u32::from(base.max_value());
+        options.check_lossless(max, base.data.iter().copied())?;
+        let bit_depth = options.target_bit_depth(base.bit_depth);
+        let target = (1u32 << bit_depth) - 1;
+        let scale = scaled(max, target);
+        let mut writer = HeifWriter::new();
+        let image = encode_into(
+            &mut writer,
+            base.width,
+            base.height,
+            bit_depth,
+            base.has_alpha,
+            Some(metadata),
+            1,
+            options,
+            rgba_pixels(&base.data, scale),
+        )?;
 
-    let map = gain_map(base, hdr);
-    let (width, height) = (base.width.div_ceil(2), base.height.div_ceil(2));
-    let map = encode_monochrome(&mut writer, width, height, &map, options)?;
-    let icc = metadata.icc_profile.as_deref();
-    let icc = icc.filter(|icc| is_image_profile(icc));
-    let nclx = icc.is_none().then_some(&COLOR);
-    let tmap = writer.add_tmap(image, map, base.width, base.height, nclx, &payload);
-    if let Some(icc) = icc {
-        writer.add_icc_profile(tmap, icc);
+        let map = gain_map(base, hdr);
+        let (width, height) = (base.width.div_ceil(2), base.height.div_ceil(2));
+        let map = encode_monochrome(&mut writer, width, height, &map, options)?;
+        let icc = metadata.icc_profile.as_deref();
+        let icc = icc.filter(|icc| is_image_profile(icc));
+        let nclx = icc.is_none().then_some(&COLOR);
+        let tmap = writer.add_tmap(image, map, base.width, base.height, nclx, &payload);
+        if let Some(icc) = icc {
+            writer.add_icc_profile(tmap, icc);
+        }
+        Ok(writer.finish())
     }
-    Ok(writer.finish())
 }
 
 /// The monochrome gain map of `hdr` relative to `base`, at half resolution: one byte per sample,
 /// where 255 is the headroom. The gain is the brightest channel ratio, averaged in log2 over
 /// each 2×2 block.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
     let (w, h) = (base.width as usize, base.height as usize);
     let max = base.max_value();
@@ -1185,6 +1245,7 @@ fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
 }
 
 /// Encodes `map` (one byte per sample) as a hidden monochrome image or grid.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn encode_monochrome(
     writer: &mut HeifWriter,
     width: u32,
@@ -1196,59 +1257,67 @@ fn encode_monochrome(
     if options.codec == EncodeCodec::Av1 {
         return avif::encode_monochrome(writer, width, height, map, options);
     }
-    let source = Source {
-        width,
-        height,
-        bit_depth: 8,
-        pixels: |start: usize, out: &mut [[u16; 4]]| {
-            for (out, &v) in out.iter_mut().zip(&map[start..]) {
-                *out = [0, 0, 0, u16::from(v)];
-            }
-        },
-    };
-    // The gain map shapes every tone: code it with the same quality as the base image.
-    let config = EncoderConfig::default()
-        .with_qp(options.qp())
-        .with_speed(options.speed.preset())
-        .with_threads(options.threads());
-    let (columns, rows, tile) = hevc_tiles(width, height);
-    if columns * rows == 1 {
-        let picture = encode_region(
+    #[cfg(not(feature = "encoder"))]
+    {
+        let _ = (writer, width, height, map, options);
+        Err(no_hevc_encoder())
+    }
+    #[cfg(feature = "encoder")]
+    {
+        let source = Source {
+            width,
+            height,
+            bit_depth: 8,
+            pixels: |start: usize, out: &mut [[u16; 4]]| {
+                for (out, &v) in out.iter_mut().zip(&map[start..]) {
+                    *out = [0, 0, 0, u16::from(v)];
+                }
+            },
+        };
+        // The gain map shapes every tone: code it with the same quality as the base image.
+        let config = EncoderConfig::default()
+            .with_qp(options.qp())
+            .with_speed(options.speed.preset())
+            .with_threads(options.threads());
+        let (columns, rows, tile) = hevc_tiles(width, height);
+        if columns * rows == 1 {
+            let picture = encode_region(
+                &source,
+                (0, 0),
+                (width, height),
+                true,
+                &config,
+                EncodeFormat::Ycbcr420,
+                None,
+            )?;
+            return Ok(add_picture(
+                writer,
+                &picture,
+                (width, height),
+                true,
+                8,
+                None,
+                None,
+            ));
+        }
+        if columns > 256 || rows > 256 {
+            return Err(Error::Invalid("image too large for a grid of tiles"));
+        }
+        let pictures = encode_tiles(
             &source,
-            (0, 0),
-            (width, height),
+            (columns, rows),
+            tile,
             true,
             &config,
             EncodeFormat::Ycbcr420,
-            None,
+            options,
         )?;
-        return Ok(add_picture(
-            writer,
-            &picture,
-            (width, height),
-            true,
-            8,
-            None,
-            None,
-        ));
+        let ids: Vec<ItemId> = pictures
+            .iter()
+            .map(|p| add_picture(writer, p, tile, true, 8, None, None))
+            .collect();
+        Ok(writer.add_hidden_grid(rows as u16, columns as u16, width, height, &ids, None))
     }
-    if columns > 256 || rows > 256 {
-        return Err(Error::Invalid("image too large for a grid of tiles"));
-    }
-    let pictures = encode_tiles(
-        &source,
-        (columns, rows),
-        tile,
-        true,
-        &config,
-        EncodeFormat::Ycbcr420,
-        options,
-    )?;
-    let ids: Vec<ItemId> = pictures
-        .iter()
-        .map(|p| add_picture(writer, p, tile, true, 8, None, None))
-        .collect();
-    Ok(writer.add_hidden_grid(rows as u16, columns as u16, width, height, &ids, None))
 }
 
 fn check_image(image: &Image) -> Result<(), Error> {
@@ -1271,6 +1340,7 @@ fn check_input(width: u32, height: u32, len: usize, channels: usize) -> Result<(
 }
 
 /// sRGB colour space with the BT.601 matrix, full range: the usual colours of HEIC photos.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 const COLOR: ColorInfo = ColorInfo::Nclx {
     primaries: 1,
     transfer: 13,
@@ -1279,6 +1349,7 @@ const COLOR: ColorInfo = ColorInfo::Nclx {
 };
 
 /// sRGB colour space with the identity matrix (GBR planes), as lossless images are coded.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 const COLOR_GBR: ColorInfo = ColorInfo::Nclx {
     primaries: 1,
     transfer: 13,
@@ -1323,22 +1394,41 @@ pub(crate) fn encode_pixels(
         );
         return png::encode_pixels(size, bit_depth, has_alpha, metadata, options, pixels);
     }
-    let mut writer = HeifWriter::new();
-    encode_into(
-        &mut writer,
-        width,
-        height,
-        bit_depth,
-        has_alpha,
-        metadata,
-        orientation,
-        options,
-        pixels,
-    )?;
-    Ok(writer.finish())
+    #[cfg(not(any(feature = "encoder", feature = "avif-encoder")))]
+    {
+        let _ = (
+            width,
+            height,
+            bit_depth,
+            has_alpha,
+            metadata,
+            orientation,
+            options,
+            pixels,
+        );
+        Err(no_hevc_encoder())
+    }
+    #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
+    {
+        options.check_supported()?;
+        let mut writer = HeifWriter::new();
+        encode_into(
+            &mut writer,
+            width,
+            height,
+            bit_depth,
+            has_alpha,
+            metadata,
+            orientation,
+            options,
+            pixels,
+        )?;
+        Ok(writer.finish())
+    }
 }
 
 /// Encodes an image into `writer`, with a thumbnail and its metadata; returns the image's ID.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 #[allow(clippy::too_many_arguments)]
 fn encode_into(
     writer: &mut HeifWriter,
@@ -1430,6 +1520,7 @@ fn encode_into(
 }
 
 /// The image to encode: its size, bits per sample, and RGBA pixels by index.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 struct Source<F> {
     width: u32,
     height: u32,
@@ -1438,6 +1529,7 @@ struct Source<F> {
     pixels: F,
 }
 
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 impl<F: Fn(usize, &mut [[u16; 4]])> Source<F> {
     #[cfg(feature = "avif-encoder")]
     fn pixel(&self, i: usize) -> [u16; 4] {
@@ -1471,6 +1563,7 @@ fn rgba_pixels<T: Copy + Sync>(
 }
 
 /// The pixels that `pixel` gives by their index.
+#[cfg(any(feature = "encoder", feature = "avif-encoder", feature = "image"))]
 pub(crate) fn one_by_one(
     pixel: impl Fn(usize) -> [u16; 4] + Sync,
 ) -> impl Fn(usize, &mut [[u16; 4]]) + Sync {
@@ -1493,14 +1586,17 @@ fn scaled(from: u32, to: u32) -> impl Fn(u16) -> u16 + Copy + Sync {
 }
 
 /// Longest side of thumbnails, in pixels (as in iPhone photos).
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 const THUMBNAIL: u32 = 320;
 
 /// Fewest pixels of an image that gets a thumbnail. Below, it would be 5 to 20% of the file,
 /// to spare viewers a few milliseconds.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 const THUMBNAIL_PIXELS: u64 = 1 << 22;
 
 /// A thumbnail of the image: its size and RGBA pixels, each the average of the pixels it
 /// covers.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn thumbnail<F: Fn(usize, &mut [[u16; 4]])>(source: &Source<F>) -> (u32, u32, Vec<[u16; 4]>) {
     let (w, h) = (source.width as usize, source.height as usize);
     let scale = f64::from(THUMBNAIL) / w.max(h) as f64;
@@ -1541,6 +1637,7 @@ fn thumbnail<F: Fn(usize, &mut [[u16; 4]])>(source: &Source<F>) -> (u32, u32, Ve
 
 /// Encodes the pixels into `writer`; returns the ID of the image (picture or grid). `icc`, if
 /// given, is attached to every image item and replaces the `nclx` colour information.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn encode_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
@@ -1563,10 +1660,13 @@ fn encode_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 }
 
 /// An image coded by [`code_image`], not yet written.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 enum Coded {
     /// One picture, and its alpha picture.
+    #[cfg(feature = "encoder")]
     Single(EncodedPicture, Option<EncodedPicture>),
     /// Columns, rows, the tiles of a grid row by row, and those of its alpha grid.
+    #[cfg(feature = "encoder")]
     Grid(
         (u32, u32),
         (u32, u32),
@@ -1578,6 +1678,7 @@ enum Coded {
 }
 
 /// `nclx` colour primaries, transfer characteristics and matrix of HEVC pictures.
+#[cfg(feature = "encoder")]
 fn hevc_colour(icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat) -> [u16; 3] {
     let (primaries, transfer, matrix) = options.nclx.unwrap_or((1, 13, 6));
     let (primaries, transfer) = if icc.is_some() {
@@ -1593,6 +1694,7 @@ fn hevc_colour(icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat
 }
 
 /// Codes the pixels as a picture, or the tiles of a grid, and its alpha, for [`add_image`].
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
@@ -1604,64 +1706,74 @@ fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     if options.codec == EncodeCodec::Av1 {
         return avif::code_image(source, has_alpha, icc, options, format).map(Coded::Av1);
     }
-    let (width, height) = (source.width, source.height);
-    let qp = options.qp();
-    let colour = hevc_colour(icc, options, format).map(|c| c as u8);
-    let color = EncoderConfig::default()
-        .with_qp(qp)
-        .with_colour((colour[0], colour[1], colour[2]))
-        .with_speed(options.speed.preset())
-        .with_threads(options.threads());
-    // Alpha edges are visible: code the alpha plane a little better.
-    let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
+    #[cfg(not(feature = "encoder"))]
+    {
+        let _ = (source, has_alpha, icc, options, format);
+        Err(no_hevc_encoder())
+    }
+    #[cfg(feature = "encoder")]
+    {
+        let (width, height) = (source.width, source.height);
+        let qp = options.qp();
+        let colour = hevc_colour(icc, options, format).map(|c| c as u8);
+        let color = EncoderConfig::default()
+            .with_qp(qp)
+            .with_colour((colour[0], colour[1], colour[2]))
+            .with_speed(options.speed.preset())
+            .with_threads(options.threads());
+        // Alpha edges are visible: code the alpha plane a little better.
+        let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
 
-    let (columns, rows, tile) = hevc_tiles(width, height);
-    if columns * rows == 1 {
-        let colour = || encode_region(source, (0, 0), (width, height), false, &color, format, None);
-        if !has_alpha {
-            return Ok(Coded::Single(colour()?, None));
+        let (columns, rows, tile) = hevc_tiles(width, height);
+        if columns * rows == 1 {
+            let colour =
+                || encode_region(source, (0, 0), (width, height), false, &color, format, None);
+            if !has_alpha {
+                return Ok(Coded::Single(colour()?, None));
+            }
+            // Same coded size as the colour picture, so that both are cropped alike.
+            let coded = match format {
+                EncodeFormat::Ycbcr420 => (width.next_multiple_of(2), height.next_multiple_of(2)),
+                EncodeFormat::Ycbcr422 => (width.next_multiple_of(2), height),
+                EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => (width, height),
+            };
+            let alpha = || encode_region(source, (0, 0), coded, true, &alpha, format, None);
+            let (picture, alpha) = if options.threads() > 1 {
+                std::thread::scope(|scope| {
+                    let alpha = scope.spawn(alpha);
+                    let picture = colour();
+                    let alpha = alpha
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    (picture, alpha)
+                })
+            } else {
+                (colour(), alpha())
+            };
+            let (picture, alpha) = (picture?, Some(alpha?));
+            debug_assert_eq!(coded, (picture.width, picture.height));
+            return Ok(Coded::Single(picture, alpha));
         }
-        // Same coded size as the colour picture, so that both are cropped alike.
-        let coded = match format {
-            EncodeFormat::Ycbcr420 => (width.next_multiple_of(2), height.next_multiple_of(2)),
-            EncodeFormat::Ycbcr422 => (width.next_multiple_of(2), height),
-            EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => (width, height),
-        };
-        let alpha = || encode_region(source, (0, 0), coded, true, &alpha, format, None);
-        let (picture, alpha) = if options.threads() > 1 {
-            std::thread::scope(|scope| {
-                let alpha = scope.spawn(alpha);
-                let picture = colour();
-                let alpha = alpha
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                (picture, alpha)
-            })
-        } else {
-            (colour(), alpha())
-        };
-        let (picture, alpha) = (picture?, Some(alpha?));
-        debug_assert_eq!(coded, (picture.width, picture.height));
-        return Ok(Coded::Single(picture, alpha));
-    }
 
-    if columns > 256 || rows > 256 {
-        return Err(Error::Invalid("image too large for a grid of tiles"));
+        if columns > 256 || rows > 256 {
+            return Err(Error::Invalid("image too large for a grid of tiles"));
+        }
+        let grid = (columns, rows);
+        let tiles = encode_tiles(source, grid, tile, false, &color, format, options)?;
+        let alpha = if has_alpha {
+            Some(encode_tiles(
+                source, grid, tile, true, &alpha, format, options,
+            )?)
+        } else {
+            None
+        };
+        Ok(Coded::Grid(grid, tile, tiles, alpha))
     }
-    let grid = (columns, rows);
-    let tiles = encode_tiles(source, grid, tile, false, &color, format, options)?;
-    let alpha = if has_alpha {
-        Some(encode_tiles(
-            source, grid, tile, true, &alpha, format, options,
-        )?)
-    } else {
-        None
-    };
-    Ok(Coded::Grid(grid, tile, tiles, alpha))
 }
 
 /// Writes an image coded by [`code_image`] into `writer`; returns the ID of the image (picture
 /// or grid).
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn add_image(
     writer: &mut HeifWriter,
     coded: Coded,
@@ -1671,30 +1783,44 @@ fn add_image(
     options: &EncodeOptions,
     format: EncodeFormat,
 ) -> ItemId {
-    let [primaries, transfer, matrix] = hevc_colour(icc, options, format);
-    let custom_nclx = ColorInfo::Nclx {
-        primaries,
-        transfer,
-        matrix,
-        full_range: true,
+    #[cfg(not(feature = "encoder"))]
+    let _ = (size, bit_depth, format);
+    #[cfg(feature = "encoder")]
+    let hevc_nclx = |icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat| {
+        let [primaries, transfer, matrix] = hevc_colour(icc, options, format);
+        ColorInfo::Nclx {
+            primaries,
+            transfer,
+            matrix,
+            full_range: true,
+        }
     };
-    let nclx = icc.is_none().then_some(match (format, options.nclx) {
-        (EncodeFormat::Lossless, None) => &COLOR_GBR,
-        (_, Some(_)) => &custom_nclx,
-        (_, None) => &COLOR,
-    });
-    let (width, height) = size;
     match coded {
         #[cfg(feature = "avif-encoder")]
         Coded::Av1(coded) => avif::add_image(writer, &coded, icc, options),
+        #[cfg(feature = "encoder")]
         Coded::Single(picture, alpha) => {
+            let custom_nclx = hevc_nclx(icc, options, format);
+            let nclx = icc.is_none().then_some(match (format, options.nclx) {
+                (EncodeFormat::Lossless, None) => &COLOR_GBR,
+                (_, Some(_)) => &custom_nclx,
+                (_, None) => &COLOR,
+            });
             let image = add_picture(writer, &picture, size, false, bit_depth, nclx, icc);
             if let Some(alpha) = alpha {
                 add_alpha_picture(writer, image, &alpha, size, bit_depth);
             }
             image
         }
+        #[cfg(feature = "encoder")]
         Coded::Grid((columns, rows), tile, tiles, alpha) => {
+            let (width, height) = size;
+            let custom_nclx = hevc_nclx(icc, options, format);
+            let nclx = icc.is_none().then_some(match (format, options.nclx) {
+                (EncodeFormat::Lossless, None) => &COLOR_GBR,
+                (_, Some(_)) => &custom_nclx,
+                (_, None) => &COLOR,
+            });
             let ids: Vec<ItemId> = tiles
                 .iter()
                 .map(|t| add_picture(writer, t, tile, true, bit_depth, nclx, icc))
@@ -1727,6 +1853,7 @@ fn add_image(
 }
 
 /// Encodes all the tiles of a grid, in parallel. Returns them row by row.
+#[cfg(feature = "encoder")]
 fn encode_tiles<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     (columns, rows): (u32, u32),
@@ -1793,6 +1920,7 @@ fn encode_tiles<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 /// Encodes the `size` region at `origin` of the image: its colour, in the chroma format and
 /// coding mode of `format`, or its alpha channel (monochrome, lossless when `format` is).
 /// Pixels outside the image repeat the nearest edge.
+#[cfg(feature = "encoder")]
 fn encode_region<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     origin: (u32, u32),
@@ -1846,6 +1974,7 @@ fn encode_region<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
 
 /// What `pick` makes of the pixels of line `y` of a region. Pixels outside the image repeat the
 /// nearest edge.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 #[inline(always)]
 fn split_line<const N: usize>(
     source: &Source<impl Fn(usize, &mut [[u16; 4]])>,
@@ -1879,6 +2008,7 @@ fn split_line<const N: usize>(
 
 /// How many of `threads` threads the conversion of `pixels` pixels is worth: starting one takes as
 /// long as converting ten thousand of them.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn threads_for(pixels: usize, threads: usize) -> usize {
     // Tests and fuzzing use small pictures, and must reach the threads.
     let per_thread = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 16 };
@@ -1887,6 +2017,7 @@ fn threads_for(pixels: usize, threads: usize) -> usize {
 
 /// Converts RGBA pixels into GBR planes (G = Y, B = Cb, R = Cr) with identity colour matrix for
 /// lossless coding.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn gbr_planes(
     at: &impl Fn(usize, usize) -> [u16; 4],
     w: usize,
@@ -1909,6 +2040,7 @@ fn gbr_planes(
 }
 
 /// Converts RGBA pixels to YCbCr planes, as [`ycbcr_lines`] does, on `threads` threads.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn ycbcr_planes_with_matrix(
     source: &Source<impl Fn(usize, &mut [[u16; 4]]) + Sync>,
     origin: (u32, u32),
@@ -1940,6 +2072,7 @@ fn ycbcr_planes_with_matrix(
 }
 
 /// How many luma samples a chroma sample stands for.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn subsampling(format: EncodeFormat) -> (usize, usize) {
     match format {
         EncodeFormat::Ycbcr444 => (1, 1),
@@ -1952,6 +2085,7 @@ fn subsampling(format: EncodeFormat) -> (usize, usize) {
 /// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
 /// The area has `w`×`h` pixels from `origin` on; those outside the image repeat the nearest edge.
 /// Fills the lines that `planes` hold, from luma line `first` on; without chroma if it is empty.
+#[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 fn ycbcr_lines(
     source: &Source<impl Fn(usize, &mut [[u16; 4]])>,
     origin: (u32, u32),
@@ -2090,6 +2224,7 @@ fn ycbcr_lines(
     }
 }
 
+#[cfg(feature = "encoder")]
 fn hevc_config(picture: &EncodedPicture, bit_depth: u8) -> HevcConfig {
     HevcConfig::new(
         picture.profile_idc,
@@ -2100,6 +2235,7 @@ fn hevc_config(picture: &EncodedPicture, bit_depth: u8) -> HevcConfig {
     )
 }
 
+#[cfg(feature = "encoder")]
 fn picture_spec(picture: &EncodedPicture, size: (u32, u32), bit_depth: u8) -> ImageSpec<'_> {
     let config = hevc_config(picture, bit_depth);
     let mut spec = ImageSpec::new(picture.width, picture.height, config, &picture.slices);
@@ -2110,6 +2246,7 @@ fn picture_spec(picture: &EncodedPicture, size: (u32, u32), bit_depth: u8) -> Im
 /// Adds a coded picture of an image of `size` (the picture may be larger: odd sizes are
 /// rounded up in 4:2:0, then cropped with `clap`). `color` is written as `nclx` for colour
 /// pictures; `icc` is attached to the item.
+#[cfg(feature = "encoder")]
 fn add_picture(
     writer: &mut HeifWriter,
     picture: &EncodedPicture,
@@ -2130,6 +2267,7 @@ fn add_picture(
     id
 }
 
+#[cfg(feature = "encoder")]
 fn add_alpha_picture(
     writer: &mut HeifWriter,
     image: ItemId,
@@ -2140,7 +2278,7 @@ fn add_alpha_picture(
     writer.add_alpha(image, &picture_spec(picture, size, bit_depth))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "encoder", feature = "avif-encoder")))]
 mod tests {
     use super::*;
 
